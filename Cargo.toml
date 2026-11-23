@@ -1,0 +1,44 @@
+[package]
+name = "contract-lens"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# Edition 2024 requires Rust 1.85. Declared so an older toolchain fails with a
+# clear message instead of confusing parse errors (see HARNESS.md).
+rust-version = "1.85"
+
+# Adopted lint policy. The full rationale, including which well-known lints
+# were deliberately NOT adopted, is in HARNESS.md. Warnings are turned into
+# errors by scripts/check.sh (`-D warnings`), not by attributes in source.
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Reachable panics must be deliberate: no unwrap, and every indexing or
+# arithmetic site in non-test code is either rewritten or carries an
+# #[expect(..., reason = "...")] justification.
+unwrap_used = "warn"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+# Casts that can silently lose information.
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+# Leftovers and unjustified suppressions.
+todo = "warn"
+dbg_macro = "warn"
+allow_attributes_without_reason = "warn"
+# Pedantic lints that are noise for this crate (small, single-purpose modules
+# named after their contents; getters documented by their names).
+module_name_repetitions = "allow"
+
+[dependencies]
+clap = { version = "4.6.9", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+syn = { version = "2", features = ["full"] }

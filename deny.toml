@@ -1,0 +1,31 @@
+# cargo-deny configuration for contract-lens. See HARNESS.md.
+# Dependency rot is a supply-chain problem, not a style problem: known
+# vulnerabilities fail the harness; hygiene issues warn.
+
+[advisories]
+# cargo-deny 0.22 (advisories v2 schema): matched vulnerability/unsound
+# advisories are errors by default; the old `vulnerability`/`notice` level
+# keys were removed. unmaintained/unsound take a scope, not a level.
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+
+[licenses]
+# Trimmed to the licenses the current dependency graph actually uses
+# (cargo deny list). Extend deliberately when dependencies change; unused
+# allowances are reported so the list cannot silently rot.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Unlicense"]
+confidence-threshold = 0.8
+# The root crate is a private, unpublished personal project (publish = false
+# in Cargo.toml), so its lack of a license field is not a finding.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

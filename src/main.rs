@@ -1,6 +1,13 @@
 //! Command-line entry point for diagnosing Boolean Rust contracts from source files.
 
-use std::{error::Error, fs, io, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    error::Error,
+    fs,
+    io::{self, IsTerminal},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use contract_lens::{
@@ -9,7 +16,7 @@ use contract_lens::{
     frontend::{
         FrontendError, check_syntax, parse_implementation, parse_specification, parse_tests,
     },
-    report::{self, UnsupportedReport},
+    report::{self, TextStyle, UnsupportedReport},
 };
 
 #[derive(Parser)]
@@ -40,12 +47,34 @@ struct AnalyzeArgs {
     max_candidates: usize,
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
+    /// Control ANSI styling for text reports.
+    #[arg(long, value_enum, default_value = "auto")]
+    color: Color,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Format {
     Text,
     Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+impl Color {
+    fn text_style(self, stdout: &impl IsTerminal) -> TextStyle {
+        match self {
+            Self::Always => TextStyle::Ansi,
+            Self::Auto if stdout.is_terminal() && env::var_os("NO_COLOR").is_none() => {
+                TextStyle::Ansi
+            }
+            Self::Auto | Self::Never => TextStyle::Plain,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -85,6 +114,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     }
 
     let mut out = io::stdout().lock();
+    let style = args.color.text_style(&out);
     if let Some((Some(FrontendError::Unsupported(reason)), path)) =
         failures.into_iter().find(|(failure, _)| failure.is_some())
     {
@@ -99,7 +129,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
             format!("{}: {reason}", path.display()),
         );
         match args.format {
-            Format::Text => report.write_text(&mut out)?,
+            Format::Text => report.write_styled_text(&mut out, style)?,
             Format::Json => report::write_json(&mut out, &report)?,
         }
     } else {
@@ -111,7 +141,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         );
         let analysis = analyze(&implementation, &specification, &tests, &space);
         match args.format {
-            Format::Text => report::write_text(&mut out, &analysis)?,
+            Format::Text => report::write_styled_text(&mut out, &analysis, style)?,
             Format::Json => report::write_json(&mut out, &analysis)?,
         }
     }

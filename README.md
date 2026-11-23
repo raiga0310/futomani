@@ -49,6 +49,14 @@ fn eligible(is_adult: bool, has_consent: bool) -> bool {
   assert_eq!(eligible(true, false), false);
 ```
 
+### 出力
+
+端末へのテキスト出力では、見出しや項目名を強調し、判定を色分けします
+（Satisfied は緑、Violated は赤、Inconsistent は黄、Unknown は灰色、Unsupported はマゼンタ）。
+`--color auto` が既定で、`NO_COLOR` が設定されている場合は装飾を無効にします。
+`--color always` は `NO_COLOR` や出力先にかかわらず装飾を有効にし、
+`--color never` は常に無効にします。JSON 出力は常に装飾なしです。
+
 ## 入力と制限
 
 - 実装ファイルのトップレベル関数のうち、`--function` で指定した一意の関数を解析します。

@@ -7,6 +7,7 @@ use std::{
     process::{Command, Output},
 };
 
+use contract_lens::report::{TextStyle, UnsupportedReport};
 use serde_json::{Value, json};
 
 fn example(file: &str) -> PathBuf {
@@ -16,7 +17,14 @@ fn example(file: &str) -> PathBuf {
 }
 
 fn analyze(implementation: &Path, specification: &Path, format: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    analyze_command(implementation, specification, format)
+        .output()
+        .unwrap()
+}
+
+fn analyze_command(implementation: &Path, specification: &Path, format: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contract-lens"));
+    command
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)
@@ -31,9 +39,8 @@ fn analyze(implementation: &Path, specification: &Path, format: &str) -> Output 
             "7",
             "--format",
             format,
-        ])
-        .output()
-        .unwrap()
+        ]);
+    command
 }
 
 fn eligible(format: &str) -> Output {
@@ -151,4 +158,59 @@ fn selects_named_implementation_and_prefers_specific_specification() {
         contract_lens::frontend::parse_specification(&ambiguous, "eligible"),
         Err(contract_lens::frontend::FrontendError::Unsupported(_))
     ));
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut segments = text.split("\x1b[");
+    let mut plain = segments.next().unwrap().to_owned();
+    for segment in segments {
+        let (parameters, tail) = segment.split_once('m').expect("ANSI SGR terminator");
+        assert!(
+            parameters
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b';')
+        );
+        plain.push_str(tail);
+    }
+    plain
+}
+
+#[test]
+fn eligible_color_preserves_text_bytes_and_json() {
+    let implementation = example("implementation.rs");
+    let specification = example("specification.rs");
+    let render = |format, color| {
+        success(
+            analyze_command(&implementation, &specification, format)
+                .env("NO_COLOR", "1")
+                .arg(color)
+                .output()
+                .unwrap(),
+        )
+    };
+
+    let plain = render("text", "--color=never");
+    assert!(!plain.contains(&0x1b));
+    let styled = render("text", "--color=always");
+    let styled = String::from_utf8(styled).unwrap();
+    assert!(styled.contains("\x1b[31mViolated"));
+    assert_eq!(strip_ansi(&styled).as_bytes(), plain);
+    assert_eq!(render("json", "--color=always"), success(eligible("json")));
+}
+
+#[test]
+fn unsupported_color_preserves_text_bytes() {
+    let report =
+        UnsupportedReport::new("eligible", None, 7, 100_000, "unsupported operator".into());
+    let mut plain = Vec::new();
+    report.write_text(&mut plain).unwrap();
+    assert!(!plain.contains(&0x1b));
+
+    let mut styled = Vec::new();
+    report
+        .write_styled_text(&mut styled, TextStyle::Ansi)
+        .unwrap();
+    let styled = String::from_utf8(styled).unwrap();
+    assert!(styled.contains("\x1b[35mUnsupported"));
+    assert_eq!(strip_ansi(&styled).as_bytes(), plain);
 }

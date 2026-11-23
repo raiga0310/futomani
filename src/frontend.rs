@@ -51,17 +51,6 @@ fn parse_file(source: &str) -> Result<syn::File, FrontendError> {
     Ok(file)
 }
 
-/// Check Rust syntax when there is no target signature to validate tests against.
-///
-/// # Errors
-///
-/// Returns [`FrontendError::Parse`] if the source is not a parseable Rust file.
-pub fn check_syntax(source: &str) -> Result<(), FrontendError> {
-    syn::parse_file(source)
-        .map(|_| ())
-        .map_err(FrontendError::Parse)
-}
-
 /// Lower the sole item of a Rust file into a Boolean function.
 ///
 /// # Errors
@@ -78,51 +67,39 @@ pub fn parse_function(source: &str) -> Result<Function, FrontendError> {
     lower_function(function)
 }
 
-/// Lower the uniquely named target in a file of top-level functions.
+/// A target signature and the result of lowering its implementation body.
+#[derive(Debug)]
+pub struct ParsedImplementation {
+    /// Signature used to interpret tests and generate candidates.
+    pub signature: Signature,
+    /// Lowered expression or the reason the body is unsupported.
+    pub body: Result<Expr, FrontendError>,
+}
+
+/// Extract the uniquely named target signature and attempt to lower its body.
 ///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
 /// for a shebang, file attributes, non-function items, an absent or ambiguous
-/// target, or a target outside the supported Boolean grammar.
-pub fn parse_implementation(source: &str, target: &str) -> Result<Function, FrontendError> {
+/// target, or an unsupported target declaration or signature.
+pub fn parse_implementation(
+    source: &str,
+    target: &str,
+) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
     let functions = file_functions(&file)?;
     let mut matches = functions
         .into_iter()
         .filter(|function| same_name(&function.sig.ident.to_string(), target));
-    match (matches.next(), matches.next()) {
-        (Some(function), None) => lower_function(function),
-        _ => Err(unsupported(format!(
+    let (Some(function), None) = (matches.next(), matches.next()) else {
+        return Err(unsupported(format!(
             "expected exactly one definition of `{target}`"
-        ))),
-    }
-}
-
-/// Lower the sole function or select the `<target>_spec` function from a target/specification pair.
-///
-/// # Errors
-///
-/// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for a shebang, file attributes, an invalid function set, or a selected
-/// function outside the supported Boolean grammar.
-pub fn parse_specification(source: &str, target: &str) -> Result<Function, FrontendError> {
-    let file = parse_file(source)?;
-    let functions = file_functions(&file)?;
-    let preferred = format!("{}_spec", target.strip_prefix("r#").unwrap_or(target));
-    let named = |function: &ItemFn, name| same_name(&function.sig.ident.to_string(), name);
-    match functions.as_slice() {
-        [function] => lower_function(function),
-        [first, second] if named(first, &preferred) && named(second, target) => {
-            lower_function(first)
-        }
-        [first, second] if named(first, target) && named(second, &preferred) => {
-            lower_function(second)
-        }
-        _ => Err(unsupported(format!(
-            "expected one specification function or the pair `{target}` and `{preferred}`"
-        ))),
-    }
+        )));
+    };
+    let signature = lower_signature(function)?;
+    let body = lower_body(function, &signature);
+    Ok(ParsedImplementation { signature, body })
 }
 
 fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
@@ -136,6 +113,12 @@ fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
+    let signature = lower_signature(function)?;
+    let body = lower_body(function, &signature)?;
+    Ok(Function { signature, body })
+}
+
+fn lower_signature(function: &ItemFn) -> Result<Signature, FrontendError> {
     check_function_declaration(function)?;
     if !function.attrs.is_empty() {
         return Err(unsupported(
@@ -143,14 +126,16 @@ fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
         ));
     }
 
-    let signature = parse_signature(&function.sig)?;
+    parse_signature(&function.sig)
+}
+
+fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
     let [Stmt::Expr(expression, None)] = function.block.stmts.as_slice() else {
         return Err(unsupported(
             "expected a single tail expression in the function body",
         ));
     };
-    let body = parse_expr(expression, signature.params())?;
-    Ok(Function { signature, body })
+    parse_expr(expression, signature.params())
 }
 
 fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {

@@ -1,10 +1,12 @@
-//! Checks the implementation, reference specification, and tests and records diagnostic evidence.
+//! Diagnoses test soundness, test sufficiency, and implementation conformance.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
 use crate::candidate::CandidateSpace;
-use crate::contract::{DiagnosticStatus, Specification, TestCase};
-use crate::ir::{Expr, Function, Signature, render_expr};
+use crate::contract::{DiagnosticStatus, TestCase};
+use crate::ir::{Expr, Signature, render_expr};
 use crate::semantics::{eval, inputs, truth_table};
 
 use DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated};
@@ -15,46 +17,70 @@ pub struct Check<T> {
     /// Conclusion reached within the scope of this check.
     pub status: DiagnosticStatus,
     /// Explanation when the status or evidence needs additional context.
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
     /// Check-specific comparisons or witness, when available.
     pub evidence: T,
 }
 
-/// Expected and specified outputs for a single test case.
+/// Inputs for which the suite requires both Boolean outputs.
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct TestComparison {
-    /// Test arguments in target signature order.
+pub struct Contradiction {
+    /// Conflicting test arguments in signature order.
     pub inputs: Vec<bool>,
+    /// Distinct outputs required for those arguments.
+    pub expected_values: Vec<bool>,
+}
+
+/// Constraint counts and any contradictions found before searching candidates.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SoundnessEvidence {
+    /// Number of repeated input/output pairs ignored during the search.
+    pub duplicate_count: usize,
+    /// Contradictory inputs in Boolean domain order.
+    pub contradictions: Vec<Contradiction>,
+}
+
+/// First test case that disagrees with the implementation.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct FailingTest {
+    /// Arguments of the failing test.
+    pub inputs: Vec<bool>,
+    /// Observed implementation output.
+    pub implementation_output: bool,
     /// Output required by the test.
     pub expected: bool,
-    /// Reference output for the test arguments.
-    pub spec_output: bool,
 }
 
-/// First assignment in domain order where the implementation and specification differ.
+/// The smallest visited expression for a particular truth table.
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct ConformanceCounterexample {
-    /// Distinguishing arguments in target signature order.
-    pub inputs: Vec<bool>,
-    /// Implementation result on the distinguishing assignment.
-    pub impl_output: bool,
-    /// Reference result on the same input, different from the implementation result.
-    pub spec_output: bool,
-}
-
-/// First visited candidate that passes the suite while disagreeing with the specification.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct SufficiencyCounterexample {
-    /// Expression AST for the witness in enumeration order.
-    pub candidate: Expr,
-    /// Witness expression rendered with the target parameter names.
+pub struct Representative {
+    /// Expression rendered with the target's parameter names.
     pub body: String,
-    /// True for a witness produced by the analyzer because it satisfies every existing test.
-    pub passes_all_tests: bool,
-    /// Witness result on the input selected for the additional test.
-    pub candidate_output: bool,
-    /// First differing assignment in domain order, with the expected result taken from the specification.
-    pub suggested_test: TestCase,
+    /// One output for each input in Boolean domain order, with false before true.
+    pub truth_table: Vec<bool>,
+}
+
+/// Two passing representatives and the first input where their outputs differ.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct DistinguishingTest {
+    /// The first two passing representatives in enumeration order.
+    pub witnesses: [String; 2],
+    /// Proposed test arguments in signature order.
+    pub inputs: Vec<bool>,
+    /// Outputs on the proposed input in witness order.
+    pub outputs: [bool; 2],
+    /// Why the suggested test leaves the expected value open.
+    pub expected_value_guidance: &'static str,
+}
+
+/// Evidence that the passing candidates determine one table or disagree.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SufficiencyEvidence {
+    /// A representative for the single passing table.
+    Unique(Representative),
+    /// A distinguishing input for two passing tables.
+    Ambiguous(DistinguishingTest),
 }
 
 /// Grammar and bounds defining the finite class of candidate expressions.
@@ -75,6 +101,8 @@ pub struct Metadata {
     pub function_name: String,
     /// Rendered target declaration used in reported witnesses.
     pub signature: String,
+    /// Parameter names in signature order.
+    pub parameters: Vec<String>,
     /// Grammar, node bound, and arity used during enumeration.
     pub candidate_class: CandidateClass,
     /// Number of Boolean assignments at the target arity.
@@ -93,17 +121,15 @@ pub struct Metadata {
     pub guarantee_scope: &'static str,
 }
 
-/// Four diagnostic outcomes together with the scope of the analysis.
+/// Three diagnostic outcomes together with the scope of the analysis.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Analysis {
-    /// Whether the signatures agree and a candidate realizes the specification.
-    pub signature_compatibility: Check<()>,
-    /// Whether all test expectations agree with the specification, with comparisons in suite order.
-    pub test_consistency: Check<Vec<TestComparison>>,
-    /// Whether the implementation agrees with the specification over the whole domain.
-    pub conformance: Check<Option<ConformanceCounterexample>>,
-    /// Whether every candidate passing the suite also agrees with the specification.
-    pub sufficiency: Check<Option<SufficiencyCounterexample>>,
+    /// Whether the tests are consistent and realizable within the candidate class.
+    pub soundness: Check<SoundnessEvidence>,
+    /// Whether passing candidates determine one truth table.
+    pub sufficiency: Check<Option<SufficiencyEvidence>>,
+    /// Whether the implementation body passes the tests.
+    pub implementation_conformance: Check<Option<FailingTest>>,
     /// Target signature, candidate scope, and completeness of exploration.
     pub metadata: Metadata,
 }
@@ -117,32 +143,35 @@ impl<T> Check<T> {
         }
     }
 
-    fn with_reason(status: DiagnosticStatus, evidence: T, reason: &'static str) -> Self {
+    fn with_reason(status: DiagnosticStatus, evidence: T, reason: impl Into<String>) -> Self {
         Self {
             status,
-            reason: Some(reason),
+            reason: Some(reason.into()),
             evidence,
         }
     }
 }
 
 pub(crate) const GRAMMAR: &str = "Boolean literals, parameters, !, &&, ||, and parentheses";
-pub(crate) const GUARANTEE_SCOPE: &str = "Candidate guarantees are relative to C_k, the Boolean expression class at the stated node bound, and do not extend to all Rust programs.";
-pub(crate) const CHECK_NAMES: [&str; 4] = [
-    "Signature–Specification Compatibility",
-    "Test–Specification Consistency",
-    "Implementation–Specification Conformance",
+pub(crate) const GUARANTEE_SCOPE: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+pub(crate) const CHECK_NAMES: [&str; 3] = [
+    "Test Soundness",
     "Test Sufficiency",
+    "Implementation–Test Conformance",
 ];
 
-const ARITY_MISMATCH: &str = "Implementation and specification have different parameter counts.";
 const TRUNCATED: &str = "The candidate exploration limit was reached before enumeration finished.";
+const NO_PASSING: &str =
+    "No candidate passes the tests; sufficiency is not meaningful until the tests are realisable.";
+const EXPECTED_VALUE_GUIDANCE: &str =
+    "You decide the expected value because there is no specification.";
 
 impl Metadata {
     fn new(signature: &Signature, space: &CandidateSpace) -> Self {
         Self {
             function_name: signature.name().to_owned(),
             signature: signature.rust_source(),
+            parameters: signature.params().to_vec(),
             candidate_class: CandidateClass {
                 grammar: GRAMMAR,
                 max_nodes: space.max_nodes,
@@ -166,180 +195,177 @@ impl Metadata {
     }
 }
 
-/// Analyze parsed inputs. The suite and candidate space must target the implementation.
-/// Parameters correspond by position. An arity mismatch makes all three relational
-/// checks unsupported because the test inputs and the spec have different domains.
+/// Diagnose a suite against a signature, an optional supported body, and a candidate space.
+///
+/// Supply the frontend reason in `body` when the implementation cannot be lowered.
+/// Tests must use the signature's arity. Candidate representatives arrive by increasing size.
 ///
 /// # Panics
 ///
-/// Panics if the candidate space and implementation have different arities.
-/// An evaluated variable or test row outside its input domain also panics.
+/// Panics if the candidate space or any test has a different arity from the
+/// signature, or if the body references a variable outside that signature.
 #[must_use]
 pub fn analyze(
-    implementation: &Function,
-    specification: &Specification,
+    signature: &Signature,
+    body: Result<&Expr, &str>,
     tests: &[TestCase],
     space: &CandidateSpace,
 ) -> Analysis {
-    let signature = &implementation.signature;
-    let arity = signature.arity();
     assert_eq!(
-        space.arity, arity,
+        space.arity,
+        signature.arity(),
         "candidate space arity must match implementation arity"
     );
-    let metadata = Metadata::new(signature, space);
-    let mut analysis = if specification.signature.arity() == arity {
-        let domain: Vec<_> = inputs(arity).collect();
-        let spec = truth_table(&specification.body, arity);
-        let (signature_compatibility, sufficiency) =
-            check_candidates(signature, tests, space, &domain, &spec);
-        let implementation = truth_table(&implementation.body, arity);
-        let mismatch = first_difference(&domain, &implementation, &spec).map(
-            |(inputs, impl_output, spec_output)| ConformanceCounterexample {
-                inputs: inputs.to_vec(),
-                impl_output,
-                spec_output,
-            },
-        );
-        Analysis {
-            signature_compatibility,
-            test_consistency: check_tests(tests, specification),
-            conformance: Check::new(
-                if mismatch.is_some() {
-                    Violated
-                } else {
-                    Satisfied
-                },
-                mismatch,
-            ),
-            sufficiency,
-            metadata,
-        }
-    } else {
-        Analysis {
-            signature_compatibility: Check::with_reason(Violated, (), ARITY_MISMATCH),
-            test_consistency: Check::with_reason(Unsupported, Vec::new(), ARITY_MISMATCH),
-            conformance: Check::with_reason(Unsupported, None, ARITY_MISMATCH),
-            sufficiency: Check::with_reason(Unsupported, None, ARITY_MISMATCH),
-            metadata,
-        }
-    };
-    for (name, status) in CHECK_NAMES.into_iter().zip([
-        analysis.signature_compatibility.status,
-        analysis.test_consistency.status,
-        analysis.conformance.status,
-        analysis.sufficiency.status,
-    ]) {
-        analysis.metadata.record(name, status);
-    }
-    analysis
-}
 
-fn first_difference<'domain>(
-    domain: &'domain [Vec<bool>],
-    left: &[bool],
-    right: &[bool],
-) -> Option<(&'domain [bool], bool, bool)> {
-    domain
+    let mut expectations = BTreeMap::<&[bool], BTreeSet<bool>>::new();
+    let duplicate_count = tests
         .iter()
-        .zip(left.iter().copied().zip(right.iter().copied()))
-        .find_map(|(inputs, (left, right))| {
-            (left != right).then_some((inputs.as_slice(), left, right))
+        .filter(|test| {
+            assert_eq!(
+                test.inputs.len(),
+                signature.arity(),
+                "test inputs must match implementation arity"
+            );
+            !expectations
+                .entry(&test.inputs)
+                .or_default()
+                .insert(test.expected)
         })
-}
-
-fn check_tests(tests: &[TestCase], specification: &Specification) -> Check<Vec<TestComparison>> {
-    let comparisons: Vec<_> = tests
+        .count();
+    let contradictions: Vec<_> = expectations
         .iter()
-        .map(|test| TestComparison {
-            inputs: test.inputs.clone(),
-            expected: test.expected,
-            spec_output: eval(&specification.body, &test.inputs),
+        .filter(|(_, values)| values.len() > 1)
+        .map(|(&input, values)| Contradiction {
+            inputs: input.to_vec(),
+            expected_values: values.iter().copied().collect(),
         })
         .collect();
-    let status = if comparisons
-        .iter()
-        .any(|test| test.expected != test.spec_output)
-    {
-        Inconsistent
+    let evidence = SoundnessEvidence {
+        duplicate_count,
+        contradictions,
+    };
+    let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
+        check_candidates(signature, space, &expectations, evidence)
+    } else {
+        (
+            Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
+            Check::with_reason(Unknown, None, NO_PASSING),
+        )
+    };
+
+    let implementation_conformance = check_implementation(body, tests);
+    let mut metadata = Metadata::new(signature, space);
+    for (name, status) in CHECK_NAMES.into_iter().zip([
+        soundness.status,
+        sufficiency.status,
+        implementation_conformance.status,
+    ]) {
+        metadata.record(name, status);
+    }
+    Analysis {
+        soundness,
+        sufficiency,
+        implementation_conformance,
+        metadata,
+    }
+}
+
+fn check_implementation(
+    body: Result<&Expr, &str>,
+    tests: &[TestCase],
+) -> Check<Option<FailingTest>> {
+    let body = match body {
+        Ok(body) => body,
+        Err(reason) => return Check::with_reason(Unsupported, None, reason),
+    };
+    let failure = tests.iter().find_map(|test| {
+        let implementation_output = eval(body, &test.inputs);
+        (implementation_output != test.expected).then(|| FailingTest {
+            inputs: test.inputs.clone(),
+            implementation_output,
+            expected: test.expected,
+        })
+    });
+    let status = if failure.is_some() {
+        Violated
     } else {
         Satisfied
     };
-    Check::new(status, comparisons)
+    Check::new(status, failure)
 }
 
 fn check_candidates(
     signature: &Signature,
-    tests: &[TestCase],
     space: &CandidateSpace,
-    domain: &[Vec<bool>],
-    spec: &[bool],
-) -> (Check<()>, Check<Option<SufficiencyCounterexample>>) {
-    let test_rows: Vec<_> = tests
+    expectations: &BTreeMap<&[bool], BTreeSet<bool>>,
+    evidence: SoundnessEvidence,
+) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
+    let domain: Vec<_> = inputs(signature.arity()).collect();
+    let expected_rows: Vec<_> = domain
         .iter()
-        .map(|test| {
-            let index = test
-                .inputs
-                .iter()
-                .fold(0, |row, &value| (row << 1) | usize::from(value));
-            (index, test.expected)
+        .zip(0..)
+        .filter_map(|(input, row)| {
+            expectations
+                .get(input.as_slice())?
+                .first()
+                .map(|&expected| (row, expected))
         })
         .collect();
-    let mut compatible = false;
-    let mut witness = None;
-    for candidate in space.candidates() {
+    let mut passing = space.candidates().iter().filter_map(|candidate| {
         let table = truth_table(candidate, signature.arity());
-        if let Some((inputs, candidate_output, spec_output)) =
-            first_difference(domain, &table, spec)
-        {
-            if witness.is_none()
-                && test_rows.iter().all(|&(row, expected)| {
-                    let Some(&actual) = table.get(row) else {
-                        panic!(
-                            "test row {row} must be below truth table length {}",
-                            table.len()
-                        );
-                    };
-                    actual == expected
-                })
-            {
-                witness = Some(SufficiencyCounterexample {
-                    candidate: candidate.clone(),
-                    body: render_expr(candidate, signature.params()),
-                    passes_all_tests: true,
-                    candidate_output,
-                    suggested_test: TestCase {
-                        inputs: inputs.to_vec(),
-                        expected: spec_output,
-                    },
-                });
-            }
+        expected_rows
+            .iter()
+            .all(|&(row, expected)| table.get(row) == Some(&expected))
+            .then_some((candidate, table))
+    });
+    let Some((first, first_table)) = passing.next() else {
+        return if space.truncated() {
+            (
+                Check::with_reason(Unknown, evidence, TRUNCATED),
+                Check::with_reason(Unknown, None, TRUNCATED),
+            )
         } else {
-            compatible = true;
-        }
-        if compatible && witness.is_some() {
-            break;
-        }
-    }
-
-    // A witness settles an existential claim even when the search was capped.
-    let compatibility = if compatible {
-        Check::new(Satisfied, ())
-    } else if space.truncated() {
-        Check::with_reason(Unknown, (), TRUNCATED)
-    } else {
-        Check::with_reason(
-            Violated,
-            (),
-            "No candidate in C_k matches the specification at the stated node bound.",
-        )
+            (
+                Check::with_reason(
+                    Violated,
+                    evidence,
+                    "The tests are mutually consistent, but no expression in C_k realises them. A function outside C_k may still realise them.",
+                ),
+                Check::with_reason(Unknown, None, NO_PASSING),
+            )
+        };
     };
-    let sufficiency = if witness.is_some() {
-        Check::new(Violated, witness)
+
+    // CandidateSpace already keeps exactly one smallest representative per visited table.
+    let sufficiency = if let Some((second, second_table)) = passing.next() {
+        let example = domain
+            .into_iter()
+            .zip(first_table.into_iter().zip(second_table))
+            .find_map(|(inputs, (left, right))| {
+                (left != right).then(|| {
+                    SufficiencyEvidence::Ambiguous(DistinguishingTest {
+                        witnesses: [
+                            render_expr(first, signature.params()),
+                            render_expr(second, signature.params()),
+                        ],
+                        inputs,
+                        outputs: [left, right],
+                        expected_value_guidance: EXPECTED_VALUE_GUIDANCE,
+                    })
+                })
+            })
+            .expect("distinct candidate tables must differ on a domain input");
+        Check::new(Violated, Some(example))
     } else if space.truncated() {
         Check::with_reason(Unknown, None, TRUNCATED)
     } else {
-        Check::new(Satisfied, None)
+        Check::new(
+            Satisfied,
+            Some(SufficiencyEvidence::Unique(Representative {
+                body: render_expr(first, signature.params()),
+                truth_table: first_table,
+            })),
+        )
     };
-    (compatibility, sufficiency)
+    (Check::new(Satisfied, evidence), sufficiency)
 }

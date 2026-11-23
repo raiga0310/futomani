@@ -5,23 +5,20 @@ use contract_lens::frontend::{FrontendError, parse_function, parse_tests};
 use contract_lens::ir::Expr;
 
 const IMPLEMENTATION: &str = include_str!("../examples/eligible/implementation.rs");
-const SPECIFICATION: &str = include_str!("../examples/eligible/specification.rs");
 const TESTS: &str = include_str!("../examples/eligible/tests.rs");
 
 #[test]
-fn parses_eligible_functions() {
+fn parses_eligible_signature_and_boolean_bodies() {
     let implementation = parse_function(IMPLEMENTATION).unwrap();
-    let spec = parse_function(SPECIFICATION).unwrap();
+    let conjunction = parse_function("fn f(a: bool, b: bool) -> bool { a && b }").unwrap();
     assert_eq!(implementation.signature.name(), "eligible");
-    assert_eq!(spec.signature.name(), "eligible_spec");
     assert_eq!(
         implementation.signature.params(),
         ["is_adult", "has_consent"]
     );
-    assert_eq!(spec.signature.params(), implementation.signature.params());
     assert_eq!(implementation.body, Expr::Var(0));
     assert_eq!(
-        spec.body,
+        conjunction.body,
         Expr::And(Box::new(Expr::Var(0)), Box::new(Expr::Var(1))),
     );
 }

@@ -1,10 +1,8 @@
-//! Diagnoses relationships among Boolean Rust implementations, reference specifications, and tests.
+//! Diagnoses Boolean tests against a Rust function signature and its implementation.
 //!
-//! The analyzer compares the implementation and specification on every Boolean assignment and
-//! checks each test expectation against the specification. It also looks for a candidate that
-//! matches the specification and a candidate that passes the tests but disagrees with it.
-//! Candidate guarantees are limited to `C_k`, the supported expressions up to `k` nodes at the
-//! target arity. A cap can leave candidate checks inconclusive.
+//! Soundness asks whether a candidate in `C_k` passes the tests. Sufficiency asks whether the
+//! passing candidates determine one truth table within `C_k`. The conformance check evaluates
+//! the implementation on the test inputs. Tests are the only source of expected outputs.
 //!
 //! The [frontend] lowers source into [ir] expressions and [contract] test cases.
 //! [semantics] evaluates expressions and [candidate] enumerates the bounded class.

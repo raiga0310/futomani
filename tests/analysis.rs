@@ -1,216 +1,173 @@
-//! Integration tests for candidate generation and the four analyzer checks,
-//! including the eligible example's sufficiency counterexample.
+//! Integration tests for the three diagnostics and their evidence.
 
-use std::collections::HashSet;
+use contract_lens::{
+    analyzer::{Analysis, SufficiencyEvidence, analyze},
+    candidate::generate,
+    contract::DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated},
+    frontend::{parse_implementation, parse_tests},
+};
 
-use contract_lens::analyzer::analyze;
-use contract_lens::candidate::generate;
-use contract_lens::contract::{DiagnosticStatus, TestCase};
-use contract_lens::frontend::{parse_function, parse_tests};
-use contract_lens::ir::{Expr, Function, node_count, render_expr};
-use contract_lens::semantics::{eval, inputs, truth_table};
+const ELIGIBLE: &str = include_str!("../examples/eligible/implementation.rs");
+const ELIGIBLE_TESTS: &str = include_str!("../examples/eligible/tests.rs");
 
-use DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated};
-
-fn eligible() -> (Function, Function, Vec<TestCase>) {
-    let implementation =
-        parse_function(include_str!("../examples/eligible/implementation.rs")).unwrap();
-    let specification =
-        parse_function(include_str!("../examples/eligible/specification.rs")).unwrap();
-    let tests = parse_tests(
-        include_str!("../examples/eligible/tests.rs"),
-        &implementation.signature,
+fn inspect(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
+    let implementation = parse_implementation(source, target).unwrap();
+    let signature = &implementation.signature;
+    let tests = parse_tests(tests, signature).unwrap();
+    let space = generate(signature.arity(), nodes, cap);
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    analyze(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &space,
     )
-    .unwrap();
-    (implementation, specification, tests)
 }
 
 #[test]
-fn generation_is_deterministic_and_deduplicates_by_truth_table() {
-    // At size two, the three leaves and their negations yield all four unary functions.
-    let space = generate(1, 2, 6);
-    assert_eq!(space, generate(1, 2, 6));
-    assert!(!space.truncated());
-    assert_eq!(space.generated_count(), 6);
-    let tables: Vec<_> = space
-        .candidates()
-        .iter()
-        .map(|expr| truth_table(expr, 1))
-        .collect();
-    assert_eq!(
-        tables,
-        [[false, false], [true, true], [false, true], [true, false]]
+fn contradictory_tests_take_precedence_over_truncation() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(true), true);
+            assert_eq!(f(true), false);
+            assert_eq!(f(true), false);
+        }",
+        1,
+        0,
     );
-    assert_eq!(tables.iter().collect::<HashSet<_>>().len(), 4);
-    assert!(space.candidates().iter().all(|expr| node_count(expr) <= 2));
+    assert!(result.metadata.truncated);
+    assert_eq!(result.soundness.status, Inconsistent);
+    assert_eq!(result.soundness.evidence.duplicate_count, 1);
+    let [conflict] = result.soundness.evidence.contradictions.as_slice() else {
+        panic!("expected exactly one contradiction");
+    };
+    assert_eq!(conflict.inputs, [true]);
+    assert_eq!(conflict.expected_values, [false, true]);
+    assert_eq!(result.sufficiency.status, Unknown);
+    assert_eq!(result.implementation_conformance.status, Violated);
 }
 
 #[test]
-fn cap_counts_duplicate_syntax_and_only_truncates_when_more_remains() {
-    // Three leaves, three negations, then three double negations and 18 binary forms.
-    assert!(!generate(1, 3, 27).truncated());
-    let capped = generate(1, 3, 26);
-    assert!(capped.truncated());
-    assert_eq!(capped.generated_count(), 26);
-    assert_eq!(capped.candidates().len(), 4);
-    assert!(!generate(1, 0, 0).truncated());
-    assert!(generate(1, 1, 0).truncated());
-}
-
-#[test]
-fn eligible_has_a_deterministic_witness_and_conformance_counterexample() {
-    let (implementation, specification, tests) = eligible();
-    let space = generate(2, 7, 100_000);
-    let result = analyze(&implementation, &specification, &tests, &space);
-    assert_eq!(
-        result,
-        analyze(&implementation, &specification, &tests, &space)
+fn xor_is_unrealisable_at_five_nodes() {
+    let result = inspect(
+        include_str!("../examples/xor/implementation.rs"),
+        "xor",
+        include_str!("../examples/xor/tests.rs"),
+        5,
+        100_000,
     );
-    assert_eq!(result.signature_compatibility.status, Satisfied);
-    assert_eq!(result.test_consistency.status, Satisfied);
-    assert_eq!(result.conformance.status, Violated);
-    let mismatch = result.conformance.evidence.unwrap();
-    assert_eq!(mismatch.inputs, [true, false]);
-    assert!(mismatch.impl_output);
-    assert!(!mismatch.spec_output);
-    assert_eq!(result.sufficiency.status, Violated);
-    let witness = result.sufficiency.evidence.unwrap();
-    assert_eq!(witness.candidate, Expr::Var(0));
-    assert_eq!(witness.body, "is_adult");
-    assert!(witness.passes_all_tests);
+    assert!(!result.metadata.truncated);
+    assert_eq!(result.soundness.status, Violated);
+    assert!(result.soundness.reason.unwrap().contains("outside C_k"));
+    assert_eq!(result.sufficiency.status, Unknown);
     assert!(
-        tests
-            .iter()
-            .all(|test| eval(&witness.candidate, &test.inputs) == test.expected)
-    );
-    assert_eq!(
-        truth_table(&witness.candidate, 2),
-        [false, false, true, true]
-    );
-    assert_eq!(
-        truth_table(&specification.body, 2),
-        [false, false, false, true]
-    );
-    assert!(witness.candidate_output);
-    assert_eq!(
-        witness.suggested_test,
-        TestCase {
-            inputs: vec![true, false],
-            expected: false
-        }
-    );
-}
-
-#[test]
-fn full_suite_is_sufficient_and_spec_conforms_to_itself() {
-    let (implementation, specification, _) = eligible();
-    let space = generate(2, 5, 100_000);
-    let tests: Vec<_> = inputs(2)
-        .map(|inputs| TestCase {
-            expected: eval(&specification.body, &inputs),
-            inputs,
-        })
-        .collect();
-    let result = analyze(&implementation, &specification, &tests, &space);
-    assert_eq!(result.sufficiency.status, Satisfied);
-    assert_eq!(result.sufficiency.evidence, None);
-    let result = analyze(&specification, &specification, &tests, &space);
-    assert_eq!(result.conformance.status, Satisfied);
-    assert_eq!(result.conformance.evidence, None);
-}
-
-#[test]
-fn reports_test_inconsistency() {
-    let (implementation, specification, mut tests) = eligible();
-    tests.push(TestCase {
-        inputs: vec![true, false],
-        expected: true,
-    });
-    let result = analyze(
-        &implementation,
-        &specification,
-        &tests,
-        &generate(2, 3, 100),
-    );
-    assert_eq!(result.test_consistency.status, Inconsistent);
-    assert_eq!(result.test_consistency.evidence.len(), 3);
-    let contradiction = &result.test_consistency.evidence[2];
-    assert_eq!(contradiction.inputs, [true, false]);
-    assert!(contradiction.expected);
-    assert!(!contradiction.spec_output);
-}
-
-#[test]
-fn compatibility_search_is_scoped_and_accepts_different_parameter_names() {
-    let (implementation, _, tests) = eligible();
-    let specification = parse_function("fn spec(a: bool, b: bool) -> bool { a && b }").unwrap();
-    let compatible = analyze(
-        &implementation,
-        &specification,
-        &tests,
-        &generate(2, 3, 100),
-    );
-    assert_eq!(compatible.signature_compatibility.status, Satisfied);
-    assert_eq!(
-        compatible.metadata.signature,
-        "fn eligible(is_adult: bool, has_consent: bool) -> bool"
-    );
-    let bounded = analyze(
-        &implementation,
-        &specification,
-        &tests,
-        &generate(2, 1, 100),
-    );
-    assert_eq!(bounded.signature_compatibility.status, Violated);
-    assert!(
-        bounded
-            .signature_compatibility
+        result
+            .sufficiency
             .reason
             .unwrap()
-            .contains("No candidate in C_k")
+            .contains("No candidate passes")
     );
+    assert!(result.sufficiency.evidence.is_none());
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]
-fn incompatible_arity_skips_relational_checks() {
-    let (implementation, _, tests) = eligible();
-    let specification = parse_function("fn spec(a: bool) -> bool { a }").unwrap();
-    let result = analyze(
-        &implementation,
-        &specification,
-        &tests,
-        &generate(2, 3, 100),
+fn exhaustive_tests_determine_one_table_and_duplicates_are_ignored() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { a || false }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(false), false);
+            assert_eq!(f(true), true);
+            assert_eq!(f(false), false);
+        }",
+        3,
+        100,
     );
-    assert_eq!(result.signature_compatibility.status, Violated);
-    assert_eq!(result.test_consistency.status, Unsupported);
-    assert_eq!(result.conformance.status, Unsupported);
-    assert_eq!(result.sufficiency.status, Unsupported);
-    assert_eq!(result.metadata.verified.len(), 1);
-    assert_eq!(result.metadata.not_verified.len(), 3);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.soundness.evidence.duplicate_count, 1);
+    assert_eq!(result.soundness.evidence.contradictions, []);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
+        panic!("expected a representative truth table");
+    };
+    assert_eq!(example.body, "a");
+    assert_eq!(example.truth_table, [false, true]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]
-fn truncation_leaves_unresolved_candidate_checks_unknown() {
-    let (implementation, specification, tests) = eligible();
-    let result = analyze(&implementation, &specification, &tests, &generate(2, 7, 1));
-    assert!(result.metadata.truncated);
-    assert_eq!(result.metadata.generated_count, 1);
-    assert_eq!(result.signature_compatibility.status, Unknown);
-    assert_eq!(result.sufficiency.status, Unknown);
-    assert_eq!(result.conformance.status, Violated);
-
-    let result = analyze(&implementation, &specification, &tests, &generate(2, 7, 3));
-    assert!(result.metadata.truncated);
+fn insufficient_tests_have_two_witnesses_and_a_distinguishing_input() {
+    let result = inspect(ELIGIBLE, "eligible", ELIGIBLE_TESTS, 7, 100_000);
+    assert_eq!(result.soundness.status, Satisfied);
     assert_eq!(result.sufficiency.status, Violated);
-    assert!(result.sufficiency.evidence.is_some());
+    let Some(SufficiencyEvidence::Ambiguous(example)) = result.sufficiency.evidence else {
+        panic!("expected two distinguishing witnesses");
+    };
+    assert_eq!(example.witnesses, ["is_adult", "(is_adult && has_consent)"]);
+    assert_eq!(example.inputs, [true, false]);
+    assert_eq!(example.outputs, [true, false]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]
-fn renders_a_candidate_body_with_rust_grouping() {
-    let function = parse_function("fn f(a: bool, b: bool) -> bool { !(a || b) && !!a }").unwrap();
-    let rendered = render_expr(&function.body, function.signature.params());
-    assert_eq!(rendered, "(!(a || b) && !!a)");
-    let round_trip =
-        parse_function(&format!("fn f(a: bool, b: bool) -> bool {{ {rendered} }}")).unwrap();
-    assert_eq!(function, round_trip);
+fn conformance_reports_the_first_failure_in_file_order() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { !a }",
+        "f",
+        "#[test] fn first() { assert_eq!(f(true), true); }
+         #[test] fn second() { assert_eq!(f(false), false); }",
+        2,
+        100,
+    );
+    assert_eq!(result.implementation_conformance.status, Violated);
+    let failure = result.implementation_conformance.evidence.unwrap();
+    assert_eq!(failure.inputs, [true]);
+    assert!(!failure.implementation_output);
+    assert!(failure.expected);
+    assert_eq!(result.sufficiency.status, Satisfied);
+}
+
+#[test]
+fn unsupported_body_leaves_candidate_checks_available() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { let b = a; b }",
+        "f",
+        "#[test] fn cases() { assert_eq!(f(true), true); }",
+        1,
+        100,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Violated);
+    assert_eq!(result.implementation_conformance.status, Unsupported);
+    assert!(
+        result
+            .implementation_conformance
+            .reason
+            .unwrap()
+            .contains("tail expression")
+    );
+}
+
+#[test]
+fn truncated_search_retains_witnesses_but_cannot_prove_uniqueness() {
+    for (cap, soundness, sufficiency) in [
+        (0, Unknown, Unknown),
+        (2, Satisfied, Unknown),
+        (3, Satisfied, Violated),
+    ] {
+        let result = inspect(
+            "fn f(a: bool) -> bool { a }",
+            "f",
+            "#[test] fn cases() { assert_eq!(f(true), true); }",
+            2,
+            cap,
+        );
+        assert!(result.metadata.truncated);
+        assert_eq!(result.soundness.status, soundness);
+        assert_eq!(result.sufficiency.status, sufficiency);
+        assert_eq!(result.implementation_conformance.status, Satisfied);
+    }
 }

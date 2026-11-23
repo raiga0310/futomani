@@ -1,13 +1,9 @@
-//! Reference functions, concrete test constraints, and outcomes shared by the diagnostic checks.
+//! Concrete test constraints, and outcomes shared by the diagnostic checks.
 
 use serde::Serialize;
 
 use std::fmt;
 
-use crate::ir::Function;
-
-/// Reference Boolean function whose output defines the expected result at each input.
-pub type Specification = Function;
 /// Concrete test constraints in source order.
 pub type TestSuite = Vec<TestCase>;
 
@@ -27,11 +23,11 @@ pub enum DiagnosticStatus {
     Satisfied,
     /// The condition fails within the scope of the check.
     Violated,
-    /// The exploration cap was reached before the check could reach a conclusion.
+    /// Available evidence does not settle the condition.
     Unknown,
     /// The input or relationship required by the check is outside the analysis scope.
     Unsupported,
-    /// At least one test expectation disagrees with the specification.
+    /// Tests require different outputs for the same input.
     Inconsistent,
 }
 

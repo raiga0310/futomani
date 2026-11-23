@@ -7,7 +7,9 @@ use std::{
 
 use serde::Serialize;
 
-use crate::analyzer::{Analysis, CHECK_NAMES, Check, GRAMMAR, GUARANTEE_SCOPE, Metadata};
+use crate::analyzer::{
+    Analysis, CHECK_NAMES, Check, GRAMMAR, GUARANTEE_SCOPE, Metadata, SufficiencyEvidence,
+};
 use crate::contract::DiagnosticStatus;
 use crate::ir::Signature;
 
@@ -60,7 +62,6 @@ impl TextStyle {
 pub struct UnsupportedReport<'a> {
     status: DiagnosticStatus,
     reason: String,
-    counterexamples: Option<()>,
     metadata: UnsupportedMetadata<'a>,
 }
 
@@ -70,13 +71,14 @@ pub struct UnsupportedReport<'a> {
 struct UnsupportedMetadata<'a> {
     function_name: &'a str,
     signature: Option<String>,
+    parameters: Option<Vec<String>>,
     candidate_class: RequestedClass,
     input_domain_size: Option<usize>,
     max_candidates: usize,
     generated_count: usize,
     truncated: Option<bool>,
     verified: [&'static str; 0],
-    not_verified: [&'static str; 4],
+    not_verified: [&'static str; 3],
     guarantee_scope: &'static str,
 }
 
@@ -100,10 +102,10 @@ impl<'a> UnsupportedReport<'a> {
         Self {
             status: DiagnosticStatus::Unsupported,
             reason,
-            counterexamples: None,
             metadata: UnsupportedMetadata {
                 function_name,
                 signature: signature.map(Signature::rust_source),
+                parameters: signature.map(|signature| signature.params().to_vec()),
                 candidate_class: RequestedClass {
                     grammar: GRAMMAR,
                     max_nodes,
@@ -183,11 +185,6 @@ impl<'a> UnsupportedReport<'a> {
             )
         )?;
         writeln!(out, "\n{}: {}", style.status(self.status), self.reason)?;
-        writeln!(
-            out,
-            "{} unavailable (analysis skipped)",
-            style.label("Counterexamples:")
-        )?;
         summary(
             out,
             &meta.verified,
@@ -208,7 +205,7 @@ pub fn write_json(out: &mut impl Write, report: &impl Serialize) -> io::Result<(
     writeln!(out)
 }
 
-/// Render all four checks with available evidence and the candidate guarantee scope.
+/// Render all three checks with available evidence and the candidate guarantee scope.
 ///
 /// # Errors
 ///
@@ -217,7 +214,7 @@ pub fn write_text(out: &mut impl Write, analysis: &Analysis) -> io::Result<()> {
     write_styled_text(out, analysis, TextStyle::Plain)
 }
 
-/// Render all four checks with the selected text style.
+/// Render all three checks with the selected text style.
 ///
 /// # Errors
 ///
@@ -230,87 +227,75 @@ pub fn write_styled_text(
     let meta = &analysis.metadata;
     write_analysis_header(out, meta, style)?;
 
+    let [soundness, sufficiency, conformance] = CHECK_NAMES;
+    write_check(out, 'A', soundness, &analysis.soundness, style)?;
+    let evidence = &analysis.soundness.evidence;
+    writeln!(
+        out,
+        "  {} {}",
+        style.label("Duplicate test cases ignored:"),
+        evidence.duplicate_count
+    )?;
+    for conflict in &evidence.contradictions {
+        writeln!(
+            out,
+            "  {} ({}) requires both {}",
+            style.label("Conflicting input:"),
+            arguments(&conflict.inputs),
+            arguments(&conflict.expected_values)
+        )?;
+    }
+
+    write_check(out, 'B', sufficiency, &analysis.sufficiency, style)?;
+    match &analysis.sufficiency.evidence {
+        Some(SufficiencyEvidence::Unique(example)) => {
+            writeln!(out, "  {} {}", style.label("Representative:"), example.body)?;
+            writeln!(
+                out,
+                "  {} [{}]",
+                style.label("Truth table (false-first input order):"),
+                arguments(&example.truth_table)
+            )?;
+        }
+        Some(SufficiencyEvidence::Ambiguous(example)) => {
+            for (witness, output) in example.witnesses.iter().zip(example.outputs) {
+                writeln!(out, "  {} {witness} → {output}", style.label("Witness:"))?;
+            }
+            let inputs = arguments(&example.inputs);
+            writeln!(out, "  {} ({inputs})", style.label("Distinguishing input:"))?;
+            writeln!(out, "  {}", style.label("Suggested additional test:"))?;
+            writeln!(
+                out,
+                "  assert_eq!({}({inputs}), /* expected: your call */);",
+                meta.function_name
+            )?;
+            writeln!(out, "  {}", example.expected_value_guidance)?;
+        }
+        None => {}
+    }
+
     write_check(
         out,
-        'A',
-        CHECK_NAMES[0],
-        &analysis.signature_compatibility,
+        'C',
+        conformance,
+        &analysis.implementation_conformance,
         style,
     )?;
-    if analysis.signature_compatibility.status == DiagnosticStatus::Satisfied {
-        writeln!(
-            out,
-            "  A candidate matches the specification on every input."
-        )?;
-    }
-
-    write_check(out, 'B', CHECK_NAMES[1], &analysis.test_consistency, style)?;
-    if analysis.test_consistency.reason.is_none() {
-        writeln!(
-            out,
-            "  {} {}",
-            style.label("Tests compared:"),
-            analysis.test_consistency.evidence.len()
-        )?;
-    }
-    for test in &analysis.test_consistency.evidence {
-        writeln!(
-            out,
-            "  {} test expects {}, spec returns {}",
-            style.label(&format!("Input ({}):", arguments(&test.inputs))),
-            test.expected,
-            test.spec_output
-        )?;
-    }
-
-    write_check(out, 'C', CHECK_NAMES[2], &analysis.conformance, style)?;
-    if let Some(example) = &analysis.conformance.evidence {
+    if let Some(failure) = &analysis.implementation_conformance.evidence {
         writeln!(
             out,
             "  {} ({})",
-            style.label("Counterexample input:"),
-            arguments(&example.inputs)
+            style.label("First failing test input:"),
+            arguments(&failure.inputs)
         )?;
         writeln!(
             out,
             "  {} {}; {} {}",
             style.label("Implementation output:"),
-            example.impl_output,
-            style.label("spec output:"),
-            example.spec_output
+            failure.implementation_output,
+            style.label("expected output:"),
+            failure.expected
         )?;
-    } else {
-        no_counterexample(out, analysis.conformance.status, style)?;
-    }
-
-    write_check(out, 'D', CHECK_NAMES[3], &analysis.sufficiency, style)?;
-    if let Some(example) = &analysis.sufficiency.evidence {
-        let inputs = arguments(&example.suggested_test.inputs);
-        let expected = example.suggested_test.expected;
-        writeln!(out, "  {}", style.label("Counterexample candidate:"))?;
-        writeln!(out, "{} {{\n    {}\n}}", meta.signature, example.body)?;
-        writeln!(
-            out,
-            "  {} {}",
-            style.label("Passes all existing tests:"),
-            example.passes_all_tests
-        )?;
-        writeln!(out, "  {} ({inputs})", style.label("Distinguishing input:"))?;
-        writeln!(
-            out,
-            "  {} {}; {} {expected}",
-            style.label("Candidate output:"),
-            example.candidate_output,
-            style.label("spec output:")
-        )?;
-        writeln!(out, "  {}", style.label("Suggested additional test:"))?;
-        writeln!(
-            out,
-            "  assert_eq!({}({inputs}), {expected});",
-            meta.function_name
-        )?;
-    } else {
-        no_counterexample(out, analysis.sufficiency.status, style)?;
     }
 
     summary(
@@ -363,10 +348,7 @@ fn write_analysis_header(
     writeln!(
         out,
         "{}",
-        style.metadata(
-            "Guarantee scope:",
-            format_args!(" {}", meta.guarantee_scope)
-        )
+        style.metadata("Guarantee scope:", " C_k at the stated node bound")
     )
 }
 
@@ -384,23 +366,10 @@ fn write_check(
         "\n{bold}{letter}. {name}: {}{normal}",
         style.status(check.status)
     )?;
-    if let Some(reason) = check.reason {
+    if let Some(reason) = &check.reason {
         writeln!(out, "  {reason}")?;
     }
     Ok(())
-}
-
-fn no_counterexample(
-    out: &mut impl Write,
-    status: DiagnosticStatus,
-    style: TextStyle,
-) -> io::Result<()> {
-    let message = match status {
-        DiagnosticStatus::Satisfied => "none",
-        DiagnosticStatus::Unsupported => "unavailable",
-        _ => "none found",
-    };
-    writeln!(out, "  {} {message}", style.label("Counterexample:"))
 }
 
 fn arguments(inputs: &[bool]) -> String {

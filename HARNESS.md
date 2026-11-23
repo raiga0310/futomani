@@ -25,6 +25,7 @@ OFFLINE=1 scripts/check.sh  # 依存がローカルキャッシュにある環�
 | 整形のドリフト | rustfmt | `cargo fmt --check` |
 | ツールチェーンのドリフト | rust-toolchain.toml + `rust-version` | stable 固定＋コンポーネント明示。MSRV は edition 2024 の下限 1.85 を `Cargo.toml` に宣言 |
 | テストの腐敗 | cargo test | 全テストを毎回回す（静的ではないが、ハーネスの段として含める） |
+| 公開 API の意図せぬ破壊的変更 | cargo-semver-checks | git ベースライン（既定 HEAD）と比較。202 チェックを実行 |
 
 lint の採用セットは `Cargo.toml` の `[lints]` にある。土台は clippy の `all` + `pedantic` で、
 個別に restriction 系から「panic と暗黙変換」に関わるものだけを追加採用した形。
@@ -38,8 +39,9 @@ lint の採用セットは `Cargo.toml` の `[lints]` にある。土台は clip
   正しさの要。Google Rust Style のスキル自身も固定オントロジーには例外を認めている。
 - **`missing_docs` 以外の「全部入り」restriction グループ**: restriction には互いに矛盾する
   lint が含まれるため、グループでは有効化しない。個別に意味のあるものだけ採る。
-- **cargo-semver-checks**: 公開済みベースライン（crates.io の版 or コミット済み rev）が
-  まだ無いので今は入れない。初回コミット／公開の時点でベースライン付きで追加すること。
+- （解消済み）**cargo-semver-checks**: 初回コミット（fbee895）でベースラインが出来たため
+  採用に移した。`check.sh` の最終段で `--baseline-rev`（既定は HEAD＝作業ツリー対
+  直近コミット、CI では PR の base）と比較し、公開 API の破壊的変更を検出する。
 - **Miri**: unsafe が無いので対象なし。`unsafe_code = "forbid"` を外す日が来たら再検討する。
 - **時間ベースの腐敗検知**（依存の鮮度 `cargo outdated` 等）: 鮮度は「古い＝悪い」ではないので
   ゲートにはしない。気になったら手で見る。

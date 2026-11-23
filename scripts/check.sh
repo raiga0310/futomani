@@ -55,6 +55,15 @@ run "rustdoc (broken links are errors)" env RUSTDOCFLAGS="-D warnings" cargo doc
 run_optional "dependency audit (cargo-audit)" cargo-audit cargo audit
 run_optional "dependency policy (cargo-deny)" cargo-deny cargo deny check
 run_optional "unused dependencies (cargo-machete)" cargo-machete cargo machete
+# Public-API breaking changes vs a git baseline (default HEAD, i.e. the
+# working tree is checked against the last commit). CI passes the PR base
+# as SEMVER_BASELINE. Skipped when the tool or a git history is absent.
+if command -v cargo-semver-checks >/dev/null 2>&1 && git rev-parse HEAD >/dev/null 2>&1; then
+    run "public API semver (cargo-semver-checks)" cargo semver-checks check-release --baseline-rev "${SEMVER_BASELINE:-HEAD}"
+else
+    stage "public API semver (cargo-semver-checks)"
+    echo "skipped: cargo-semver-checks not installed or no git HEAD"
+fi
 
 if [ "$failures" -gt 0 ]; then
     printf '\nharness: %d stage(s) failed\n' "$failures" >&2

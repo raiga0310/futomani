@@ -14,6 +14,10 @@ jobs:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny, cargo-audit, cargo-machete
+          tool: cargo-deny, cargo-audit, cargo-machete, cargo-semver-checks
       - name: Run the static harness
+        env:
+          # On pull requests, compare the public API against the PR base;
+          # on pushes the semver stage compares HEAD with itself (vacuous).
+          SEMVER_BASELINE: ${{ github.event.pull_request.base.sha || 'HEAD' }}
         run: scripts/check.sh

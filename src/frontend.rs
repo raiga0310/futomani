@@ -12,12 +12,16 @@ use syn::{
 use crate::contract::{TestCase, TestSuite};
 use crate::ir::{Expr, Function, Signature};
 
+/// Caps delimiter nesting before syn parses, since debug builds were measured
+/// overflowing the stack in syn at roughly 550–600 nested parentheses.
+const MAX_NESTING_DEPTH: usize = 256;
+
 /// Failure to parse Rust source or lower it into the supported Boolean subset.
 #[derive(Debug)]
 pub enum FrontendError {
     /// The source could not be parsed as a Rust file.
     Parse(syn::Error),
-    /// The source parsed, but its shape or contents violate a frontend restriction.
+    /// The source violates a frontend restriction.
     Unsupported(String),
 }
 
@@ -44,6 +48,11 @@ fn unsupported(reason: impl Into<String>) -> FrontendError {
 }
 
 fn parse_file(source: &str) -> Result<syn::File, FrontendError> {
+    if exceeds_nesting_limit(source) {
+        return Err(unsupported(format!(
+            "nesting depth exceeds the maximum of {MAX_NESTING_DEPTH}"
+        )));
+    }
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
     if file.shebang.is_some() || !file.attrs.is_empty() {
         return Err(unsupported("file attributes and shebangs are unsupported"));
@@ -51,12 +60,163 @@ fn parse_file(source: &str) -> Result<syn::File, FrontendError> {
     Ok(file)
 }
 
+// Count delimiters outside comments and literals in the raw source. This is a
+// conservative screen for delimiter nesting. It leaves delimiter matching to
+// syn and does not measure recursion from syntax without delimiters.
+fn exceeds_nesting_limit(mut source: &str) -> bool {
+    source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if let Some(rest) = source.strip_prefix("#!") {
+        // Like syn, treat the first line as a shebang unless #! introduces
+        // an inner attribute. Quotes in a shebang have no Rust meaning.
+        if !before_inner_attribute(rest) {
+            source = after_line_comment(source);
+        }
+    }
+    let mut depth = 0_usize;
+    loop {
+        let mut chars = source.chars();
+        let Some(ch) = chars.next() else {
+            return false;
+        };
+        let rest = chars.as_str();
+        source = if source.starts_with("//") {
+            after_line_comment(rest)
+        } else if let Some(comment) = source.strip_prefix("/*") {
+            after_block_comment(comment)
+        } else if let Some(tail) = after_raw_string(source) {
+            tail
+        } else {
+            match ch {
+                '"' => {
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\\' => {
+                                chars.next();
+                            }
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                    chars.as_str()
+                }
+                '\'' => after_char_literal(rest).unwrap_or(rest),
+                '(' | '[' | '{' => {
+                    depth = depth.saturating_add(1);
+                    if depth > MAX_NESTING_DEPTH {
+                        return true;
+                    }
+                    rest
+                }
+                ')' | ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    rest
+                }
+                // Consume identifier and literal suffix text together so an
+                // embedded r does not start a raw string.
+                ch if ch.is_alphanumeric() || ch == '_' => {
+                    rest.trim_start_matches(|ch: char| ch.is_alphanumeric() || ch == '_')
+                }
+                _ => rest,
+            }
+        };
+    }
+}
+
+fn before_inner_attribute(mut source: &str) -> bool {
+    loop {
+        source = source.trim_start_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '\u{200e}' | '\u{200f}')
+        });
+        if source.starts_with("//")
+            && (!source.starts_with("///") || source.starts_with("////"))
+            && !source.starts_with("//!")
+        {
+            source = after_line_comment(source);
+        } else if let Some(tail) = source.strip_prefix("/**/") {
+            source = tail;
+        } else if let Some(comment) = source.strip_prefix("/*") {
+            if comment.starts_with('!') || (comment.starts_with('*') && !comment.starts_with("**"))
+            {
+                return false;
+            }
+            source = after_block_comment(comment);
+        } else {
+            return source.starts_with('[');
+        }
+    }
+}
+
+fn after_line_comment(source: &str) -> &str {
+    source.split_once('\n').map_or("", |(_, tail)| tail)
+}
+
+fn after_block_comment(source: &str) -> &str {
+    let mut chars = source.chars();
+    let mut depth = 1_usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.as_str().starts_with('*') => {
+                chars.next();
+                depth = depth.saturating_add(1);
+            }
+            '*' if chars.as_str().starts_with('/') => {
+                chars.next();
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    chars.as_str()
+}
+
+fn after_raw_string(source: &str) -> Option<&str> {
+    let opener = source
+        .strip_prefix('r')
+        .or_else(|| source.strip_prefix("br"))
+        .or_else(|| source.strip_prefix("cr"))?;
+    let quote = opener.trim_start_matches('#');
+    let mut body = quote.strip_prefix('"')?;
+    let hashes = opener.get(..opener.len().saturating_sub(quote.len()))?;
+    while let Some((_, rest)) = body.split_once('"') {
+        if let Some(tail) = rest.strip_prefix(hashes) {
+            return Some(tail);
+        }
+        body = rest;
+    }
+    Some("")
+}
+
+fn after_char_literal(source: &str) -> Option<&str> {
+    // Require a closing apostrophe so a lifetime or label stays visible.
+    let tail = if let Some(escape) = source.strip_prefix('\\') {
+        if let Some(hex) = escape.strip_prefix('x') {
+            hex.get(2..)?
+        } else if let Some(hex) = escape.strip_prefix("u{") {
+            hex.trim_start_matches(|ch: char| ch.is_ascii_hexdigit() || ch == '_')
+                .strip_prefix('}')?
+        } else {
+            let mut chars = escape.chars();
+            chars.next()?;
+            chars.as_str()
+        }
+    } else {
+        let mut chars = source.chars();
+        chars.next()?;
+        chars.as_str()
+    };
+    tail.strip_prefix('\'')
+}
+
 /// Lower the sole item of a Rust file into a Boolean function.
 ///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for file attributes, shebangs, extra items, or an unsupported signature or body.
+/// for excessive nesting, file attributes, shebangs, extra items, or an unsupported
+/// signature or body.
 pub fn parse_function(source: &str) -> Result<Function, FrontendError> {
     let file = parse_file(source)?;
     let [Item::Fn(function)] = file.items.as_slice() else {
@@ -81,7 +241,7 @@ pub struct ParsedImplementation {
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for a shebang, file attributes, non-function items, an absent or ambiguous
+/// for excessive nesting, a shebang, file attributes, non-function items, an absent or ambiguous
 /// target, or an unsupported target declaration or signature.
 pub fn parse_implementation(
     source: &str,
@@ -252,7 +412,7 @@ fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for a shebang, file attributes, unsupported test declarations, or assertions
+/// for excessive nesting, a shebang, file attributes, unsupported test declarations, or assertions
 /// other than `assert_eq!` with a matching target call and literal Boolean values.
 pub fn parse_tests(source: &str, target: &Signature) -> Result<TestSuite, FrontendError> {
     let file = parse_file(source)?;

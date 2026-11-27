@@ -1,11 +1,49 @@
 //! Integration tests for the frontend, IR, and semantics: parsing the supported
 //! subset, rejecting unsupported syntax, and evaluating truth tables.
 
-use contract_lens::frontend::{FrontendError, parse_function, parse_tests};
+use contract_lens::frontend::{FrontendError, parse_function, parse_implementation, parse_tests};
 use contract_lens::ir::Expr;
 
 const IMPLEMENTATION: &str = include_str!("../examples/eligible/implementation.rs");
 const TESTS: &str = include_str!("../examples/eligible/tests.rs");
+
+#[test]
+fn limits_implementation_nesting_before_parsing() {
+    let nested = |depth| {
+        format!(
+            "fn f(_a: bool) -> bool {{ {}true{} }}",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+
+    assert!(matches!(
+        parse_implementation(&nested(300), "f"),
+        Err(FrontendError::Unsupported(reason)) if reason == "nesting depth exceeds the maximum of 256"
+    ));
+    let implementation = parse_implementation(&nested(32), "f").unwrap();
+    assert_eq!(implementation.body.unwrap(), Expr::Lit(true));
+}
+
+#[test]
+fn ignores_delimiters_in_comments_and_literals() {
+    let brackets = "([{".repeat(300);
+    let source = format!(
+        r###"
+        // {brackets}
+        /* /* nested comment */ {brackets} */
+        fn helper() -> bool {{
+            let _ = "\"{brackets}";
+            let _ = r##"quote "# {brackets}"##;
+            let _ = ['(', '[', '{{', '\'', '\u{{28}}'];
+            true
+        }}
+        fn f(_a: bool) -> bool {{ true }}
+        "###
+    );
+    let implementation = parse_implementation(&source, "f").unwrap();
+    assert_eq!(implementation.body.unwrap(), Expr::Lit(true));
+}
 
 #[test]
 fn parses_eligible_signature_and_boolean_bodies() {

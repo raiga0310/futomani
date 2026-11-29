@@ -11,8 +11,10 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use contract_lens::{
-    analyzer::{analyze, analyze_valued},
+    analyzer::{Analysis, analyze, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
+    contract::TestCase,
+    execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{parse_embedded_tests, parse_implementation, parse_tests, return_constants},
     ir::Ty,
     report::{self, TextStyle, UnsupportedReport},
@@ -50,6 +52,29 @@ struct AnalyzeArgs {
     /// Control ANSI styling for text reports.
     #[arg(long, value_enum, default_value = "auto")]
     color: Color,
+    /// Execute the target function in a generated harness and add
+    /// an execution section to the report. Off by default: without
+    /// this flag nothing is executed and the report is unchanged.
+    /// The harness includes the implementation file, unless
+    /// --manifest-path selects the target crate instead.
+    #[arg(long)]
+    execute: bool,
+    /// Path to the target crate's Cargo.toml. With --execute, the
+    /// harness depends on that crate by path and calls the public
+    /// function, inheriting the crate's toolchain, edition and
+    /// features through cargo. The target crate is never modified.
+    #[arg(long, requires = "execute")]
+    manifest_path: Option<PathBuf>,
+    /// With --execute, also run untested points of stated domains
+    /// and report their measured outputs as samples. Inferred
+    /// domains are never sampled: their rows are interval
+    /// representatives, not points the code stated.
+    #[arg(long, requires = "execute")]
+    execute_sample_stated: bool,
+    /// Per-point timeout for --execute, in milliseconds. A point
+    /// that does not finish in time is recorded as a timeout.
+    #[arg(long, requires = "execute", default_value_t = DEFAULT_TIMEOUT_MS)]
+    execute_timeout_ms: u64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -88,6 +113,36 @@ fn main() -> ExitCode {
     }
 }
 
+/// Runs the opt-in execution layer over a finished analysis and
+/// attaches its section. The notice goes to stderr before anything
+/// is executed, so a run never executes target code silently.
+fn attach_execution(
+    args: &AnalyzeArgs,
+    signature: &contract_lens::ir::Signature,
+    implementation_source: &str,
+    tests: &[TestCase],
+    analysis: &mut Analysis,
+) {
+    eprintln!(
+        "note: --execute: the target function `{}` will be executed in a generated harness",
+        args.function
+    );
+    let candidate = execute::candidate_outputs(signature, analysis.sufficiency.evidence.as_ref());
+    let options = ExecutionOptions {
+        manifest_path: args.manifest_path.clone(),
+        sample_stated: args.execute_sample_stated,
+        timeout_ms: args.execute_timeout_ms,
+    };
+    analysis.execution = Some(execute::run(
+        signature,
+        implementation_source,
+        &args.implementation,
+        tests,
+        candidate.as_ref(),
+        &options,
+    ));
+}
+
 fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     let read = |path: &PathBuf| {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
@@ -122,7 +177,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                             let signature = &implementation.signature;
                             let body = implementation.body.as_ref().map_err(ToString::to_string);
                             let body = body.as_ref().map_err(String::as_str).copied();
-                            let analysis = if signature.return_ty().is_bool() {
+                            let mut analysis = if signature.return_ty().is_bool() {
                                 // The all-Boolean generator is frozen;
                                 // signatures with a typed parameter use
                                 // the typed generator.
@@ -148,6 +203,15 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                                 );
                                 analyze_valued(signature, body, &tests, &skipped, &space)
                             };
+                            if args.execute {
+                                attach_execution(
+                                    args,
+                                    signature,
+                                    &implementation_source,
+                                    &tests,
+                                    &mut analysis,
+                                );
+                            }
                             match args.format {
                                 Format::Text => {
                                     report::write_styled_text(&mut out, &analysis, style)?;
@@ -170,6 +234,9 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         }
         Err(error) => (None, format!("{}: {error}", args.implementation.display())),
     };
+    if args.execute {
+        eprintln!("note: --execute: nothing was executed because the analysis did not run");
+    }
     let report = UnsupportedReport::new(
         &args.function,
         signature,

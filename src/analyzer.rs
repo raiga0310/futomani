@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::candidate::{CandidateSpace, SpaceSummary, ValuedCandidateSpace};
 use crate::contract::{DiagnosticStatus, SkippedTest, TestCase, is_false, summarize_skipped};
+use crate::execute::ExecutionSection;
 use crate::ir::{Body, Expr, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr};
 use crate::semantics::{assignments, behavior, eval, eval_value, value_behavior};
 
@@ -263,6 +264,13 @@ pub struct Analysis {
     pub implementation_conformance: Check<Option<FailingTest>>,
     /// Target signature, candidate scope, and completeness of exploration.
     pub metadata: Metadata,
+    /// Results of the opt-in execution layer (redesign D24), when
+    /// it ran. Execution is a separate layer over the finished
+    /// analysis: it never feeds back into the checks above, and
+    /// the field is omitted from JSON when execution did not run,
+    /// so reports without execution serialize exactly as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionSection>,
 }
 
 impl<T> Check<T> {
@@ -737,6 +745,7 @@ fn finish(
         sufficiency,
         implementation_conformance,
         metadata,
+        execution: None,
     }
 }
 

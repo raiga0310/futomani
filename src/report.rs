@@ -12,6 +12,7 @@ use crate::analyzer::{
     Grammar, Metadata, SufficiencyEvidence,
 };
 use crate::contract::{DiagnosticStatus, summarize_skipped};
+use crate::execute::{CandidateAgreement, ExecutionSection, PointOutcome, TestedPoint};
 use crate::ir::{Signature, Ty, Value};
 
 /// Presentation mode for text reports.
@@ -380,6 +381,10 @@ pub fn write_styled_text(
         )?;
     }
 
+    if let Some(execution) = &analysis.execution {
+        write_execution_section(out, execution, style)?;
+    }
+
     summary(
         out,
         &meta.verified,
@@ -387,6 +392,158 @@ pub fn write_styled_text(
         meta.guarantee_scope,
         style,
     )
+}
+
+/// Renders the opt-in execution section: per-point agreement with
+/// the readable tests, any additionally sampled untested points
+/// labelled as concrete samples, and agreement with the unique
+/// candidate when the sufficiency check pinned one. The section
+/// is additional evidence; it never restates the static checks.
+fn write_execution_section(
+    out: &mut impl Write,
+    execution: &ExecutionSection,
+    style: TextStyle,
+) -> io::Result<()> {
+    let bold = style.escape("\x1b[1m");
+    let normal = style.escape("\x1b[22m");
+    match execution {
+        ExecutionSection::Unavailable { reason } => {
+            writeln!(out, "\n{bold}Execution (opt-in): unavailable{normal}")?;
+            writeln!(out, "  {reason}")?;
+        }
+        ExecutionSection::Ran(results) => {
+            writeln!(
+                out,
+                "\n{bold}Execution (opt-in): {}{normal}",
+                results.path.describe()
+            )?;
+            if results.tested.is_empty() {
+                writeln!(
+                    out,
+                    "  {} none (the suite has no readable test cases)",
+                    style.label("Tested points:")
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  {} {} of {} agree with the readable tests",
+                    style.label("Tested points:"),
+                    results.tested_agreeing(),
+                    results.tested.len()
+                )?;
+                for point in &results.tested {
+                    write_tested_disagreement(out, point, style)?;
+                }
+            }
+            if !results.samples.is_empty() {
+                writeln!(
+                    out,
+                    "  {}",
+                    style.label(
+                        "Sampled untested points (concrete points; each output is measured at that point only):"
+                    )
+                )?;
+                for point in &results.samples {
+                    writeln!(
+                        out,
+                        "  ({}) {}",
+                        value_arguments(&point.inputs),
+                        outcome_text(&point.outcome)
+                    )?;
+                }
+            }
+            if let Some(note) = &results.samples_note {
+                writeln!(out, "  {} {note}", style.label("Sampling note:"))?;
+            }
+            if let Some(candidate) = &results.candidate {
+                write_candidate_agreement(out, candidate, style)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Renders one tested point that execution disagreed with, or
+/// whose call failed; agreeing points are covered by the count.
+fn write_tested_disagreement(
+    out: &mut impl Write,
+    point: &TestedPoint,
+    style: TextStyle,
+) -> io::Result<()> {
+    if point.agrees() {
+        return Ok(());
+    }
+    let inputs = value_arguments(&point.inputs);
+    match &point.outcome {
+        PointOutcome::Returned { output } => {
+            let relation = if point.negative {
+                format!("the test excludes {}", point.expected.render())
+            } else {
+                format!("the test expects {}", point.expected.render())
+            };
+            writeln!(
+                out,
+                "  {} ({inputs}) returned {}; {relation}",
+                style.label("Disagreement:"),
+                output.render()
+            )?;
+        }
+        PointOutcome::Panic { message } => {
+            writeln!(
+                out,
+                "  {} ({inputs}) panicked: {message}",
+                style.label("Failure:")
+            )?;
+        }
+        PointOutcome::Timeout { timeout_ms } => {
+            writeln!(
+                out,
+                "  {} ({inputs}) timed out after {timeout_ms} ms",
+                style.label("Failure:")
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Renders the comparison against the unique candidate behavior.
+fn write_candidate_agreement(
+    out: &mut impl Write,
+    candidate: &CandidateAgreement,
+    style: TextStyle,
+) -> io::Result<()> {
+    let label = style.label("Unique candidate (check B):");
+    if candidate.compared_points == 0 {
+        writeln!(
+            out,
+            "  {label} no sampled point lies in the analysis domain, so nothing could be compared"
+        )?;
+    } else if candidate.agrees {
+        writeln!(
+            out,
+            "  {label} the measured outputs agree on all {} compared points",
+            candidate.compared_points
+        )?;
+    } else if let Some(disagreement) = &candidate.first_disagreement {
+        writeln!(
+            out,
+            "  {label} disagrees at ({}): candidate {}, measured {}",
+            value_arguments(&disagreement.inputs),
+            disagreement.candidate_output.render(),
+            outcome_text(&disagreement.outcome)
+        )?;
+    }
+    Ok(())
+}
+
+/// Renders an outcome inline: the value for a return, or the
+/// failure for a panic or timeout.
+fn outcome_text(outcome: &PointOutcome) -> String {
+    match outcome {
+        PointOutcome::Returned { output } => format!("-> {}", output.render()),
+        PointOutcome::Panic { message } => format!("panicked: {message}"),
+        PointOutcome::Timeout { timeout_ms } => format!("timed out after {timeout_ms} ms"),
+    }
 }
 
 fn write_analysis_header(

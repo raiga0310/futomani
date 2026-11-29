@@ -1,0 +1,138 @@
+{
+  "consistency": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": []
+    }
+  },
+  "realisability": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
+  },
+  "sufficiency": {
+    "status": "Violated",
+    "reason": null,
+    "evidence": {
+      "ambiguous": {
+        "witnesses": [
+          "true",
+          "x"
+        ],
+        "inputs": [
+          false
+        ],
+        "outputs": [
+          true,
+          false
+        ],
+        "expected_value_guidance": "You decide the expected value because there is no specification."
+      }
+    }
+  },
+  "implementation_conformance": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
+  },
+  "metadata": {
+    "function_name": "f",
+    "signature": "fn f(x: bool) -> bool",
+    "parameters": [
+      "x"
+    ],
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 1
+    },
+    "input_domain_size": 2,
+    "max_candidates": 100000,
+    "generated_count": 8427,
+    "truncated": false,
+    "verified": [
+      "Test Consistency",
+      "Test Realisability",
+      "Test Sufficiency",
+      "Implementation–Test Conformance"
+    ],
+    "not_verified": [],
+    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  },
+  "execution": {
+    "ran": {
+      "path": "self_contained",
+      "tested": [
+        {
+          "inputs": [
+            true
+          ],
+          "expected": true,
+          "outcome": {
+            "kind": "returned",
+            "output": true
+          }
+        },
+        {
+          "inputs": [
+            false
+          ],
+          "expected": true,
+          "outcome": {
+            "kind": "returned",
+            "output": false
+          }
+        },
+        {
+          "inputs": [
+            true
+          ],
+          "expected": false,
+          "negative": true,
+          "outcome": {
+            "kind": "panic",
+            "message": "boom"
+          }
+        },
+        {
+          "inputs": [
+            false
+          ],
+          "expected": false,
+          "outcome": {
+            "kind": "timeout",
+            "timeout_ms": 5000
+          }
+        }
+      ],
+      "samples": [
+        {
+          "inputs": [
+            true
+          ],
+          "outcome": {
+            "kind": "returned",
+            "output": false
+          }
+        }
+      ],
+      "samples_note": "sampling was capped for this recording",
+      "candidate": {
+        "compared_points": 2,
+        "agrees": false,
+        "first_disagreement": {
+          "inputs": [
+            false
+          ],
+          "candidate_output": false,
+          "outcome": {
+            "kind": "returned",
+            "output": true
+          }
+        }
+      }
+    }
+  }
+}

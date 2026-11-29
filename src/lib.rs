@@ -24,10 +24,17 @@
 //! The [frontend] lowers source into [ir] expressions and [contract] test cases.
 //! [semantics] evaluates expressions and [candidate] enumerates the bounded class.
 //! [analyzer] builds diagnoses and evidence, and [report] formats them as text or JSON.
+//!
+//! Execution is a separate, opt-in layer: [execute] runs the real function in a
+//! generated harness on the readable tests' inputs (and, on request, on untested
+//! points of a stated domain) and reports the measured outputs as an additional
+//! section. It never runs unless explicitly requested, and it never changes the
+//! static checks.
 
 pub mod analyzer;
 pub mod candidate;
 pub mod contract;
+pub mod execute;
 pub mod frontend;
 pub mod ir;
 pub mod report;

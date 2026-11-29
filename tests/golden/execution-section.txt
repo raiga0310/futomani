@@ -1,0 +1,36 @@
+Target: f
+Signature: fn f(x: bool) -> bool
+Candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
+Maximum nodes: 7; arity: 1
+Input domain: all 2 Boolean assignments
+Exploration: 8427 expressions visited (cap: 100000, truncated: false)
+Guarantee scope: C_k at the stated node bound
+
+A1. Test Consistency: Satisfied
+  Duplicate test cases ignored: 0
+
+A2. Test Realisability: Satisfied
+
+B. Test Sufficiency: Violated
+  Witness: true → true
+  Witness: x → false
+  Distinguishing input: (false)
+  Suggested additional test:
+  assert_eq!(f(false), /* expected: your call */);
+  You decide the expected value because there is no specification.
+
+C. Implementation–Test Conformance: Satisfied
+
+Execution (opt-in): generated harness including the implementation file
+  Tested points: 1 of 4 agree with the readable tests
+  Disagreement: (false) returned false; the test expects true
+  Failure: (true) panicked: boom
+  Failure: (false) timed out after 5000 ms
+  Sampled untested points (concrete points; each output is measured at that point only):
+  (true) -> false
+  Sampling note: sampling was capped for this recording
+  Unique candidate (check B): disagrees at (false): candidate false, measured -> true
+
+Verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
+Not verified: none
+Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

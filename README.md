@@ -87,6 +87,34 @@ the remaining checks proceed on the in-domain tests.
 `--max-nodes` defaults to 7. `--max-candidates` defaults to 100,000 and caps
 the number of expressions visited before truth-table deduplication.
 
+### Executing the implementation (opt-in)
+
+Static conformance only reaches bodies in the supported grammar. With
+`--execute`, the real function is also run in a generated harness and the
+measured outputs are reported as an additional section: agreement with the
+readable tests on their inputs, and — when the sufficiency check pinned a
+unique candidate — agreement with that candidate. Nothing is executed
+unless the flag is given, and the static checks are unchanged either way.
+
+```sh
+cargo run -- analyze \
+  --implementation examples/eligible/implementation.rs \
+  --tests examples/eligible/tests.rs \
+  --function eligible --execute
+```
+
+By default the harness includes the implementation file, which suits
+implementations that compile on their own. With `--manifest-path <path to
+the target crate's Cargo.toml>`, the harness instead depends on that crate
+by path and calls the public function, inheriting the crate's toolchain,
+edition and features through cargo; the target crate is never modified.
+Each point runs in its own process under `--execute-timeout-ms` (default
+5000): a panic or a timeout is recorded as a failure row for that point,
+never as a crash of the tool. `--execute-sample-stated` additionally runs
+untested points of stated domains and reports their outputs as concrete
+samples; inferred domains are never sampled, because their rows are
+interval representatives rather than points the code stated.
+
 ## Output
 
 `--format text` is the default. `--format json` emits the three checks with

@@ -1,0 +1,1348 @@
+//! Opt-in execution of the target function (redesign D24).
+//!
+//! Nothing in this module runs unless the caller explicitly asks:
+//! the CLI gates it behind `--execute`. When it runs, a throwaway
+//! harness crate is generated in a scratch directory and the target
+//! function is executed there, once per sampled point, each time in
+//! its own process with a timeout. Two harness shapes exist:
+//!
+//! - *Self-contained*: the harness `include!`s the implementation
+//!   file, for implementations that compile on their own.
+//! - *Crate*: the harness depends on the target crate by path and
+//!   calls the public function, so the target's toolchain, edition
+//!   and dependencies apply through cargo. The target crate is
+//!   never modified.
+//!
+//! The sampled points are the readable test cases' inputs. Untested
+//! points of a *stated* domain may be added behind their own
+//! option; rows of an inferred domain are never sampled, because
+//! they are interval representatives of the candidate class, not
+//! points the code ever named, and a measurement at a
+//! representative is not a claim about the function on the whole
+//! interval.
+//!
+//! The results are an additional section of the report model. They
+//! never replace or alter the static conformance verdict.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::analyzer::SufficiencyEvidence;
+use crate::contract::{TestCase, is_false};
+use crate::ir::{Signature, Ty, Value};
+use crate::semantics::{assignments, eval};
+
+/// Default per-point timeout for execution, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+
+/// How long a harness build may take before execution is given up
+/// as unavailable. Building a path dependency the first time can
+/// legitimately take minutes; the bound exists so a stuck build
+/// cannot hang the CLI forever.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Upper bound on additionally sampled untested points, so a wide
+/// stated domain cannot turn one run into thousands of processes.
+const MAX_SAMPLED_POINTS: usize = 256;
+
+/// Upper bound on candidate call paths tried for the crate harness.
+const MAX_PATH_ATTEMPTS: usize = 4;
+
+/// Poll interval while waiting on a child process.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Marker the harness prints before a measured output.
+const OUTPUT_MARKER: &str = "CL_OUT ";
+/// Marker the harness prints before a panic message.
+const PANIC_MARKER: &str = "CL_PANIC ";
+
+/// How execution was requested: which harness shape, whether
+/// stated-domain points are sampled, and the per-point timeout.
+#[derive(Debug, Clone)]
+pub struct ExecutionOptions {
+    /// Path to the target crate's `Cargo.toml`. When present, the
+    /// crate harness is used; when absent, the self-contained one.
+    pub manifest_path: Option<PathBuf>,
+    /// Also execute untested points of stated domains and report
+    /// the measured outputs as samples.
+    pub sample_stated: bool,
+    /// Per-point timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        Self {
+            manifest_path: None,
+            sample_stated: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }
+    }
+}
+
+/// The outcome of an execution run, as an additional report
+/// section. Absent from the report unless execution was requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionSection {
+    /// Execution could not run at all; the reason summarises why
+    /// (a harness that does not compile, a generic target, no
+    /// points to run, ...). This is not a conformance failure.
+    Unavailable {
+        /// Why execution was unavailable.
+        reason: String,
+    },
+    /// Execution ran; per-point outcomes follow.
+    Ran(ExecutionResults),
+}
+
+/// Which harness shape produced the results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPath {
+    /// The harness included the implementation file directly.
+    SelfContained,
+    /// The harness depended on the target crate by path.
+    CrateDependency,
+}
+
+impl ExecutionPath {
+    /// Wording naming this harness shape in text reports.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::SelfContained => "generated harness including the implementation file",
+            Self::CrateDependency => "generated harness depending on the target crate by path",
+        }
+    }
+}
+
+/// Per-point results of a completed execution run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExecutionResults {
+    /// Which harness shape produced these results.
+    pub path: ExecutionPath,
+    /// One row per readable test case, in suite order, with exact
+    /// duplicates removed.
+    pub tested: Vec<TestedPoint>,
+    /// Rows for additionally sampled untested points of a stated
+    /// domain, in domain order. Empty unless stated-domain
+    /// sampling was requested and applied; omitted from JSON
+    /// when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<SampledPoint>,
+    /// Why stated-domain sampling was limited or skipped, when it
+    /// was requested but did not fully apply. Omitted from JSON
+    /// when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples_note: Option<String>,
+    /// Agreement between the measured outputs and the unique
+    /// candidate behavior pinned by the realisability and
+    /// sufficiency checks, when they pinned one. Omitted from
+    /// JSON when there is no unique candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateAgreement>,
+}
+
+impl ExecutionResults {
+    /// How many tested points agree with their test case.
+    #[must_use]
+    pub fn tested_agreeing(&self) -> usize {
+        self.tested.iter().filter(|point| point.agrees()).count()
+    }
+}
+
+/// One readable test case and what executing it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestedPoint {
+    /// Arguments of the test case, in signature order.
+    pub inputs: Vec<Value>,
+    /// Output the test requires (or excludes, when negative).
+    pub expected: Value,
+    /// The test is a negative expectation (`assert_ne!`): it is
+    /// met when the function does *not* produce `expected`.
+    /// Omitted from JSON when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub negative: bool,
+    /// What the call did.
+    pub outcome: PointOutcome,
+}
+
+impl TestedPoint {
+    /// Whether the outcome meets the test case: a returned output
+    /// equal to the expected value (or, for a negative case,
+    /// different from the excluded value). A panic or a timeout
+    /// never meets a test case.
+    #[must_use]
+    pub fn agrees(&self) -> bool {
+        match &self.outcome {
+            PointOutcome::Returned { output } => {
+                if self.negative {
+                    output != &self.expected
+                } else {
+                    output == &self.expected
+                }
+            }
+            PointOutcome::Panic { .. } | PointOutcome::Timeout { .. } => false,
+        }
+    }
+}
+
+/// One additionally sampled untested point and its measured
+/// outcome. A sample is a concrete point: the output is what the
+/// function produced at exactly that point, and claims nothing
+/// about neighbouring values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SampledPoint {
+    /// Arguments of the sampled point, in signature order.
+    pub inputs: Vec<Value>,
+    /// What the call did.
+    pub outcome: PointOutcome,
+}
+
+/// What one executed call did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PointOutcome {
+    /// The call returned this output.
+    Returned {
+        /// The measured output.
+        output: Value,
+    },
+    /// The call panicked; the row records the panic message.
+    Panic {
+        /// The panic payload rendered as text, or a note that the
+        /// harness process ended without reporting one.
+        message: String,
+    },
+    /// The call did not finish within the per-point timeout and
+    /// its process was killed.
+    Timeout {
+        /// The timeout that expired, in milliseconds.
+        timeout_ms: u64,
+    },
+}
+
+/// Agreement between the measured outputs and the unique candidate
+/// behavior, over the sampled points that lie in the analysis
+/// domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateAgreement {
+    /// Sampled points that have a candidate output to compare
+    /// against.
+    pub compared_points: usize,
+    /// Whether every compared point agreed.
+    pub agrees: bool,
+    /// The first point where measurement and candidate disagreed,
+    /// when any. Omitted from JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_disagreement: Option<CandidateDisagreement>,
+}
+
+/// The first sampled point where the measured behavior left the
+/// unique candidate behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateDisagreement {
+    /// Arguments of the point, in signature order.
+    pub inputs: Vec<Value>,
+    /// Output of the unique candidate at this point.
+    pub candidate_output: Value,
+    /// What the call did instead.
+    pub outcome: PointOutcome,
+}
+
+/// The unique candidate's output per domain row, as a map from
+/// inputs to output, when the sufficiency evidence pins exactly
+/// one behavior. `None` for ambiguous, unknown, or unsupported
+/// sufficiency — there is then nothing to compare execution
+/// against.
+#[must_use]
+pub fn candidate_outputs(
+    signature: &Signature,
+    evidence: Option<&SufficiencyEvidence>,
+) -> Option<BTreeMap<Vec<Value>, Value>> {
+    let rows = domain_rows(signature);
+    let outputs: Vec<Value> = match evidence {
+        Some(SufficiencyEvidence::Unique(representative)) => {
+            if representative.truth_table.len() != rows.len() {
+                return None;
+            }
+            representative
+                .truth_table
+                .iter()
+                .copied()
+                .map(Value::Bool)
+                .collect()
+        }
+        Some(SufficiencyEvidence::UniqueValued(representative)) => {
+            if representative.outputs.len() != rows.len() {
+                return None;
+            }
+            representative.outputs.clone()
+        }
+        Some(SufficiencyEvidence::Ambiguous(_)) | None => return None,
+    };
+    Some(rows.into_iter().zip(outputs).collect())
+}
+
+/// The analysis domain rows, in the order candidate behaviors are
+/// tabulated: every assignment of the parameter types, filtered
+/// by the signature's precondition when one was read.
+fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
+    let rows = assignments(signature.param_types());
+    match signature.precondition() {
+        Some(precondition) => rows
+            .into_iter()
+            .filter(|row| eval(precondition, row))
+            .collect(),
+        None => rows,
+    }
+}
+
+/// Executes the target function on the sampled points and returns
+/// the report section. Every failure to run — an uncompilable
+/// harness, a generic target, no points — is an
+/// [`ExecutionSection::Unavailable`] with the reason, never a
+/// panic and never a conformance verdict.
+///
+/// `tests` are the readable test cases; their inputs are always
+/// sampled. `candidate` is the unique candidate's outputs per
+/// domain row, from [`candidate_outputs`], when one was pinned.
+#[must_use]
+pub fn run(
+    signature: &Signature,
+    implementation_source: &str,
+    implementation_path: &Path,
+    tests: &[TestCase],
+    candidate: Option<&BTreeMap<Vec<Value>, Value>>,
+    options: &ExecutionOptions,
+) -> ExecutionSection {
+    if let Some(reason) = generic_target_reason(implementation_source, signature.name()) {
+        return ExecutionSection::Unavailable { reason };
+    }
+    let tested = dedupe_tests(tests);
+    let (samples, samples_note) = if options.sample_stated {
+        stated_samples(signature, &tested)
+    } else {
+        (Vec::new(), None)
+    };
+    let mut points: Vec<Vec<Value>> = tested.iter().map(|test| test.inputs.clone()).collect();
+    points.extend(samples.iter().cloned());
+    if points.is_empty() {
+        return ExecutionSection::Unavailable {
+            reason: "there are no points to execute: the suite has no readable test cases and no \
+                 stated-domain points were sampled"
+                .to_owned(),
+        };
+    }
+    let timeout = Duration::from_millis(options.timeout_ms);
+    let (path, outcomes) = match options.manifest_path.as_deref() {
+        Some(manifest) => {
+            match run_crate(signature, implementation_path, manifest, &points, timeout) {
+                Ok(outcomes) => (ExecutionPath::CrateDependency, outcomes),
+                Err(reason) => return ExecutionSection::Unavailable { reason },
+            }
+        }
+        None => match run_self_contained(signature, implementation_path, &points, timeout) {
+            Ok(outcomes) => (ExecutionPath::SelfContained, outcomes),
+            Err(reason) => return ExecutionSection::Unavailable { reason },
+        },
+    };
+    let (tested_outcomes, sample_outcomes) = outcomes.split_at(tested.len());
+    let tested_points: Vec<TestedPoint> = tested
+        .into_iter()
+        .zip(tested_outcomes.iter())
+        .map(|(test, outcome)| TestedPoint {
+            inputs: test.inputs,
+            expected: test.expected,
+            negative: test.negative,
+            outcome: outcome.clone(),
+        })
+        .collect();
+    let sampled_points: Vec<SampledPoint> = samples
+        .into_iter()
+        .zip(sample_outcomes.iter())
+        .map(|(inputs, outcome)| SampledPoint {
+            inputs,
+            outcome: outcome.clone(),
+        })
+        .collect();
+    let candidate = candidate.map(|outputs| {
+        compare_candidate(
+            outputs,
+            tested_points.iter().map(point_view).chain(
+                sampled_points
+                    .iter()
+                    .map(|point| (&point.inputs, &point.outcome)),
+            ),
+        )
+    });
+    ExecutionSection::Ran(ExecutionResults {
+        path,
+        tested: tested_points,
+        samples: sampled_points,
+        samples_note,
+        candidate,
+    })
+}
+
+fn point_view(point: &TestedPoint) -> (&Vec<Value>, &PointOutcome) {
+    (&point.inputs, &point.outcome)
+}
+
+/// Compares measured outcomes against the unique candidate's
+/// outputs on the points that lie in the analysis domain.
+fn compare_candidate<'a>(
+    outputs: &BTreeMap<Vec<Value>, Value>,
+    points: impl Iterator<Item = (&'a Vec<Value>, &'a PointOutcome)>,
+) -> CandidateAgreement {
+    let mut compared_points = 0_usize;
+    let mut first_disagreement = None;
+    for (inputs, outcome) in points {
+        let Some(candidate_output) = outputs.get(inputs) else {
+            continue;
+        };
+        compared_points = compared_points.saturating_add(1);
+        let agrees =
+            matches!(outcome, PointOutcome::Returned { output } if output == candidate_output);
+        if !agrees && first_disagreement.is_none() {
+            first_disagreement = Some(CandidateDisagreement {
+                inputs: inputs.clone(),
+                candidate_output: candidate_output.clone(),
+                outcome: outcome.clone(),
+            });
+        }
+    }
+    CandidateAgreement {
+        compared_points,
+        agrees: first_disagreement.is_none(),
+        first_disagreement,
+    }
+}
+
+/// Removes exact duplicate test cases (same inputs, same expected
+/// value, same polarity), keeping the first occurrence of each.
+fn dedupe_tests(tests: &[TestCase]) -> Vec<TestCase> {
+    let mut seen = BTreeSet::new();
+    tests
+        .iter()
+        .filter(|test| seen.insert((test.inputs.clone(), test.expected.clone(), test.negative)))
+        .cloned()
+        .collect()
+}
+
+/// The untested points of a stated domain, and a note when
+/// sampling did not fully apply.
+///
+/// Sampling is all-or-nothing across integer parameters: when any
+/// integer parameter's domain is inferred, its rows are interval
+/// representatives of the candidate class rather than points the
+/// code stated, so nothing is sampled and the note says why.
+/// Finite parameter types contribute their exact values.
+fn stated_samples(signature: &Signature, tested: &[TestCase]) -> (Vec<Vec<Value>>, Option<String>) {
+    for (param, ty) in signature.params().iter().zip(signature.param_types()) {
+        if ty.inferred_domain().is_some() {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "no untested points were sampled: parameter `{param}` has an inferred \
+                     domain, whose rows are interval representatives, and a measurement at a \
+                     representative does not speak for the function on the interval"
+                )),
+            );
+        }
+    }
+    let tested_inputs: BTreeSet<&[Value]> =
+        tested.iter().map(|test| test.inputs.as_slice()).collect();
+    let untested: Vec<Vec<Value>> = domain_rows(signature)
+        .into_iter()
+        .filter(|row| !tested_inputs.contains(row.as_slice()))
+        .collect();
+    if untested.len() > MAX_SAMPLED_POINTS {
+        let total = untested.len();
+        let kept: Vec<Vec<Value>> = untested.into_iter().take(MAX_SAMPLED_POINTS).collect();
+        return (
+            kept,
+            Some(format!(
+                "sampling was capped: {total} untested points in the stated domain, of which \
+                 the first {MAX_SAMPLED_POINTS} in domain order were executed"
+            )),
+        );
+    }
+    (untested, None)
+}
+
+/// Why a generic target cannot be executed, when the target
+/// declaration in the source has generic parameters.
+///
+/// The frontend admits only plain signatures, so a generic target
+/// normally fails before execution is reached; this guard keeps
+/// the executor's own boundary honest for direct callers. A
+/// generic function could only run monomorphised at concrete
+/// types, and the readable tests are read against a plain
+/// signature, so they never determine the type parameters.
+fn generic_target_reason(source: &str, target: &str) -> Option<String> {
+    let file = syn::parse_file(source).ok()?;
+    let function = file.items.iter().find_map(|item| match item {
+        syn::Item::Fn(function) if function.sig.ident == target => Some(function),
+        _ => None,
+    })?;
+    let generics = &function.sig.generics;
+    if generics.params.is_empty() && generics.where_clause.is_none() {
+        return None;
+    }
+    Some(format!(
+        "the target function `{target}` is generic; execution would need concrete types for \
+         its type parameters, and the readable tests do not determine them"
+    ))
+}
+
+/// A scratch directory for one execution run, removed on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = env::temp_dir();
+        loop {
+            let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(
+                "contract-lens-execute-{}-{count}",
+                std::process::id()
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(format!(
+                        "the harness scratch directory {} could not be created: {error}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The cargo program: the one that built this binary when known,
+/// else `cargo` from `PATH`.
+fn cargo_program() -> OsString {
+    env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
+}
+
+/// How a waited-on child ended.
+enum Waited {
+    /// The child exited with this status.
+    Exited(ExitStatus),
+    /// The timeout expired; the child was killed.
+    TimedOut,
+}
+
+/// Waits for a child, polling, and kills it once `timeout` passes.
+fn wait_for(child: &mut Child, timeout: Duration) -> std::io::Result<Waited> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Waited::Exited(status));
+        }
+        if start.elapsed() >= timeout {
+            child.kill()?;
+            child.wait()?;
+            return Ok(Waited::TimedOut);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Runs a command with stdout and stderr redirected to files (so a
+/// verbose or chatty child cannot deadlock on a full pipe), waits
+/// at most `timeout`, and returns its exit status.
+fn run_captured(
+    command: &mut Command,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    timeout: Duration,
+) -> Result<ExitStatus, String> {
+    let stdout_file = fs::File::create(stdout_path)
+        .map_err(|error| format!("could not create {}: {error}", stdout_path.display()))?;
+    let stderr_file = fs::File::create(stderr_path)
+        .map_err(|error| format!("could not create {}: {error}", stderr_path.display()))?;
+    let mut child = command
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "could not start {}: {error}",
+                command.get_program().to_string_lossy()
+            )
+        })?;
+    match wait_for(&mut child, timeout) {
+        Ok(Waited::Exited(status)) => Ok(status),
+        Ok(Waited::TimedOut) => Err(format!(
+            "the command did not finish within {} seconds",
+            timeout.as_secs()
+        )),
+        Err(error) => Err(format!("waiting on the command failed: {error}")),
+    }
+}
+
+/// Reads a file the harness or cargo wrote, tolerating its absence.
+fn read_log(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Summarises a failed build from its captured stderr: the first
+/// `error` line, or the last non-empty line when there is none,
+/// truncated so the report stays readable.
+fn summarize_compiler_errors(stderr: &str) -> String {
+    let first_error = stderr
+        .lines()
+        .find(|line| line.starts_with("error"))
+        .map(str::trim);
+    let fallback = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim);
+    let line = first_error.or(fallback).unwrap_or("unknown compiler error");
+    line.chars().take(240).collect()
+}
+
+/// Builds the harness crate in `dir` and returns the binary path.
+/// `working_dir` is where cargo runs, which is how the crate
+/// harness inherits the target crate's toolchain file.
+fn build_harness(dir: &Path, working_dir: &Path) -> Result<PathBuf, String> {
+    let stderr_path = dir.join("build.log");
+    let mut command = Command::new(cargo_program());
+    command
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(dir.join("Cargo.toml"))
+        .current_dir(working_dir)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env("CARGO_TERM_COLOR", "never")
+        .stdout(Stdio::null());
+    let status = run_captured(
+        &mut command,
+        &dir.join("build.out"),
+        &stderr_path,
+        BUILD_TIMEOUT,
+    )
+    .map_err(|reason| format!("the harness build failed to run: {reason}"))?;
+    if !status.success() {
+        return Err(format!(
+            "the harness did not compile: {}",
+            summarize_compiler_errors(&read_log(&stderr_path))
+        ));
+    }
+    Ok(dir
+        .join("target")
+        .join("debug")
+        .join(format!("contract-lens-harness{}", env::consts::EXE_SUFFIX)))
+}
+
+/// Executes one point in its own harness process, bounded by the
+/// per-point timeout. A hang becomes a timeout row and a crash a
+/// panic row, so one bad point never ends the run.
+fn run_point(
+    binary: &Path,
+    dir: &Path,
+    index: usize,
+    timeout: Duration,
+    timeout_ms: u64,
+    return_ty: &Ty,
+) -> PointOutcome {
+    let log_path = dir.join("point.log");
+    let Ok(log_file) = fs::File::create(&log_path) else {
+        return PointOutcome::Panic {
+            message: format!("could not create {}", log_path.display()),
+        };
+    };
+    let spawned = Command::new(binary)
+        .arg(index.to_string())
+        .current_dir(dir)
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            return PointOutcome::Panic {
+                message: format!("the harness process could not be started: {error}"),
+            };
+        }
+    };
+    match wait_for(&mut child, timeout) {
+        Ok(Waited::TimedOut) => PointOutcome::Timeout { timeout_ms },
+        Ok(Waited::Exited(status)) => interpret_point_log(&read_log(&log_path), status, return_ty),
+        Err(error) => PointOutcome::Panic {
+            message: format!("waiting on the harness process failed: {error}"),
+        },
+    }
+}
+
+/// Reads a finished point's outcome from its log: the last marker
+/// line the harness printed. Target code may print its own output
+/// before the marker; a process that ended with no marker (an
+/// abort, a stack overflow) is recorded as a panic row.
+fn interpret_point_log(log: &str, status: ExitStatus, return_ty: &Ty) -> PointOutcome {
+    for line in log.lines().rev() {
+        if let Some(text) = line.strip_prefix(OUTPUT_MARKER) {
+            return match parse_output(text.trim(), return_ty) {
+                Some(output) => PointOutcome::Returned { output },
+                None => PointOutcome::Panic {
+                    message: format!(
+                        "the harness reported an output that does not parse as {}: {}",
+                        return_ty.rust_source(),
+                        text.trim()
+                    ),
+                },
+            };
+        }
+        if let Some(message) = line.strip_prefix(PANIC_MARKER) {
+            return PointOutcome::Panic {
+                message: message.trim().to_owned(),
+            };
+        }
+    }
+    PointOutcome::Panic {
+        message: format!("the harness process exited ({status}) without reporting a result"),
+    }
+}
+
+/// Parses a measured output back into a value of the return type.
+fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
+    match return_ty {
+        Ty::Bool => match text {
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        Ty::Int { .. } => text.parse::<i64>().ok().map(Value::Int),
+        Ty::Option(_) => match text {
+            "None" => Some(Value::Option(None)),
+            "Some(true)" => Some(Value::Option(Some(true))),
+            "Some(false)" => Some(Value::Option(Some(false))),
+            _ => None,
+        },
+        Ty::Enum { name, variants } => variants
+            .iter()
+            .any(|variant| text == format!("{name}::{variant}"))
+            .then(|| Value::Variant(text.to_owned())),
+    }
+}
+
+/// Runs every point through an already-built harness binary.
+fn run_all_points(
+    binary: &Path,
+    dir: &Path,
+    points: &[Vec<Value>],
+    timeout: Duration,
+    timeout_ms: u64,
+    return_ty: &Ty,
+) -> Vec<PointOutcome> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(index, _)| run_point(binary, dir, index, timeout, timeout_ms, return_ty))
+        .collect()
+}
+
+/// The self-contained path: the harness includes the
+/// implementation file and calls the target by name.
+fn run_self_contained(
+    signature: &Signature,
+    implementation_path: &Path,
+    points: &[Vec<Value>],
+    timeout: Duration,
+) -> Result<Vec<PointOutcome>, String> {
+    let scratch = ScratchDir::new()?;
+    let dir = scratch.path();
+    let absolute = fs::canonicalize(implementation_path).map_err(|error| {
+        format!(
+            "the implementation file {} could not be located: {error}",
+            implementation_path.display()
+        )
+    })?;
+    write_harness_crate(dir, None)?;
+    let call = signature.name().to_owned();
+    let main = harness_main(Some(&absolute), &call, signature, points);
+    fs::write(dir.join("src").join("main.rs"), main)
+        .map_err(|error| format!("could not write the harness source: {error}"))?;
+    let binary = build_harness(dir, dir)?;
+    Ok(run_all_points(
+        &binary,
+        dir,
+        points,
+        timeout,
+        timeout.as_millis().try_into().unwrap_or(u64::MAX),
+        signature.return_ty(),
+    ))
+}
+
+/// Writes the harness crate's manifest and source directory. The
+/// manifest declares its own empty workspace so the harness never
+/// joins a workspace an ancestor directory might define.
+fn write_harness_crate(dir: &Path, dependency: Option<(&str, &Path)>) -> Result<(), String> {
+    let mut manifest = String::from(
+        "[package]\nname = \"contract-lens-harness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    if let Some((crate_name, crate_dir)) = dependency {
+        // Writing into a String is infallible.
+        let _ = writeln!(
+            manifest,
+            "\n[dependencies]\n{crate_name} = {{ path = {:?} }}",
+            crate_dir.display().to_string()
+        );
+    }
+    fs::create_dir_all(dir.join("src"))
+        .map_err(|error| format!("could not create the harness directory: {error}"))?;
+    fs::write(dir.join("Cargo.toml"), manifest)
+        .map_err(|error| format!("could not write the harness manifest: {error}"))?;
+    Ok(())
+}
+
+/// Generates the harness `main.rs`: a table of the sampled points,
+/// each evaluated in `catch_unwind` and reported on one marker
+/// line. `include` is the implementation file for the
+/// self-contained path; `call` is the function name there, or the
+/// full crate path for the crate path.
+fn harness_main(
+    include: Option<&Path>,
+    call: &str,
+    signature: &Signature,
+    points: &[Vec<Value>],
+) -> String {
+    let mut arms = String::new();
+    for (index, inputs) in points.iter().enumerate() {
+        let rendered = render_call(call, signature, inputs);
+        // Writing into a String is infallible.
+        let _ = writeln!(arms, "            {index} => {rendered},");
+    }
+    let mut main = include.map_or_else(String::new, |path| {
+        format!("include!({:?});\n\n", path.display().to_string())
+    });
+    main.push_str("use std::io::Write as _;\n\n");
+    main.push_str(
+        "fn __cl_panic_message(payload: &(dyn std::any::Any + Send)) -> String {\n    \
+         if let Some(message) = payload.downcast_ref::<&str>() {\n        \
+         (*message).to_string()\n    \
+         } else if let Some(message) = payload.downcast_ref::<String>() {\n        \
+         message.clone()\n    \
+         } else {\n        \
+         \"unknown panic\".to_string()\n    \
+         }\n\
+         }\n\n",
+    );
+    main.push_str(
+        "fn main() {\n    \
+         std::panic::set_hook(Box::new(|_| {}));\n    \
+         let Some(index) = std::env::args()\n        \
+         .nth(1)\n        \
+         .and_then(|arg| arg.parse::<usize>().ok())\n    \
+         else {\n        \
+         std::process::exit(2);\n    \
+         };\n    \
+         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> String {\n        \
+         match index {\n",
+    );
+    main.push_str(&arms);
+    main.push_str(
+        "            _ => std::process::exit(2),\n        \
+         }\n    \
+         }));\n    \
+         let mut stdout = std::io::stdout().lock();\n    \
+         match result {\n        \
+         Ok(text) => {\n            \
+         let _ = writeln!(stdout, \"",
+    );
+    main.push_str(OUTPUT_MARKER);
+    main.push_str(
+        "{text}\");\n        \
+         }\n        \
+         Err(payload) => {\n            \
+         let _ = writeln!(stdout, \"",
+    );
+    main.push_str(PANIC_MARKER);
+    main.push_str(
+        "{}\", __cl_panic_message(&*payload));\n        \
+         }\n    \
+         }\n    \
+         let _ = stdout.flush();\n\
+         }\n",
+    );
+    main
+}
+
+/// Renders one call of the target as an expression producing the
+/// output's canonical text form, for the harness's point table.
+fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> String {
+    let args = signature
+        .param_types()
+        .iter()
+        .zip(inputs)
+        .map(|(ty, value)| argument_literal(value, ty))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let call = format!("{call}({args})");
+    match signature.return_ty() {
+        Ty::Bool | Ty::Int { .. } => format!("format!(\"{{}}\", {call})"),
+        Ty::Option(_) => format!(
+            "match {call} {{ None => \"None\".to_string(), Some(value) => format!(\"Some({{value}})\"), }}"
+        ),
+        Ty::Enum { name, variants } => {
+            let arms = variants
+                .iter()
+                .map(|variant| format!("{name}::{variant} => \"{name}::{variant}\".to_string()"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("match {call} {{ {arms} }}")
+        }
+    }
+}
+
+/// Renders a value as a Rust expression of the parameter's type.
+/// Integers go through an `as` cast from a plain literal (or the
+/// `i64` extremes, whose bare literals do not parse), so the
+/// literal always denotes exactly the domain value.
+fn argument_literal(value: &Value, ty: &Ty) -> String {
+    match (value, ty) {
+        (Value::Int(value), Ty::Int { name, .. }) => {
+            let core = match *value {
+                i64::MIN => "i64::MIN".to_owned(),
+                i64::MAX => "i64::MAX".to_owned(),
+                _ => value.to_string(),
+            };
+            format!("({core} as {name})")
+        }
+        _ => value.render(),
+    }
+}
+
+/// The crate path: the harness depends on the target crate by
+/// path and calls the public function. Candidate paths to the
+/// function are tried in order — public re-exports first, since
+/// they are the crate's intended surface — and the first one that
+/// compiles is used. The target crate is never modified.
+fn run_crate(
+    signature: &Signature,
+    implementation_path: &Path,
+    manifest_path: &Path,
+    points: &[Vec<Value>],
+    timeout: Duration,
+) -> Result<Vec<PointOutcome>, String> {
+    if let Some(ty) = enum_in_signature(signature) {
+        return Err(format!(
+            "the signature uses the enum `{ty}`, whose variants cannot be named from outside \
+             the target crate without knowing the enum's module path; the crate harness \
+             supports bool, integer, and Option<bool> types"
+        ));
+    }
+    let target = read_target_crate(manifest_path)?;
+    let candidates = candidate_call_paths(&target, implementation_path, signature.name());
+    if candidates.is_empty() {
+        return Err(format!(
+            "no path to a public `{}` was found in the crate at {}",
+            signature.name(),
+            manifest_path.display()
+        ));
+    }
+    let scratch = ScratchDir::new()?;
+    let dir = scratch.path();
+    write_harness_crate(dir, Some((&target.lib_name, &target.crate_dir)))?;
+    let mut last_error = String::new();
+    for call in candidates.iter().take(MAX_PATH_ATTEMPTS) {
+        let main = harness_main(None, call, signature, points);
+        fs::write(dir.join("src").join("main.rs"), main)
+            .map_err(|error| format!("could not write the harness source: {error}"))?;
+        match build_harness(dir, &target.crate_dir) {
+            Ok(binary) => {
+                return Ok(run_all_points(
+                    &binary,
+                    dir,
+                    points,
+                    timeout,
+                    timeout.as_millis().try_into().unwrap_or(u64::MAX),
+                    signature.return_ty(),
+                ));
+            }
+            Err(reason) => last_error = reason,
+        }
+    }
+    Err(format!(
+        "the harness did not compile for any of the {} candidate path(s) to `{}`; last error: \
+         {last_error}",
+        candidates.len().min(MAX_PATH_ATTEMPTS),
+        signature.name()
+    ))
+}
+
+/// The name of an enum type used by the signature, if any: enum
+/// values are the one form the crate harness cannot construct.
+fn enum_in_signature(signature: &Signature) -> Option<String> {
+    let enum_name = |ty: &Ty| match ty {
+        Ty::Enum { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    signature
+        .param_types()
+        .iter()
+        .find_map(enum_name)
+        .or_else(|| enum_name(signature.return_ty()))
+}
+
+/// What the crate harness needs to know about the target crate.
+struct TargetCrate {
+    /// Library target name, used as the dependency and extern
+    /// crate name.
+    lib_name: String,
+    /// Directory holding the target's `Cargo.toml`.
+    crate_dir: PathBuf,
+    /// Directory holding the library's source root file.
+    lib_root_dir: PathBuf,
+    /// The library's root source file.
+    lib_src: PathBuf,
+}
+
+/// Reads the target crate's library target through
+/// `cargo metadata`, so names come from cargo rather than from
+/// parsing TOML by hand.
+fn read_target_crate(manifest_path: &Path) -> Result<TargetCrate, String> {
+    let crate_dir = manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("{} has no parent directory", manifest_path.display()))?;
+    let scratch = ScratchDir::new()?;
+    let stdout_path = scratch.path().join("metadata.json");
+    let mut command = Command::new(cargo_program());
+    command
+        .arg("metadata")
+        .arg("--format-version")
+        .arg("1")
+        .arg("--no-deps")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .current_dir(&crate_dir);
+    let status = run_captured(
+        &mut command,
+        &stdout_path,
+        &scratch.path().join("metadata.err"),
+        BUILD_TIMEOUT,
+    )
+    .map_err(|reason| format!("`cargo metadata` on the target crate failed: {reason}"))?;
+    if !status.success() {
+        return Err(format!(
+            "the target crate at {} could not be read: {}",
+            manifest_path.display(),
+            summarize_compiler_errors(&read_log(&scratch.path().join("metadata.err")))
+        ));
+    }
+    let text = read_log(&stdout_path);
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("`cargo metadata` output did not parse: {error}"))?;
+    let canonical_manifest =
+        fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    let packages = json
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("`cargo metadata` output has no packages")?;
+    let package = packages
+        .iter()
+        .find(|package| {
+            package
+                .get("manifest_path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| {
+                    fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+                        == canonical_manifest
+                })
+        })
+        .ok_or("the target manifest does not name a package (a virtual workspace manifest cannot be a path dependency)")?;
+    let targets = package
+        .get("targets")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("the target package has no targets")?;
+    let lib = targets
+        .iter()
+        .find(|target| {
+            target
+                .get("kind")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|kinds| {
+                    kinds
+                        .iter()
+                        .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib")))
+                })
+        })
+        .ok_or("the target package has no library target")?;
+    let lib_name = lib
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the library target has no name")?
+        .replace('-', "_");
+    let lib_src = PathBuf::from(
+        lib.get("src_path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("the library target has no source path")?,
+    );
+    let lib_root_dir = lib_src
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or("the library source path has no parent directory")?;
+    Ok(TargetCrate {
+        lib_name,
+        crate_dir,
+        lib_root_dir,
+        lib_src,
+    })
+}
+
+/// Candidate paths at which the harness might call the target:
+/// public re-exports naming it (the crate's intended surface),
+/// its definition site, the implementation file's own position,
+/// and the crate root. Compilation arbitrates: private modules
+/// and shadowed names simply fail their attempt.
+fn candidate_call_paths(
+    target: &TargetCrate,
+    implementation_path: &Path,
+    name: &str,
+) -> Vec<String> {
+    let mut reexports: Vec<String> = Vec::new();
+    let mut definitions: Vec<String> = Vec::new();
+    let mut files = Vec::new();
+    collect_rs_files(&target.lib_root_dir, &mut files);
+    files.sort();
+    for file in &files {
+        let Some(module) = module_path(target, file) else {
+            continue;
+        };
+        let Ok(source) = fs::read_to_string(file) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&source) else {
+            continue;
+        };
+        for item in &parsed.items {
+            match item {
+                syn::Item::Use(item_use) if matches!(item_use.vis, syn::Visibility::Public(_)) => {
+                    let mut exported = Vec::new();
+                    collect_exported_names(&item_use.tree, &mut exported);
+                    if exported.iter().any(|exported| exported == name) {
+                        reexports.push(join_path(&target.lib_name, &module, name));
+                    }
+                }
+                syn::Item::Fn(function)
+                    if matches!(function.vis, syn::Visibility::Public(_))
+                        && function.sig.ident == name =>
+                {
+                    definitions.push(join_path(&target.lib_name, &module, name));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut candidates = reexports;
+    candidates.extend(definitions);
+    if let Ok(absolute) = fs::canonicalize(implementation_path)
+        && let Some(module) = module_path(target, &absolute)
+    {
+        candidates.push(join_path(&target.lib_name, &module, name));
+    }
+    candidates.push(format!("{}::{name}", target.lib_name));
+    candidates.dedup();
+    candidates
+}
+
+/// Joins a crate name, a module path, and an item name into a
+/// call path.
+fn join_path(lib_name: &str, module: &[String], name: &str) -> String {
+    let mut parts = vec![lib_name.to_owned()];
+    parts.extend(module.iter().cloned());
+    parts.push(name.to_owned());
+    parts.join("::")
+}
+
+/// The module path of a source file inside the library tree, as
+/// segments below the crate root: `src/math/mod.rs` is `["math"]`,
+/// `src/math/perfect_square.rs` is `["math", "perfect_square"]`,
+/// and the root file itself is `[]`.
+fn module_path(target: &TargetCrate, file: &Path) -> Option<Vec<String>> {
+    if file == target.lib_src {
+        return Some(Vec::new());
+    }
+    let relative = file.strip_prefix(&target.lib_root_dir).ok()?;
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            segments.push(component.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    let stem = relative.file_stem()?.to_string_lossy().into_owned();
+    if stem != "mod" {
+        segments.push(stem);
+    }
+    Some(segments)
+}
+
+/// Collects `.rs` files below a directory, recursively.
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Collects the names a `use` tree exports: the last segment of
+/// each path, or the rename when there is one. Globs export an
+/// unknown set and are skipped.
+fn collect_exported_names(tree: &syn::UseTree, out: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(path) => collect_exported_names(&path.tree, out),
+        syn::UseTree::Name(name) => out.push(name.ident.to_string()),
+        syn::UseTree::Rename(rename) => out.push(rename.rename.to_string()),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_exported_names(item, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IntDomain;
+
+    #[test]
+    fn argument_literal_casts_and_handles_extremes() {
+        let i32_ty = Ty::Int {
+            name: "i32".to_owned(),
+            domain: IntDomain::inferred(i32::MIN.into(), i32::MAX.into(), &[]),
+        };
+        assert_eq!(argument_literal(&Value::Int(-19), &i32_ty), "(-19 as i32)");
+        let i64_ty = Ty::Int {
+            name: "i64".to_owned(),
+            domain: IntDomain::inferred(i64::MIN, i64::MAX, &[]),
+        };
+        assert_eq!(
+            argument_literal(&Value::Int(i64::MIN), &i64_ty),
+            "(i64::MIN as i64)"
+        );
+        assert_eq!(
+            argument_literal(&Value::Int(i64::MAX), &i64_ty),
+            "(i64::MAX as i64)"
+        );
+        assert_eq!(argument_literal(&Value::Bool(true), &Ty::Bool), "true");
+        assert_eq!(
+            argument_literal(&Value::Option(Some(false)), &Ty::Option(Box::new(Ty::Bool))),
+            "Some(false)"
+        );
+    }
+
+    #[test]
+    fn parse_output_reads_each_return_form() {
+        assert_eq!(parse_output("true", &Ty::Bool), Some(Value::Bool(true)));
+        assert_eq!(parse_output("yes", &Ty::Bool), None);
+        let i32_ty = Ty::Int {
+            name: "i32".to_owned(),
+            domain: IntDomain::inferred(0, 10, &[5]),
+        };
+        assert_eq!(parse_output("-7", &i32_ty), Some(Value::Int(-7)));
+        assert_eq!(parse_output("1.5", &i32_ty), None);
+        let option_ty = Ty::Option(Box::new(Ty::Bool));
+        assert_eq!(parse_output("None", &option_ty), Some(Value::Option(None)));
+        assert_eq!(
+            parse_output("Some(true)", &option_ty),
+            Some(Value::Option(Some(true)))
+        );
+        let enum_ty = Ty::Enum {
+            name: "Light".to_owned(),
+            variants: vec!["On".to_owned(), "Off".to_owned()],
+        };
+        assert_eq!(
+            parse_output("Light::On", &enum_ty),
+            Some(Value::Variant("Light::On".to_owned()))
+        );
+        assert_eq!(parse_output("Light::Dim", &enum_ty), None);
+    }
+
+    #[test]
+    fn compiler_error_summary_prefers_the_first_error_line() {
+        let stderr = "   Compiling harness v0.0.0\nerror[E0308]: mismatched types\n  --> src/main.rs:3:5\nerror: aborting due to 1 previous error\n";
+        assert_eq!(
+            summarize_compiler_errors(stderr),
+            "error[E0308]: mismatched types"
+        );
+        assert_eq!(summarize_compiler_errors(""), "unknown compiler error");
+        assert_eq!(
+            summarize_compiler_errors("warning: unused\nlast line\n"),
+            "last line"
+        );
+    }
+
+    #[test]
+    fn generic_targets_are_named_by_the_guard() {
+        let generic = "pub fn pick<T>(x: T) -> T { x }";
+        let reason = generic_target_reason(generic, "pick").expect("generic must be named");
+        assert!(reason.contains("generic"), "{reason}");
+        let plain = "pub fn pick(x: i32) -> i32 { x }";
+        assert_eq!(generic_target_reason(plain, "pick"), None);
+        let with_where = "pub fn pick<T>(x: T) -> T where T: Copy { x }";
+        assert!(generic_target_reason(with_where, "pick").is_some());
+    }
+
+    #[test]
+    fn tested_point_agreement_respects_polarity() {
+        let returned = |value: i64| PointOutcome::Returned {
+            output: Value::Int(value),
+        };
+        let positive = TestedPoint {
+            inputs: vec![Value::Int(1)],
+            expected: Value::Int(2),
+            negative: false,
+            outcome: returned(2),
+        };
+        assert!(positive.agrees());
+        let negative = TestedPoint {
+            negative: true,
+            outcome: returned(2),
+            ..positive.clone()
+        };
+        assert!(!negative.agrees());
+        let panicked = TestedPoint {
+            outcome: PointOutcome::Panic {
+                message: "boom".to_owned(),
+            },
+            ..positive
+        };
+        assert!(!panicked.agrees());
+    }
+}

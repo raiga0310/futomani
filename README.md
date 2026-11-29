@@ -20,8 +20,10 @@ body is evaluated separately against the tests.
 A capped search leaves candidate checks **Unknown** when the visited
 candidates do not settle the result. One passing table proves soundness and two
 prove insufficiency even when the search is truncated. Sufficiency is
-**Unknown** when no candidate passes. A signature or tests file that the
-frontend cannot parse produces an **Unsupported** report for the run.
+**Unknown** when no candidate passes. A signature the frontend cannot
+lower, or a source that does not parse at all, produces an **Unsupported**
+report for the run. Individual tests the frontend cannot read are
+reported as skipped, with a reason; the checks run on the readable ones.
 
 ## Usage
 
@@ -145,8 +147,21 @@ sufficiency still run.
 Conformance evaluates a single tail expression in that grammar, plus `==`
 and `!=` between a non-Boolean parameter and a literal of its domain.
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,
-`Enum::Variant`, integer literals) and Boolean outputs in
-`assert_eq!(target(...), expected)` inside `#[test]` functions. The tool
+`Enum::Variant`, integer literals) and literal expected values. The
+reader accepts `assert_eq!` and `assert_ne!` with the target call on
+either side, `assert!` around a (possibly negated) call, and trailing
+message arguments; a negative case excludes its value instead of
+requiring it, so it eliminates candidates and can contradict a positive
+case for the same value. Calls through a `use ... as ...` alias count
+as calls to the target, and a helper function whose body is a single
+such assertion is inlined once at its call sites. Tests are read from
+the `--tests` file and from `#[cfg(test)]` modules in the
+implementation file, combined. A test that mentions the target in any
+other shape — a variable or table entry instead of a literal, a macro
+generating the test, a `#[should_panic]` or property-style test — is
+not read; the report counts it as skipped with its reason, and when no
+test could be read at all, soundness and sufficiency say so instead of
+reporting the verdicts a genuinely empty suite would earn. The tool
 interprets those expressions directly from source.
 
 Soundness and sufficiency are relative to `C_k`. A function outside `C_k` may

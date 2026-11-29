@@ -11,7 +11,7 @@ use crate::analyzer::{
     Analysis, CHECK_NAMES, Check, GRAMMAR, GRAMMAR_TYPED, GUARANTEE_SCOPE, GUARANTEE_SCOPE_INT,
     GUARANTEE_SCOPE_TYPED, Metadata, SufficiencyEvidence,
 };
-use crate::contract::DiagnosticStatus;
+use crate::contract::{DiagnosticStatus, summarize_skipped};
 use crate::ir::{Signature, Ty, Value};
 
 /// Presentation mode for text reports.
@@ -316,12 +316,21 @@ pub fn write_styled_text(
         evidence.duplicate_count
     )?;
     for conflict in &evidence.contradictions {
+        let excluded = if conflict.excluded_values.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; also excluded: {}",
+                value_arguments(&conflict.excluded_values)
+            )
+        };
         writeln!(
             out,
-            "  {} ({}) requires both {}",
+            "  {} ({}) requires both {}{}",
             style.label("Conflicting input:"),
             value_arguments(&conflict.inputs),
-            value_arguments(&conflict.expected_values)
+            value_arguments(&conflict.expected_values),
+            excluded
         )?;
     }
     for inputs in &evidence.outside_domain {
@@ -350,12 +359,17 @@ pub fn write_styled_text(
             style.label("First failing test input:"),
             value_arguments(&failure.inputs)
         )?;
+        let expected_label = if failure.negative {
+            "excluded output:"
+        } else {
+            "expected output:"
+        };
         writeln!(
             out,
             "  {} {}; {} {}",
             style.label("Implementation output:"),
             failure.implementation_output.render(),
-            style.label("expected output:"),
+            style.label(expected_label),
             failure.expected.render()
         )?;
     }
@@ -452,6 +466,20 @@ fn write_analysis_header(
             )
         )
     )?;
+    if !meta.skipped_tests.is_empty() {
+        writeln!(
+            out,
+            "{}",
+            style.metadata(
+                "Skipped tests:",
+                format_args!(
+                    " {} ({})",
+                    meta.skipped_tests.len(),
+                    summarize_skipped(&meta.skipped_tests)
+                )
+            )
+        )?;
+    }
     writeln!(
         out,
         "{}",

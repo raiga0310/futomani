@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use contract_lens::{
     analyzer::{analyze, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
-    frontend::{parse_implementation, parse_tests, return_constants},
+    frontend::{parse_embedded_tests, parse_implementation, parse_tests, return_constants},
     ir::Ty,
     report::{self, TextStyle, UnsupportedReport},
 };
@@ -34,6 +34,9 @@ enum Command {
 struct AnalyzeArgs {
     #[arg(long)]
     implementation: PathBuf,
+    /// File with #[test] functions. Tests are also read from
+    /// #[cfg(test)] modules in the implementation file; the two
+    /// sources are combined, this file's cases first.
     #[arg(long)]
     tests: PathBuf,
     #[arg(long)]
@@ -98,7 +101,20 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     let (signature, reason) = match &mut implementation {
         Ok(implementation) => {
             match parse_tests(&tests_source, &implementation.signature) {
-                Ok(tests) => {
+                Ok(mut parsed) => {
+                    // The implementation file's own #[cfg(test)]
+                    // tests join the --tests file's: union of both
+                    // sources, the file's cases first. The source
+                    // already parsed as an implementation, so reading
+                    // its embedded tests cannot fail.
+                    if let Ok(embedded) =
+                        parse_embedded_tests(&implementation_source, &implementation.signature)
+                    {
+                        parsed.cases.extend(embedded.cases);
+                        parsed.skipped.extend(embedded.skipped);
+                    }
+                    let tests = parsed.cases;
+                    let skipped = parsed.skipped;
                     // Test literals complete any inferred domains
                     // before candidates are generated over them.
                     match implementation.finalize_domains(&tests) {
@@ -119,7 +135,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                                         args.max_candidates,
                                     )
                                 };
-                                analyze(signature, body, &tests, &space)
+                                analyze(signature, body, &tests, &skipped, &space)
                             } else {
                                 let constants =
                                     return_constants(signature, &tests, &implementation.body);
@@ -130,7 +146,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                                     args.max_nodes,
                                     args.max_candidates,
                                 );
-                                analyze_valued(signature, body, &tests, &space)
+                                analyze_valued(signature, body, &tests, &skipped, &space)
                             };
                             match args.format {
                                 Format::Text => {

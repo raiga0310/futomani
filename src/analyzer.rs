@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::candidate::{CandidateSpace, SpaceSummary, ValuedCandidateSpace};
-use crate::contract::{DiagnosticStatus, TestCase};
+use crate::contract::{DiagnosticStatus, SkippedTest, TestCase, is_false, summarize_skipped};
 use crate::ir::{Body, Expr, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr};
 use crate::semantics::{assignments, behavior, eval, eval_value, value_behavior};
 
@@ -29,6 +29,12 @@ pub struct Contradiction {
     pub inputs: Vec<Value>,
     /// Distinct outputs required for those arguments.
     pub expected_values: Vec<Value>,
+    /// Outputs a negative test (`assert_ne!`) excludes for these
+    /// arguments that a positive test also requires: the clash
+    /// between requiring a value and excluding it. Omitted from
+    /// JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_values: Vec<Value>,
 }
 
 /// Constraint counts and any contradictions found before searching candidates.
@@ -53,8 +59,14 @@ pub struct FailingTest {
     pub inputs: Vec<Value>,
     /// Observed implementation output.
     pub implementation_output: Value,
-    /// Output required by the test.
+    /// Output required by the test (or excluded by it, when the
+    /// test is negative).
     pub expected: Value,
+    /// The failing test was a negative expectation (`assert_ne!`):
+    /// the implementation failed by producing the excluded value.
+    /// Omitted from JSON when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub negative: bool,
 }
 
 /// The smallest visited expression for a particular truth table.
@@ -163,6 +175,13 @@ pub struct Metadata {
     /// are unchanged.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inferred_domains: Vec<InferredDomain>,
+    /// Tests that mention the target but could not be read as
+    /// cases, in source order. The checks ran on the readable
+    /// cases only. Empty when every mentioning test was read, and
+    /// omitted from JSON in that case so earlier reports are
+    /// unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_tests: Vec<SkippedTest>,
     /// Grammar, node bound, and arity used during enumeration.
     pub candidate_class: CandidateClass,
     /// Number of input assignments in the target domain.
@@ -231,19 +250,30 @@ pub(crate) const CHECK_NAMES: [&str; 3] = [
 const TRUNCATED: &str = "The candidate exploration limit was reached before enumeration finished.";
 const NO_PASSING: &str =
     "No candidate passes the tests; sufficiency is not meaningful until the tests are realisable.";
+const NO_READABLE_SUFFICIENCY: &str =
+    "No readable tests: sufficiency is not meaningful until at least one test can be read.";
 const EXPECTED_VALUE_GUIDANCE: &str =
     "You decide the expected value because there is no specification.";
 
 impl Metadata {
-    fn new(signature: &Signature, space: &CandidateSpace) -> Self {
-        Self::build(signature, space.summary(), false)
+    fn new(signature: &Signature, space: &CandidateSpace, skipped: &[SkippedTest]) -> Self {
+        Self::build(signature, space.summary(), false, skipped)
     }
 
-    fn new_valued(signature: &Signature, space: &ValuedCandidateSpace) -> Self {
-        Self::build(signature, space.summary(), true)
+    fn new_valued(
+        signature: &Signature,
+        space: &ValuedCandidateSpace,
+        skipped: &[SkippedTest],
+    ) -> Self {
+        Self::build(signature, space.summary(), true, skipped)
     }
 
-    fn build(signature: &Signature, space: SpaceSummary, valued: bool) -> Self {
+    fn build(
+        signature: &Signature,
+        space: SpaceSummary,
+        valued: bool,
+        skipped: &[SkippedTest],
+    ) -> Self {
         let all_bool = signature.param_types().iter().all(Ty::is_bool);
         let has_int = signature.param_types().iter().any(Ty::is_int);
         let domains = signature
@@ -278,6 +308,7 @@ impl Metadata {
             parameters: signature.params().to_vec(),
             domains,
             inferred_domains,
+            skipped_tests: skipped.to_vec(),
             candidate_class: CandidateClass {
                 grammar: if valued {
                     GRAMMAR_VALUED
@@ -326,6 +357,12 @@ impl Metadata {
 /// Supply the frontend reason in `body` when the implementation cannot be lowered.
 /// Tests must use the signature's arity. Candidate representatives arrive by increasing size.
 ///
+/// `skipped` holds the tests that mention the target but could not
+/// be read; the checks run on `tests` alone. When no test could be
+/// read but some were skipped, soundness and sufficiency report
+/// that instead of the verdicts a genuinely empty suite earns
+/// (redesign D28).
+///
 /// # Panics
 ///
 /// Panics if the candidate space or any test has a different arity from the
@@ -335,6 +372,7 @@ pub fn analyze(
     signature: &Signature,
     body: Result<&Body, &str>,
     tests: &[TestCase],
+    skipped: &[SkippedTest],
     space: &CandidateSpace,
 ) -> Analysis {
     assert_eq!(
@@ -342,9 +380,12 @@ pub fn analyze(
         signature.arity(),
         "candidate space arity must match implementation arity"
     );
+    let unreadable = tests.is_empty() && !skipped.is_empty();
     let (rows, tests, outside_domain) = prepare(signature, tests);
     let (expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
-    let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
+    let (soundness, sufficiency) = if unreadable {
+        no_readable(signature, skipped, evidence)
+    } else if evidence.contradictions.is_empty() {
         check_candidates(signature, space, &expectations, evidence, &rows)
     } else {
         (
@@ -355,7 +396,7 @@ pub fn analyze(
     let soundness = apply_outside_domain(soundness);
     let implementation_conformance = check_implementation(body, &tests);
     finish(
-        Metadata::new(signature, space),
+        Metadata::new(signature, space, skipped),
         rows.len(),
         soundness,
         sufficiency,
@@ -377,6 +418,7 @@ pub fn analyze_valued(
     signature: &Signature,
     body: Result<&Body, &str>,
     tests: &[TestCase],
+    skipped: &[SkippedTest],
     space: &ValuedCandidateSpace,
 ) -> Analysis {
     assert_eq!(
@@ -384,9 +426,12 @@ pub fn analyze_valued(
         signature.arity(),
         "candidate space arity must match implementation arity"
     );
+    let unreadable = tests.is_empty() && !skipped.is_empty();
     let (rows, tests, outside_domain) = prepare(signature, tests);
     let (expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
-    let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
+    let (soundness, sufficiency) = if unreadable {
+        no_readable(signature, skipped, evidence)
+    } else if evidence.contradictions.is_empty() {
         check_candidates_valued(signature, space, &expectations, evidence, &rows)
     } else {
         (
@@ -397,11 +442,32 @@ pub fn analyze_valued(
     let soundness = apply_outside_domain(soundness);
     let implementation_conformance = check_implementation_valued(body, &tests);
     finish(
-        Metadata::new_valued(signature, space),
+        Metadata::new_valued(signature, space, skipped),
         rows.len(),
         soundness,
         sufficiency,
         implementation_conformance,
+    )
+}
+
+/// Redesign D28: tests mention the target, but none could be read,
+/// so the suite is not empty — it is unreadable. Soundness and
+/// sufficiency stay Unknown and say so, rather than reporting the
+/// Satisfied / Violated pair a genuinely empty suite earns.
+fn no_readable(
+    signature: &Signature,
+    skipped: &[SkippedTest],
+    evidence: SoundnessEvidence,
+) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
+    let reason = format!(
+        "No readable tests: all {} test(s) mentioning `{}` were skipped ({}).",
+        skipped.len(),
+        signature.name(),
+        summarize_skipped(skipped)
+    );
+    (
+        Check::with_reason(Unknown, evidence, reason),
+        Check::with_reason(Unknown, None, NO_READABLE_SUFFICIENCY),
     )
 }
 
@@ -428,14 +494,30 @@ fn prepare(
     (rows, tests, outside_domain)
 }
 
+/// What the in-domain tests require per input: the required value
+/// of positive tests, and the values negative tests exclude. An
+/// input with several required values, or one that is both required
+/// and excluded, is a contradiction; it is reported as evidence and
+/// never reaches the candidate checks, so `required` keeps one
+/// value per input.
+struct Expectations<'a> {
+    required: BTreeMap<&'a [Value], Value>,
+    excluded: BTreeMap<&'a [Value], BTreeSet<Value>>,
+}
+
 /// Groups the in-domain tests into expectations per input, counting
 /// duplicates and collecting contradictions as soundness evidence.
+/// A duplicate is an exact repeat: same inputs, same value, same
+/// polarity. A positive and a negative case for one value are not
+/// duplicates — they contradict each other.
 fn expectations_and_evidence<'a>(
     signature: &Signature,
     tests: &'a [TestCase],
     outside_domain: Vec<Vec<Value>>,
-) -> (BTreeMap<&'a [Value], BTreeSet<Value>>, SoundnessEvidence) {
-    let mut expectations = BTreeMap::<&[Value], BTreeSet<Value>>::new();
+) -> (Expectations<'a>, SoundnessEvidence) {
+    let mut required_sets = BTreeMap::<&[Value], BTreeSet<Value>>::new();
+    let mut excluded = BTreeMap::<&[Value], BTreeSet<Value>>::new();
+    let mut seen = BTreeSet::<(&[Value], &Value, bool)>::new();
     let duplicate_count = tests
         .iter()
         .filter(|test| {
@@ -444,20 +526,38 @@ fn expectations_and_evidence<'a>(
                 signature.arity(),
                 "test inputs must match implementation arity"
             );
-            !expectations
-                .entry(&test.inputs)
-                .or_default()
-                .insert(test.expected.clone())
+            if !seen.insert((&test.inputs, &test.expected, test.negative)) {
+                return true;
+            }
+            let set = if test.negative {
+                excluded.entry(&test.inputs).or_default()
+            } else {
+                required_sets.entry(&test.inputs).or_default()
+            };
+            set.insert(test.expected.clone());
+            false
         })
         .count();
-    let contradictions: Vec<_> = expectations
+    let contradictions: Vec<_> = required_sets
         .iter()
-        .filter(|(_, values)| values.len() > 1)
-        .map(|(&input, values)| Contradiction {
-            inputs: input.to_vec(),
-            expected_values: values.iter().cloned().collect(),
+        .filter_map(|(&input, values)| {
+            let clash: Vec<Value> = excluded.get(input).map_or(Vec::new(), |excluded| {
+                values.intersection(excluded).cloned().collect()
+            });
+            (values.len() > 1 || !clash.is_empty()).then(|| Contradiction {
+                inputs: input.to_vec(),
+                expected_values: values.iter().cloned().collect(),
+                excluded_values: clash,
+            })
         })
         .collect();
+    let expectations = Expectations {
+        required: required_sets
+            .into_iter()
+            .filter_map(|(input, values)| values.into_iter().next().map(|value| (input, value)))
+            .collect(),
+        excluded,
+    };
     let evidence = SoundnessEvidence {
         duplicate_count,
         contradictions,
@@ -523,11 +623,17 @@ fn check_implementation(
         Err(reason) => return Check::with_reason(Unsupported, None, reason),
     };
     let failure = tests.iter().find_map(|test| {
-        let implementation_output = eval(body, &test.inputs);
-        (Value::Bool(implementation_output) != test.expected).then(|| FailingTest {
+        let implementation_output = Value::Bool(eval(body, &test.inputs));
+        let failed = if test.negative {
+            implementation_output == test.expected
+        } else {
+            implementation_output != test.expected
+        };
+        failed.then(|| FailingTest {
             inputs: test.inputs.clone(),
-            implementation_output: Value::Bool(implementation_output),
+            implementation_output,
             expected: test.expected.clone(),
+            negative: test.negative,
         })
     });
     let status = if failure.is_some() {
@@ -555,10 +661,16 @@ fn check_implementation_valued(
     };
     let failure = tests.iter().find_map(|test| {
         let implementation_output = eval_value(body, &test.inputs);
-        (implementation_output != test.expected).then(|| FailingTest {
+        let failed = if test.negative {
+            implementation_output == test.expected
+        } else {
+            implementation_output != test.expected
+        };
+        failed.then(|| FailingTest {
             inputs: test.inputs.clone(),
             implementation_output,
             expected: test.expected.clone(),
+            negative: test.negative,
         })
     });
     let status = if failure.is_some() {
@@ -583,33 +695,64 @@ fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
     }
 }
 
-fn check_candidates(
-    signature: &Signature,
-    space: &CandidateSpace,
-    expectations: &BTreeMap<&[Value], BTreeSet<Value>>,
-    evidence: SoundnessEvidence,
+/// The domain rows the tests constrain, split by polarity.
+struct ConstraintRows<'a> {
+    /// Rows with a required value: row index and the value.
+    required: Vec<(usize, &'a Value)>,
+    /// Rows with excluded values: row index and the excluded set.
+    excluded: Vec<(usize, &'a BTreeSet<Value>)>,
+}
+
+/// Maps the per-input expectations onto domain rows.
+fn constraint_rows<'a>(
+    expectations: &'a Expectations<'_>,
     domain: &[Vec<Value>],
-) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
-    let expected_rows: Vec<_> = domain
+) -> ConstraintRows<'a> {
+    let required = domain
         .iter()
         .zip(0..)
         .filter_map(|(input, row)| {
             expectations
-                .get(input.as_slice())?
-                .first()
-                .map(|expected| (row, expected.clone()))
+                .required
+                .get(input.as_slice())
+                .map(|expected| (row, expected))
         })
         .collect();
+    let excluded = domain
+        .iter()
+        .zip(0..)
+        .filter_map(|(input, row)| {
+            expectations
+                .excluded
+                .get(input.as_slice())
+                .map(|excluded| (row, excluded))
+        })
+        .collect();
+    ConstraintRows { required, excluded }
+}
+
+fn check_candidates(
+    signature: &Signature,
+    space: &CandidateSpace,
+    expectations: &Expectations<'_>,
+    evidence: SoundnessEvidence,
+    domain: &[Vec<Value>],
+) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
+    let rows = constraint_rows(expectations, domain);
     // Candidates are deduplicated again on this domain: generation
     // dedupes on the full type domain, and two candidates that differ
     // only outside the precondition domain are the same behavior here.
     let mut passing: Vec<(&Expr, Vec<bool>)> = Vec::new();
     for candidate in space.candidates() {
         let table = behavior(candidate, domain);
-        let passes = expected_rows.iter().all(|(row, expected)| {
+        let passes = rows.required.iter().all(|(row, expected)| {
             table
                 .get(*row)
-                .is_some_and(|actual| Value::Bool(*actual) == *expected)
+                .is_some_and(|actual| Value::Bool(*actual) == **expected)
+        }) && rows.excluded.iter().all(|(row, excluded)| {
+            table
+                .get(*row)
+                .is_some_and(|actual| !excluded.contains(&Value::Bool(*actual)))
         });
         if passes && !passing.iter().any(|(_, held)| *held == table) {
             passing.push((candidate, table));
@@ -674,28 +817,25 @@ fn check_candidates(
 fn check_candidates_valued(
     signature: &Signature,
     space: &ValuedCandidateSpace,
-    expectations: &BTreeMap<&[Value], BTreeSet<Value>>,
+    expectations: &Expectations<'_>,
     evidence: SoundnessEvidence,
     domain: &[Vec<Value>],
 ) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
-    let expected_rows: Vec<_> = domain
-        .iter()
-        .zip(0..)
-        .filter_map(|(input, row)| {
-            expectations
-                .get(input.as_slice())?
-                .first()
-                .map(|expected| (row, expected.clone()))
-        })
-        .collect();
+    let rows = constraint_rows(expectations, domain);
     // Candidates are deduplicated again on this domain, as in the
     // Boolean check: generation dedupes on the full type domain.
     let mut passing: Vec<(&ValueExpr, Vec<Value>)> = Vec::new();
     for candidate in space.candidates() {
         let outputs = value_behavior(candidate, domain);
-        let passes = expected_rows
+        let passes = rows
+            .required
             .iter()
-            .all(|(row, expected)| outputs.get(*row) == Some(expected));
+            .all(|(row, expected)| outputs.get(*row) == Some(*expected))
+            && rows.excluded.iter().all(|(row, excluded)| {
+                outputs
+                    .get(*row)
+                    .is_some_and(|actual| !excluded.contains(actual))
+            });
         if passes && !passing.iter().any(|(_, held)| *held == outputs) {
             passing.push((candidate, outputs));
         }

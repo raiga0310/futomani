@@ -3,7 +3,10 @@
 use contract_lens::{
     analyzer::{Analysis, SufficiencyEvidence, analyze, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
-    contract::DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated},
+    contract::{
+        DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated},
+        SkippedReason,
+    },
     frontend::{FrontendError, parse_implementation, parse_tests, return_constants},
     ir::{IntDomain, Ty, Value},
 };
@@ -13,7 +16,8 @@ const ELIGIBLE_TESTS: &str = include_str!("../examples/eligible/tests.rs");
 
 fn inspect(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
     let mut implementation = parse_implementation(source, target).unwrap();
-    let tests = parse_tests(tests, &implementation.signature).unwrap();
+    let parsed = parse_tests(tests, &implementation.signature).unwrap();
+    let tests = parsed.cases;
     implementation.finalize_domains(&tests).unwrap();
     let signature = &implementation.signature;
     let space = generate(signature.arity(), nodes, cap);
@@ -22,6 +26,7 @@ fn inspect(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) ->
         signature,
         body.as_ref().map_err(String::as_str).copied(),
         &tests,
+        &parsed.skipped,
         &space,
     )
 }
@@ -180,13 +185,15 @@ fn truncated_search_retains_witnesses_but_cannot_prove_uniqueness() {
 fn inspect_typed(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
     let implementation = parse_implementation(source, target).unwrap();
     let signature = &implementation.signature;
-    let tests = parse_tests(tests, signature).unwrap();
+    let parsed = parse_tests(tests, signature).unwrap();
+    let tests = parsed.cases;
     let space = generate_typed(signature.param_types(), nodes, cap);
     let body = implementation.body.as_ref().map_err(ToString::to_string);
     analyze(
         signature,
         body.as_ref().map_err(String::as_str).copied(),
         &tests,
+        &parsed.skipped,
         &space,
     )
 }
@@ -347,16 +354,20 @@ fn enum_declaration_restrictions_are_enforced() {
 #[test]
 fn enum_tests_must_name_a_declared_variant() {
     let implementation = parse_implementation(ENUM_IMPL, "is_red").unwrap();
-    let result = parse_tests(
+    let parsed = parse_tests(
         "#[test] fn cases() { assert_eq!(is_red(Color::Purple), true); }",
         &implementation.signature,
-    );
-    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+    )
+    .unwrap();
+    assert!(parsed.cases.is_empty(), "{:?}", parsed.cases);
+    assert_eq!(parsed.skipped.len(), 1);
+    assert_eq!(parsed.skipped[0].reason, SkippedReason::NonLiteralArguments);
 }
 
 fn inspect_bounded(source: &str, target: &str, tests: &str) -> Analysis {
     let mut implementation = parse_implementation(source, target).unwrap();
-    let tests = parse_tests(tests, &implementation.signature).unwrap();
+    let parsed = parse_tests(tests, &implementation.signature).unwrap();
+    let tests = parsed.cases;
     implementation.finalize_domains(&tests).unwrap();
     let signature = &implementation.signature;
     let space = generate_typed(signature.param_types(), 7, 100_000);
@@ -365,6 +376,7 @@ fn inspect_bounded(source: &str, target: &str, tests: &str) -> Analysis {
         signature,
         body.as_ref().map_err(String::as_str).copied(),
         &tests,
+        &parsed.skipped,
         &space,
     )
 }
@@ -517,7 +529,7 @@ fn guard_alone_determines_the_integer_domain() {
         }
     ));
     let signature = &implementation.signature;
-    let tests = parse_tests(
+    let parsed = parse_tests(
         "#[test] fn cases() {
             assert_eq!(is_zero(0), true);
             assert_eq!(is_zero(1), false);
@@ -527,12 +539,14 @@ fn guard_alone_determines_the_integer_domain() {
         signature,
     )
     .unwrap();
+    let tests = parsed.cases;
     let space = generate_typed(signature.param_types(), 7, 100_000);
     let body = implementation.body.as_ref().map_err(ToString::to_string);
     let result = analyze(
         signature,
         body.as_ref().map_err(String::as_str).copied(),
         &tests,
+        &parsed.skipped,
         &space,
     );
     assert_eq!(result.metadata.input_domain_size, 4);
@@ -680,7 +694,7 @@ fn representative_point_distinguishes_once_the_grammar_can_express_it() {
         "is_teen",
     )
     .unwrap();
-    let tests = parse_tests(
+    let parsed = parse_tests(
         "#[test] fn cases() {
             assert_eq!(is_teen(10), false);
             assert_eq!(is_teen(13), true);
@@ -690,6 +704,7 @@ fn representative_point_distinguishes_once_the_grammar_can_express_it() {
         &implementation.signature,
     )
     .unwrap();
+    let tests = parsed.cases;
     implementation.finalize_domains(&tests).unwrap();
     let signature = &implementation.signature;
     let space = generate_typed(signature.param_types(), 8, 100_000);
@@ -698,6 +713,7 @@ fn representative_point_distinguishes_once_the_grammar_can_express_it() {
         signature,
         body.as_ref().map_err(String::as_str).copied(),
         &tests,
+        &parsed.skipped,
         &space,
     );
     assert_eq!(result.sufficiency.status, Violated);
@@ -772,7 +788,8 @@ fn stated_and_inferred_domains_coexist() {
 
 fn inspect_valued(source: &str, target: &str, tests: &str) -> Analysis {
     let mut implementation = parse_implementation(source, target).unwrap();
-    let tests = parse_tests(tests, &implementation.signature).unwrap();
+    let parsed = parse_tests(tests, &implementation.signature).unwrap();
+    let tests = parsed.cases;
     implementation.finalize_domains(&tests).unwrap();
     let signature = &implementation.signature;
     let constants = return_constants(signature, &tests, &implementation.body);
@@ -788,6 +805,7 @@ fn inspect_valued(source: &str, target: &str, tests: &str) -> Analysis {
         signature,
         body.as_ref().map_err(String::as_str).copied(),
         &tests,
+        &parsed.skipped,
         &space,
     )
 }
@@ -1005,4 +1023,154 @@ fn cases() {
     assert_eq!(result.soundness.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Unsupported);
+}
+
+#[test]
+fn negative_cases_eliminate_candidates() {
+    // assert_ne!(f(true), false) rules out every candidate that
+    // answers false at true, but leaves constant-true and identity
+    // standing: they disagree at false, so sufficiency fails with
+    // that input as the distinguishing one.
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "#[test] fn cases() { assert_ne!(f(true), false); }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(example)) = result.sufficiency.evidence else {
+        panic!("expected distinguishing witnesses");
+    };
+    assert_eq!(example.inputs, [Value::Bool(false)]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn positive_and_negative_cases_together_can_pin_a_behavior() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(true), true);
+            assert_ne!(f(false), true);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
+        panic!("expected a unique representative");
+    };
+    assert_eq!(example.body, "a");
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn requiring_and_excluding_one_value_is_inconsistent() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(true), true);
+            assert_ne!(f(true), true);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Inconsistent);
+    let [conflict] = result.soundness.evidence.contradictions.as_slice() else {
+        panic!("expected exactly one contradiction");
+    };
+    assert_eq!(conflict.inputs, [Value::Bool(true)]);
+    assert_eq!(conflict.expected_values, [Value::Bool(true)]);
+    assert_eq!(conflict.excluded_values, [Value::Bool(true)]);
+    assert_eq!(result.sufficiency.status, Unknown);
+}
+
+#[test]
+fn a_negative_case_fails_conformance_on_the_excluded_value() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "#[test] fn cases() { assert_ne!(f(true), true); }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.implementation_conformance.status, Violated);
+    let failure = result
+        .implementation_conformance
+        .evidence
+        .expect("a failing test");
+    assert!(failure.negative);
+    assert_eq!(failure.inputs, [Value::Bool(true)]);
+    assert_eq!(failure.implementation_output, Value::Bool(true));
+    assert_eq!(failure.expected, Value::Bool(true));
+}
+
+#[test]
+fn an_unreadable_suite_does_not_earn_empty_suite_verdicts() {
+    // Redesign D28: the tests mention f, but none can be read — a
+    // macro generates one, the other asserts through a loop
+    // variable. Soundness and sufficiency stay Unknown and say why,
+    // instead of the Satisfied / Violated pair an empty suite gets.
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "macro_rules! gen {
+            () => { #[test] fn generated() { assert_eq!(f(true), true); } }
+        }
+        #[test] fn table() { for x in [true] { assert!(f(x)); } }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Unknown);
+    assert!(
+        result
+            .soundness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("No readable tests")),
+        "{:?}",
+        result.soundness.reason
+    );
+    assert_eq!(result.sufficiency.status, Unknown);
+    assert_eq!(result.metadata.skipped_tests.len(), 2);
+    assert_eq!(
+        result.metadata.skipped_tests[0].reason,
+        SkippedReason::MacroGenerated
+    );
+    assert_eq!(
+        result.metadata.skipped_tests[1].reason,
+        SkippedReason::NonLiteralArguments
+    );
+    // Conformance still runs: it evaluates the body against the
+    // readable cases, of which there are none.
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn a_partially_readable_suite_reports_its_skips_and_proceeds() {
+    let result = inspect(
+        "fn f(a: bool) -> bool { a }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(true), true);
+            assert_eq!(f(a), false);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.metadata.skipped_tests.len(), 1);
+    assert_eq!(
+        result.metadata.skipped_tests[0].reason,
+        SkippedReason::NonLiteralArguments
+    );
+    assert_eq!(
+        result.metadata.skipped_tests[0].test.as_deref(),
+        Some("cases")
+    );
 }

@@ -1,0 +1,53 @@
+{
+  "soundness": {
+    "status": "Unknown",
+    "reason": "No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": []
+    }
+  },
+  "sufficiency": {
+    "status": "Unknown",
+    "reason": "No readable tests: sufficiency is not meaningful until at least one test can be read.",
+    "evidence": null
+  },
+  "implementation_conformance": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
+  },
+  "metadata": {
+    "function_name": "f",
+    "signature": "fn f(a: bool) -> bool",
+    "parameters": [
+      "a"
+    ],
+    "skipped_tests": [
+      {
+        "reason": "macro_generated"
+      },
+      {
+        "reason": "non_literal_arguments",
+        "test": "table"
+      }
+    ],
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 1
+    },
+    "input_domain_size": 2,
+    "max_candidates": 100000,
+    "generated_count": 8427,
+    "truncated": false,
+    "verified": [
+      "Implementation–Test Conformance"
+    ],
+    "not_verified": [
+      "Test Soundness",
+      "Test Sufficiency"
+    ],
+    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

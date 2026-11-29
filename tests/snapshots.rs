@@ -112,6 +112,31 @@ const SCENARIOS: &[Scenario] = &[
         function: "next",
         extra_args: &[],
     },
+    Scenario {
+        name: "assert-forms",
+        function: "f",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "embedded-tests",
+        function: "f",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "skipped-tests",
+        function: "f",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "negative-clash",
+        function: "f",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "helper-alias",
+        function: "f",
+        extra_args: &[],
+    },
 ];
 
 fn manifest_dir() -> &'static Path {

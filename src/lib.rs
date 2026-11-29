@@ -12,6 +12,14 @@
 //! check evaluates the implementation on the test inputs. Tests are the only source of expected
 //! outputs.
 //!
+//! Test reading is partial. `assert_eq!` and `assert_ne!` with the call on
+//! either side, `assert!` around a call, `use` aliases, and single-assertion
+//! helper functions are read as cases — a negative case excludes its value
+//! instead of requiring it — while a test that mentions the target in any
+//! other shape is reported as skipped, with a reason, rather than failing
+//! the run. Tests come from the `--tests` file and from the implementation
+//! file's own `#[cfg(test)]` modules, combined.
+//!
 //! The [frontend] lowers source into [ir] expressions and [contract] test cases.
 //! [semantics] evaluates expressions and [candidate] enumerates the bounded class.
 //! [analyzer] builds diagnoses and evidence, and [report] formats them as text or JSON.

@@ -1,15 +1,18 @@
 //! Parses Rust source and lowers supported functions and tests into Boolean constraints.
 
+use std::collections::{HashMap, HashSet};
 use std::{error::Error, fmt};
 
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
+use syn::visit::Visit;
+use syn::visit_mut::VisitMut;
 use syn::{
-    BinOp, Expr as RustExpr, Fields, FnArg, Item, ItemEnum, ItemFn, Lit, Macro, MacroDelimiter,
-    Pat, ReturnType, Stmt, Token, Type, UnOp, Visibility,
+    BinOp, Expr as RustExpr, ExprCall, Fields, FnArg, Item, ItemEnum, ItemFn, Lit, Macro, Pat,
+    ReturnType, Stmt, Token, Type, UnOp, Visibility,
 };
 
-use crate::contract::{TestCase, TestSuite};
+use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{Body, CmpOp, Expr, Function, IntDomain, Signature, Ty, Value, ValueExpr};
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured
@@ -397,11 +400,25 @@ fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
         .filter_map(|item| match item {
             Item::Fn(function) => Some(Ok(function)),
             Item::Enum(_) => None,
+            // A #[cfg(test)] module is test code, not part of the
+            // implementation: it never hides a second definition of
+            // the target, and parse_embedded_tests reads it separately.
+            Item::Mod(module) if is_test_module(module) => None,
             _ => Some(Err(unsupported(
                 "expected only top-level functions and enum declarations",
             ))),
         })
         .collect()
+}
+
+/// Whether a module is marked `#[cfg(test)]`.
+fn is_test_module(module: &syn::ItemMod) -> bool {
+    module.attrs.iter().any(|attr| {
+        matches!(&attr.meta, syn::Meta::List(list) if list.path.is_ident("cfg")
+        && list.tokens.clone().into_iter().any(|tree| {
+            matches!(tree, proc_macro2::TokenTree::Ident(ident) if ident == "test")
+        }))
+    })
 }
 
 /// Collects the file's enum declarations as type descriptors.
@@ -1688,110 +1705,715 @@ fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
     Err(unsupported("expected a literal bool"))
 }
 
-/// Extract literal input/output constraints in source order for the target signature.
+/// Read the tests in a tests source for the target signature.
+///
+/// Reading is partial (redesign D25a): tests that do not call the
+/// target are ignored, readable assertions become cases, and tests
+/// that mention the target in a shape the reader does not model are
+/// reported as skipped with a reason, instead of rejecting the whole
+/// source. Assertions may be `assert_eq!` or `assert_ne!` with the
+/// call on either side, or `assert!` around a call (negated for
+/// `false`); trailing message arguments are ignored. Calls through
+/// a `use ... as ...` alias count as calls to the target, and a
+/// single-assertion helper function is inlined once at its call
+/// sites.
 ///
 /// # Errors
 ///
-/// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for excessive nesting, a shebang, file attributes, unsupported test declarations, or assertions
-/// other than `assert_eq!` with a matching target call and literal values.
-pub fn parse_tests(source: &str, target: &Signature) -> Result<TestSuite, FrontendError> {
+/// Returns [`FrontendError::Parse`] for malformed Rust, or
+/// [`FrontendError::Unsupported`] for excessive nesting, a shebang,
+/// or file attributes: only source-level failures are fatal.
+pub fn parse_tests(source: &str, target: &Signature) -> Result<ParsedTests, FrontendError> {
     let file = parse_file(source)?;
-    let mut cases = Vec::new();
-    for item in &file.items {
-        let Item::Fn(function) = item else {
-            return Err(unsupported(
-                "expected only #[test] functions in the tests file",
-            ));
-        };
-        check_function_declaration(function)?;
-        if !matches!(function.attrs.as_slice(), [attr]
-            if matches!(attr.style, syn::AttrStyle::Outer)
-                && matches!(&attr.meta, syn::Meta::Path(path) if path.is_ident("test")))
-            || !function.sig.inputs.is_empty()
-            || !matches!(function.sig.output, ReturnType::Default)
-        {
-            return Err(unsupported(
-                "expected a #[test] function with no parameters or return annotation",
-            ));
-        }
-        for statement in &function.block.stmts {
-            let assertion = match statement {
-                Stmt::Macro(statement) if statement.attrs.is_empty() => &statement.mac,
-                Stmt::Expr(RustExpr::Macro(expr), _) if expr.attrs.is_empty() => &expr.mac,
-                _ => return Err(unsupported("expected an assert_eq! in the test body")),
-            };
-            cases.push(parse_assertion(assertion, target)?);
-        }
-    }
-    Ok(cases)
+    let mut reader = TestReader::new(target);
+    reader.read_context(&file.items);
+    Ok(ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    })
 }
 
-fn parse_assertion(assertion: &Macro, target: &Signature) -> Result<TestCase, FrontendError> {
-    if !assertion.path.is_ident("assert_eq")
-        || !matches!(assertion.delimiter, MacroDelimiter::Paren(_))
-    {
-        return Err(unsupported("expected a parenthesized assert_eq!"));
-    }
-    let args = Punctuated::<RustExpr, Token![,]>::parse_terminated
-        .parse2(assertion.tokens.clone())
-        .map_err(|error| unsupported(format!("invalid assert_eq! arguments: {error}")))?;
-    let mut args = args.iter();
-    let (Some(RustExpr::Call(call)), Some(expected), None) =
-        (args.next(), args.next(), args.next())
-    else {
-        return Err(unsupported("expected assert_eq!(target(...), expected)"));
-    };
-    let RustExpr::Path(callee) = call.func.as_ref() else {
-        return Err(unsupported("expected a direct call to the target function"));
-    };
-    if !call.attrs.is_empty()
-        || !callee.attrs.is_empty()
-        || callee.qself.is_some()
-        || !callee
-            .path
-            .get_ident()
-            .is_some_and(|name| same_name(&name.to_string(), target.name()))
-    {
-        return Err(unsupported(format!(
-            "expected a call to `{}`",
-            target.name()
-        )));
-    }
-    if call.args.len() != target.arity() {
-        return Err(unsupported(format!(
-            "expected {} arguments in the test call",
-            target.arity()
-        )));
-    }
-    let inputs = call
-        .args
-        .iter()
-        .zip(target.params())
-        .zip(target.param_types())
-        .map(|((argument, param), ty)| match ty {
-            Ty::Bool => bool_literal(argument).map(Value::Bool),
-            Ty::Option(_) => option_literal(argument).ok_or_else(|| {
-                unsupported("expected None or Some(bool) for an Option<bool> argument")
-            }),
-            Ty::Enum { name, .. } => enum_literal(argument, ty)
-                .ok_or_else(|| unsupported(format!("expected a variant of enum `{name}`"))),
-            Ty::Int { .. } => {
-                // Revised D8: an out-of-domain test input does not
-                // reject the whole run here. The analyzer partitions
-                // tests by the precondition domain and reports these
-                // under soundness instead.
-                let value = int_literal(argument, ty).ok_or_else(|| {
-                    unsupported(format!(
-                        "expected an integer literal for parameter `{param}`"
-                    ))
-                })?;
-                Ok(Value::Int(value))
-            }
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(TestCase {
-        inputs,
-        expected: expected_value(expected, target.return_ty())?,
+/// Read the tests embedded in an implementation source: `#[test]`
+/// functions at the top level, and everything inside `#[cfg(test)]`
+/// modules. Other items — the implementation itself — are not test
+/// code and are never read as helpers. The CLI unions this with
+/// [`parse_tests`] on the `--tests` file.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_embedded_tests(
+    source: &str,
+    target: &Signature,
+) -> Result<ParsedTests, FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = TestReader::new(target);
+    reader.read_embedded(&file.items);
+    Ok(ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
     })
+}
+
+/// The names visible in one module of a tests source, resolved
+/// against the target: `use` aliases, single-assertion helpers that
+/// can be inlined, and functions that involve the target in a shape
+/// that cannot (whose call sites are reported as skipped).
+#[derive(Default)]
+struct Scope {
+    /// Visible name → item name it refers to, one step.
+    aliases: HashMap<String, String>,
+    /// Inlinable helpers by visible name.
+    helpers: HashMap<String, Helper>,
+    /// Names of functions involving the target in an uninlinable shape.
+    tainted: HashSet<String>,
+}
+
+/// A non-`#[test]` function whose body is a single assertion
+/// involving the target: at a call site, its parameters are replaced
+/// by the call's arguments and the assertion is read as a case.
+struct Helper {
+    /// Parameter names in declaration order.
+    params: Vec<String>,
+    /// The body's single assertion macro.
+    assertion: Macro,
+}
+
+/// Accumulates the cases and skipped tests of one source.
+struct TestReader<'a> {
+    target: &'a Signature,
+    cases: Vec<TestCase>,
+    skipped: Vec<SkippedTest>,
+}
+
+impl<'a> TestReader<'a> {
+    fn new(target: &'a Signature) -> Self {
+        Self {
+            target,
+            cases: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn skip(&mut self, reason: SkippedReason, test: Option<String>) {
+        self.skipped.push(SkippedTest { reason, test });
+    }
+
+    /// Reads one module's items as a test context: the whole of a
+    /// tests file, or one module inside it, or a `#[cfg(test)]`
+    /// module of an implementation file.
+    fn read_context(&mut self, items: &[Item]) {
+        let mut scope = Scope::default();
+        for item in items {
+            if let Item::Use(import) = item {
+                collect_aliases(&import.tree, &mut scope.aliases);
+            }
+        }
+        for item in items {
+            if let Item::Fn(function) = item
+                && !is_test_like(function)
+            {
+                register_helper(function, &mut scope, self.target.name());
+            }
+        }
+        for item in items {
+            match item {
+                Item::Fn(function) if is_test_like(function) => {
+                    self.read_test_fn(function, &scope);
+                }
+                Item::Mod(module) => {
+                    if let Some((_, inner)) = &module.content {
+                        self.read_context(inner);
+                    }
+                }
+                Item::Macro(invocation)
+                    if tokens_mention_target(
+                        &invocation.mac.tokens,
+                        &scope,
+                        self.target.name(),
+                    ) =>
+                {
+                    self.skip(SkippedReason::MacroGenerated, None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads the embedded tests of an implementation file: stray
+    /// top-level `#[test]` functions, and `#[cfg(test)]` modules
+    /// (which are full test contexts) wherever they appear.
+    fn read_embedded(&mut self, items: &[Item]) {
+        let mut scope = Scope::default();
+        for item in items {
+            if let Item::Use(import) = item {
+                collect_aliases(&import.tree, &mut scope.aliases);
+            }
+        }
+        for item in items {
+            match item {
+                Item::Fn(function) if is_test_like(function) => {
+                    self.read_test_fn(function, &scope);
+                }
+                Item::Mod(module) => {
+                    if let Some((_, inner)) = &module.content {
+                        if is_test_module(module) {
+                            self.read_context(inner);
+                        } else {
+                            self.read_embedded(inner);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_test_fn(&mut self, function: &ItemFn, scope: &Scope) {
+        let name = function.sig.ident.to_string();
+        if has_attr(function, "should_panic") {
+            if self.mentions_target(&function.block, scope) {
+                self.skip(SkippedReason::ShouldPanic, Some(name));
+            }
+            return;
+        }
+        // Attribute frameworks generate or parameterize the test, so
+        // its assertions are not plain cases even when they are
+        // written as statements.
+        for (framework, reason) in TEST_FRAMEWORKS {
+            if has_attr(function, framework) {
+                if self.mentions_target(&function.block, scope) {
+                    self.skip(reason, Some(name));
+                }
+                return;
+            }
+        }
+        if !function.sig.inputs.is_empty() {
+            // A #[test] function with parameters is property-style:
+            // it names a family of inputs, not one case.
+            if self.mentions_target(&function.block, scope) {
+                self.skip(SkippedReason::PropertyTest, Some(name));
+            }
+            return;
+        }
+        let cases_before = self.cases.len();
+        let skipped_before = self.skipped.len();
+        for statement in &function.block.stmts {
+            self.read_statement(statement, scope, &name);
+        }
+        if self.cases.len() == cases_before
+            && self.skipped.len() == skipped_before
+            && self.mentions_target(&function.block, scope)
+        {
+            // The target is called, but no assertion could be read:
+            // the value reaches an assertion through a binding or a
+            // loop variable (table-driven tests are redesign D25b),
+            // so at the assertion the arguments are not literals.
+            self.skip(SkippedReason::NonLiteralArguments, Some(name));
+        }
+    }
+
+    fn read_statement(&mut self, statement: &Stmt, scope: &Scope, test: &str) {
+        match statement {
+            Stmt::Macro(statement) if statement.attrs.is_empty() => {
+                self.read_assertion(&statement.mac, scope, test, None);
+            }
+            Stmt::Expr(RustExpr::Macro(expression), _) if expression.attrs.is_empty() => {
+                self.read_assertion(&expression.mac, scope, test, None);
+            }
+            Stmt::Expr(RustExpr::Call(call), _) => self.read_helper_call(call, scope, test),
+            _ => {}
+        }
+    }
+
+    /// Reads a statement-position call to a helper: inlinable
+    /// helpers are expanded once, uninlinable ones are skipped, and
+    /// any other call is setup code that does not mention the target.
+    fn read_helper_call(&mut self, call: &ExprCall, scope: &Scope, test: &str) {
+        let Some(name) = callee_name(&call.func) else {
+            return;
+        };
+        let helper = scope.helpers.get(&name).or_else(|| {
+            scope
+                .aliases
+                .get(&name)
+                .and_then(|original| scope.helpers.get(original))
+        });
+        if let Some(helper) = helper {
+            if call.args.len() != helper.params.len() {
+                self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+                return;
+            }
+            let substitution: HashMap<String, RustExpr> = helper
+                .params
+                .iter()
+                .cloned()
+                .zip(call.args.iter().cloned())
+                .collect();
+            let assertion = helper.assertion.clone();
+            self.read_assertion(&assertion, scope, test, Some(&substitution));
+            return;
+        }
+        let tainted = scope.tainted.contains(&name)
+            || scope
+                .aliases
+                .get(&name)
+                .is_some_and(|original| scope.tainted.contains(original));
+        if tainted {
+            self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+        }
+    }
+
+    /// Reads one assertion macro, optionally after substituting a
+    /// helper's parameters with its call-site arguments.
+    fn read_assertion(
+        &mut self,
+        mac: &Macro,
+        scope: &Scope,
+        test: &str,
+        substitution: Option<&HashMap<String, RustExpr>>,
+    ) {
+        let Some(kind) = assert_kind(mac) else {
+            if tokens_mention_target(&mac.tokens, scope, self.target.name()) {
+                self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+            }
+            return;
+        };
+        let parsed = Punctuated::<RustExpr, Token![,]>::parse_terminated.parse2(mac.tokens.clone());
+        let Ok(parsed) = parsed else {
+            self.skip(SkippedReason::Unparseable, Some(test.to_owned()));
+            return;
+        };
+        let mut args: Vec<RustExpr> = parsed.into_iter().collect();
+        if let Some(substitution) = substitution {
+            for arg in &mut args {
+                substitute(arg, substitution);
+            }
+        }
+        match kind {
+            AssertionKind::Equality { negative } => {
+                self.read_equality(&args, negative, scope, test);
+            }
+            AssertionKind::Plain => self.read_plain_assert(&args, scope, test),
+        }
+    }
+
+    fn read_equality(&mut self, args: &[RustExpr], negative: bool, scope: &Scope, test: &str) {
+        let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+            self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+            return;
+        };
+        let left_call = as_target_call(left, scope, self.target);
+        let right_call = as_target_call(right, scope, self.target);
+        match (left_call, right_call) {
+            (Some(call), None) => {
+                if self.mentions_expr(right, scope) {
+                    self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+                } else {
+                    self.read_case(call, right, negative, test);
+                }
+            }
+            (None, Some(call)) => {
+                if self.mentions_expr(left, scope) {
+                    self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+                } else {
+                    self.read_case(call, left, negative, test);
+                }
+            }
+            (Some(_), Some(_)) => {
+                self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+            }
+            (None, None) => {
+                if self.mentions_expr(left, scope)
+                    || self.mentions_expr(right, scope)
+                    || calls_helper(left, scope)
+                    || calls_helper(right, scope)
+                {
+                    self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+                }
+            }
+        }
+    }
+
+    fn read_plain_assert(&mut self, args: &[RustExpr], scope: &Scope, test: &str) {
+        let Some(condition) = args.first() else {
+            self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+            return;
+        };
+        let (call, expected) = match strip(condition) {
+            RustExpr::Unary(unary) if matches!(unary.op, UnOp::Not(_)) => {
+                if let Some(call) = as_target_call(&unary.expr, scope, self.target) {
+                    (call, false)
+                } else {
+                    self.skip_unreadable_assert(condition, scope, test);
+                    return;
+                }
+            }
+            _ => {
+                if let Some(call) = as_target_call(condition, scope, self.target) {
+                    (call, true)
+                } else {
+                    self.skip_unreadable_assert(condition, scope, test);
+                    return;
+                }
+            }
+        };
+        if !self.target.return_ty().is_bool() {
+            self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+            return;
+        }
+        match self.read_inputs(call) {
+            Ok(inputs) => self.cases.push(TestCase {
+                inputs,
+                expected: Value::Bool(expected),
+                negative: false,
+            }),
+            Err(reason) => self.skip(reason, Some(test.to_owned())),
+        }
+    }
+
+    /// Records a plain `assert!` whose condition involves the
+    /// target (or a helper involving it) in a shape other than a
+    /// direct, possibly negated call.
+    fn skip_unreadable_assert(&mut self, condition: &RustExpr, scope: &Scope, test: &str) {
+        if self.mentions_expr(condition, scope) || calls_helper(condition, scope) {
+            self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
+        }
+    }
+
+    fn read_case(&mut self, call: &ExprCall, expected: &RustExpr, negative: bool, test: &str) {
+        let inputs = match self.read_inputs(call) {
+            Ok(inputs) => inputs,
+            Err(reason) => {
+                self.skip(reason, Some(test.to_owned()));
+                return;
+            }
+        };
+        match expected_value(expected, self.target.return_ty()) {
+            Ok(expected) => self.cases.push(TestCase {
+                inputs,
+                expected,
+                negative,
+            }),
+            Err(_) => self.skip(SkippedReason::NonLiteralArguments, Some(test.to_owned())),
+        }
+    }
+
+    /// Reads a target call's arguments as literal input values.
+    fn read_inputs(&self, call: &ExprCall) -> Result<Vec<Value>, SkippedReason> {
+        if call.args.len() != self.target.arity() {
+            return Err(SkippedReason::UnsupportedAssertion);
+        }
+        call.args
+            .iter()
+            .zip(self.target.param_types())
+            .map(|(argument, ty)| {
+                input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)
+            })
+            .collect()
+    }
+
+    fn mentions_target(&self, block: &syn::Block, scope: &Scope) -> bool {
+        let mut visitor = TargetMention {
+            scope,
+            target: self.target.name(),
+            found: false,
+        };
+        visitor.visit_block(block);
+        visitor.found
+    }
+
+    fn mentions_expr(&self, expr: &RustExpr, scope: &Scope) -> bool {
+        let mut visitor = TargetMention {
+            scope,
+            target: self.target.name(),
+            found: false,
+        };
+        visitor.visit_expr(expr);
+        visitor.found
+    }
+}
+
+/// The assertion macros the reader models.
+enum AssertionKind {
+    /// `assert_eq!` (positive) or `assert_ne!` (negative).
+    Equality { negative: bool },
+    /// `assert!` around a call.
+    Plain,
+}
+
+fn assert_kind(mac: &Macro) -> Option<AssertionKind> {
+    let segment = mac.path.segments.last()?;
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    match segment.ident.to_string().as_str() {
+        "assert_eq" => Some(AssertionKind::Equality { negative: false }),
+        "assert_ne" => Some(AssertionKind::Equality { negative: true }),
+        "assert" => Some(AssertionKind::Plain),
+        _ => None,
+    }
+}
+
+/// Whether a function carries an attribute whose path ends in the
+/// given name (`test`, `should_panic`, a framework's marker, ...).
+fn has_attr(function: &ItemFn, name: &str) -> bool {
+    function.attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == name)
+    })
+}
+
+/// Whether a function is a test: any attribute path ending in
+/// `test`, which covers `#[test]` and framework spellings such as
+/// `#[tokio::test]`.
+fn is_test_fn(function: &ItemFn) -> bool {
+    has_attr(function, "test")
+}
+
+/// Attribute frameworks that generate or parameterize a test,
+/// with the reason their tests are skipped.
+const TEST_FRAMEWORKS: [(&str, SkippedReason); 4] = [
+    ("rstest", SkippedReason::MacroGenerated),
+    ("case", SkippedReason::MacroGenerated),
+    ("test_case", SkippedReason::MacroGenerated),
+    ("quickcheck", SkippedReason::PropertyTest),
+];
+
+/// Whether a function is read as a test rather than as a helper:
+/// a test, a `#[should_panic]` test, or a framework test. Framework
+/// tests usually carry no `#[test]` attribute of their own — the
+/// framework's attribute is what marks them.
+fn is_test_like(function: &ItemFn) -> bool {
+    is_test_fn(function)
+        || has_attr(function, "should_panic")
+        || TEST_FRAMEWORKS
+            .iter()
+            .any(|(framework, _)| has_attr(function, framework))
+}
+
+/// Collects the `use ... as ...` aliases of one module. The map
+/// records one step — visible name to the item name written before
+/// `as` — whatever path led to it, so `use super::super::f as g`
+/// makes `g` an alias of `f`.
+fn collect_aliases(tree: &syn::UseTree, aliases: &mut HashMap<String, String>) {
+    match tree {
+        syn::UseTree::Rename(rename) => {
+            aliases.insert(rename.rename.to_string(), rename.ident.to_string());
+        }
+        syn::UseTree::Path(path) => collect_aliases(&path.tree, aliases),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_aliases(item, aliases);
+            }
+        }
+        syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+    }
+}
+
+/// Registers a non-test function in the scope: as an inlinable
+/// helper when its body is a single assertion involving the target,
+/// or as tainted when its body involves the target in any other
+/// shape (calls to it from tests are then reported as skipped).
+fn register_helper(function: &ItemFn, scope: &mut Scope, target: &str) {
+    let name = function.sig.ident.to_string();
+    if let Some(helper) = single_assertion_helper(function, scope, target) {
+        scope.helpers.insert(name, helper);
+        return;
+    }
+    let mut visitor = TargetMention {
+        scope,
+        target,
+        found: false,
+    };
+    visitor.visit_block(&function.block);
+    if visitor.found {
+        scope.tainted.insert(name);
+    }
+}
+
+fn single_assertion_helper(function: &ItemFn, scope: &Scope, target: &str) -> Option<Helper> {
+    let mut params = Vec::new();
+    for arg in &function.sig.inputs {
+        let FnArg::Typed(arg) = arg else {
+            return None;
+        };
+        let Pat::Ident(pattern) = arg.pat.as_ref() else {
+            return None;
+        };
+        params.push(pattern.ident.to_string());
+    }
+    let [statement] = function.block.stmts.as_slice() else {
+        return None;
+    };
+    let mac = match statement {
+        Stmt::Macro(statement) if statement.attrs.is_empty() => &statement.mac,
+        Stmt::Expr(RustExpr::Macro(expression), _) if expression.attrs.is_empty() => {
+            &expression.mac
+        }
+        _ => return None,
+    };
+    if assert_kind(mac).is_none() || !tokens_mention_target(&mac.tokens, scope, target) {
+        return None;
+    }
+    Some(Helper {
+        params,
+        assertion: mac.clone(),
+    })
+}
+
+/// Whether a name, followed through the module's aliases, resolves
+/// to the target function.
+fn resolves_to_target(name: &str, scope: &Scope, target: &str) -> bool {
+    let mut current: &str = name;
+    for _ in 0..=scope.aliases.len() {
+        if same_name(current, target) {
+            return true;
+        }
+        let Some(next) = scope.aliases.get(current) else {
+            return false;
+        };
+        current = next;
+    }
+    false
+}
+
+/// The callee name of a direct call: the single identifier of the
+/// path, or its last segment for qualified spellings such as
+/// `super::f`. Turbofish and qualified-self paths do not resolve.
+fn callee_name(func: &RustExpr) -> Option<String> {
+    let RustExpr::Path(path) = func else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    if let Some(ident) = path.path.get_ident() {
+        return Some(ident.to_string());
+    }
+    let segment = path.path.segments.last()?;
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    Some(segment.ident.to_string())
+}
+
+/// If an expression is a direct call to the target (through an
+/// alias, if any), the call itself.
+fn as_target_call<'e>(
+    expr: &'e RustExpr,
+    scope: &Scope,
+    target: &Signature,
+) -> Option<&'e ExprCall> {
+    let RustExpr::Call(call) = strip(expr) else {
+        return None;
+    };
+    if !call.attrs.is_empty() {
+        return None;
+    }
+    let name = callee_name(&call.func)?;
+    resolves_to_target(&name, scope, target.name()).then_some(call)
+}
+
+/// Whether an expression is a call to a helper (inlinable or
+/// tainted) of the scope, directly or through an alias.
+fn calls_helper(expr: &RustExpr, scope: &Scope) -> bool {
+    let RustExpr::Call(call) = strip(expr) else {
+        return false;
+    };
+    let Some(name) = callee_name(&call.func) else {
+        return false;
+    };
+    scope.helpers.contains_key(&name)
+        || scope.tainted.contains(&name)
+        || scope.aliases.get(&name).is_some_and(|original| {
+            scope.helpers.contains_key(original) || scope.tainted.contains(original)
+        })
+}
+
+/// Strips parentheses and invisible groups around an expression.
+fn strip(expr: &RustExpr) -> &RustExpr {
+    match expr {
+        RustExpr::Paren(paren) => strip(&paren.expr),
+        RustExpr::Group(group) => strip(&group.expr),
+        other => other,
+    }
+}
+
+/// Whether a token stream mentions the target, by name or through
+/// an alias, anywhere in its token trees.
+fn tokens_mention_target(tokens: &proc_macro2::TokenStream, scope: &Scope, target: &str) -> bool {
+    tokens.clone().into_iter().any(|tree| match tree {
+        proc_macro2::TokenTree::Ident(ident) => {
+            resolves_to_target(&ident.to_string(), scope, target)
+        }
+        proc_macro2::TokenTree::Group(group) => {
+            tokens_mention_target(&group.stream(), scope, target)
+        }
+        _ => false,
+    })
+}
+
+/// Finds calls to the target (and macros whose tokens mention it)
+/// anywhere in the visited syntax.
+struct TargetMention<'a> {
+    scope: &'a Scope,
+    target: &'a str,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for TargetMention<'_> {
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if callee_name(&node.func)
+            .is_some_and(|name| resolves_to_target(&name, self.scope, self.target))
+        {
+            self.found = true;
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast Macro) {
+        if tokens_mention_target(&node.tokens, self.scope, self.target) {
+            self.found = true;
+        }
+    }
+}
+
+/// Replaces a helper's parameter names with the expressions of one
+/// call site.
+struct Substitution<'a> {
+    values: &'a HashMap<String, RustExpr>,
+}
+
+impl VisitMut for Substitution<'_> {
+    fn visit_expr_mut(&mut self, node: &mut RustExpr) {
+        if let RustExpr::Path(path) = node
+            && path.attrs.is_empty()
+            && path.qself.is_none()
+            && let Some(ident) = path.path.get_ident()
+            && let Some(replacement) = self.values.get(&ident.to_string())
+        {
+            *node = replacement.clone();
+            return;
+        }
+        syn::visit_mut::visit_expr_mut(self, node);
+    }
+}
+
+fn substitute(expr: &mut RustExpr, values: &HashMap<String, RustExpr>) {
+    Substitution { values }.visit_expr_mut(expr);
+}
+
+/// Reads one call argument as a literal value of the parameter's
+/// type. Revised D8, as before: an out-of-domain integer is read
+/// like any other literal; the analyzer partitions by domain.
+fn input_value(argument: &RustExpr, ty: &Ty) -> Option<Value> {
+    match ty {
+        Ty::Bool => bool_literal(argument).ok().map(Value::Bool),
+        Ty::Option(_) => option_literal(argument),
+        Ty::Enum { .. } => enum_literal(argument, ty),
+        Ty::Int { .. } => int_literal(argument, ty).map(Value::Int),
+    }
 }

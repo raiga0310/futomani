@@ -215,10 +215,12 @@ fn typed_table(node: &TypedNode, entries: &[TypedEntry], rows: &[Vec<Value>], ma
 fn typed_leaves(types: &[Ty]) -> Vec<TypedNode> {
     [TypedNode::Lit(false), TypedNode::Lit(true)]
         .into_iter()
-        .chain(types.iter().enumerate().filter_map(|(index, ty)| match ty {
-            Ty::Bool => Some(TypedNode::Var(index)),
-            Ty::Option(_) | Ty::Enum { .. } | Ty::Int { .. } => None,
-        }))
+        .chain(
+            types
+                .iter()
+                .enumerate()
+                .filter_map(|(index, ty)| ty.is_bool().then_some(TypedNode::Var(index))),
+        )
         .collect()
 }
 
@@ -226,13 +228,15 @@ fn typed_predicates(types: &[Ty]) -> Vec<TypedNode> {
     types
         .iter()
         .enumerate()
-        .flat_map(|(index, ty)| match ty {
-            Ty::Bool => Vec::new(),
-            Ty::Option(_) | Ty::Enum { .. } | Ty::Int { .. } => ty
-                .values()
-                .into_iter()
-                .map(|value| TypedNode::Pred(index, value))
-                .collect(),
+        .flat_map(|(index, ty)| {
+            if ty.supports_point_predicates() {
+                ty.values()
+                    .into_iter()
+                    .map(|value| TypedNode::Pred(index, value))
+                    .collect()
+            } else {
+                Vec::new()
+            }
         })
         .collect()
 }
@@ -559,7 +563,7 @@ fn condition_pool(
     max_nodes: usize,
     max_candidates: usize,
 ) -> (ConditionPool, bool) {
-    let bool_space = if types.iter().all(|ty| matches!(ty, Ty::Bool)) {
+    let bool_space = if types.iter().all(Ty::is_bool) {
         generate(types.len(), max_nodes, max_candidates)
     } else {
         generate_typed(types, max_nodes, max_candidates)

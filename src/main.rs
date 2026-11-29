@@ -106,15 +106,11 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                             let signature = &implementation.signature;
                             let body = implementation.body.as_ref().map_err(ToString::to_string);
                             let body = body.as_ref().map_err(String::as_str).copied();
-                            let analysis = if matches!(signature.return_ty(), Ty::Bool) {
+                            let analysis = if signature.return_ty().is_bool() {
                                 // The all-Boolean generator is frozen;
                                 // signatures with a typed parameter use
                                 // the typed generator.
-                                let space = if signature
-                                    .param_types()
-                                    .iter()
-                                    .all(|ty| matches!(ty, Ty::Bool))
-                                {
+                                let space = if signature.param_types().iter().all(Ty::is_bool) {
                                     generate(signature.arity(), args.max_nodes, args.max_candidates)
                                 } else {
                                     generate_typed(

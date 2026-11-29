@@ -220,18 +220,16 @@ pub fn return_constants(
     tests: &[TestCase],
     body: &Result<Body, FrontendError>,
 ) -> Vec<Value> {
-    match signature.return_ty() {
-        Ty::Int { .. } => {
-            let mut values: Vec<Value> = tests.iter().map(|test| test.expected.clone()).collect();
-            if let Ok(Body::Valued(expression)) = body {
-                collect_body_constants(expression, &mut values);
-            }
-            values.sort();
-            values.dedup();
-            values
-        }
-        ty => ty.values(),
+    if let Some(values) = signature.return_ty().enumerated_constants() {
+        return values;
     }
+    let mut values: Vec<Value> = tests.iter().map(|test| test.expected.clone()).collect();
+    if let Ok(Body::Valued(expression)) = body {
+        collect_body_constants(expression, &mut values);
+    }
+    values.sort();
+    values.dedup();
+    values
 }
 
 fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
@@ -381,7 +379,7 @@ pub fn parse_implementation(
         }
         signature.precondition = Some(precondition);
     }
-    let body = if matches!(signature.return_ty(), Ty::Bool) {
+    let body = if signature.return_ty().is_bool() {
         lower_body(function, &signature).map(Body::Bool)
     } else {
         lower_value_body(function, &signature).map(Body::Valued)
@@ -564,7 +562,7 @@ fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr,
             ))
         }
         _ => {
-            if let Some(value) = return_literal(expr, signature.return_ty()) {
+            if let Some(value) = literal_value(expr, signature.return_ty(), false) {
                 return Ok(ValueExpr::Const(value));
             }
             if let RustExpr::Path(path) = expr {
@@ -943,10 +941,10 @@ fn parse_point_predicate(
         let Some(ty) = signature.param_types().get(index) else {
             continue;
         };
-        if matches!(ty, Ty::Bool) {
+        if !ty.supports_point_predicates() {
             continue;
         }
-        let Some(value) = literal_value(literal, ty) else {
+        let Some(value) = literal_value(literal, ty, true) else {
             continue;
         };
         let predicate = Expr::Is(index, value);
@@ -973,18 +971,6 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
         Ty::Int { .. } => int_literal(expr, ty)
             .map(Value::Int)
             .ok_or_else(|| unsupported("expected an integer literal as the expected value")),
-    }
-}
-
-/// Reads a literal of the given type in return position: a constant
-/// of a value body. Integer literals are range-checked against the
-/// type only; a return type has no domain to belong to.
-fn return_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
-    match ty {
-        Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
-        Ty::Option(_) => option_literal(expr),
-        Ty::Enum { .. } => enum_literal(expr, ty),
-        Ty::Int { .. } => int_literal(expr, ty).map(Value::Int),
     }
 }
 
@@ -1027,17 +1013,19 @@ fn parse_ordering_predicate(
     ))
 }
 
-/// Reads a literal of the given parameter type, in body or test position.
-fn literal_value(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+/// Reads a literal of the given type, in predicate or body
+/// position. With `within_domain`, an integer literal must also
+/// belong to the parameter's domain (the point-predicate rule);
+/// without it, integer literals are checked against the type only
+/// (a constant of a value body, whose return type has no domain
+/// to belong to).
+fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value> {
     match ty {
         Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
         Ty::Option(_) => option_literal(expr),
         Ty::Enum { .. } => enum_literal(expr, ty),
         Ty::Int { domain, .. } => int_literal(expr, ty)
-            .filter(|value| match domain {
-                IntDomain::Stated { min, max } => (*min..=*max).contains(value),
-                IntDomain::Inferred { points, .. } => points.contains(value),
-            })
+            .filter(|value| !within_domain || domain.contains(*value))
             .map(Value::Int),
     }
 }

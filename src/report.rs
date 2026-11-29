@@ -100,18 +100,10 @@ impl<'a> UnsupportedReport<'a> {
         reason: String,
     ) -> Self {
         let arity = signature.map(Signature::arity);
-        let typed = signature.is_some_and(|signature| {
-            signature
-                .param_types()
-                .iter()
-                .any(|ty| !matches!(ty, Ty::Bool))
-        });
-        let has_int = signature.is_some_and(|signature| {
-            signature
-                .param_types()
-                .iter()
-                .any(|ty| matches!(ty, Ty::Int { .. }))
-        });
+        let typed = signature
+            .is_some_and(|signature| signature.param_types().iter().any(|ty| !ty.is_bool()));
+        let has_int =
+            signature.is_some_and(|signature| signature.param_types().iter().any(Ty::is_int));
         Self {
             status: DiagnosticStatus::Unsupported,
             reason,

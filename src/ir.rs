@@ -58,6 +58,18 @@ pub enum IntDomain {
     },
 }
 
+impl IntDomain {
+    /// Whether a value belongs to this domain: inside the span for
+    /// a stated domain, one of the points for an inferred one.
+    #[must_use]
+    pub fn contains(&self, value: i64) -> bool {
+        match self {
+            Self::Stated { min, max } => (*min..=*max).contains(&value),
+            Self::Inferred { points, .. } => points.contains(&value),
+        }
+    }
+}
+
 impl Ty {
     /// Whether this type and another name the same type, ignoring
     /// an integer type's domain: a parameter and a return type
@@ -146,6 +158,72 @@ impl Ty {
                 domain: IntDomain::Inferred { points, .. },
                 ..
             } => points.iter().copied().map(Value::Int).collect(),
+        }
+    }
+
+    /// Whether this type is `bool`.
+    #[must_use]
+    pub fn is_bool(&self) -> bool {
+        matches!(self, Self::Bool)
+    }
+
+    /// Whether this type is an integer type.
+    #[must_use]
+    pub fn is_int(&self) -> bool {
+        matches!(self, Self::Int { .. })
+    }
+
+    /// Whether parameters of this type take part in the candidate
+    /// grammar through `==` / `!=` point predicates against their
+    /// values. Boolean parameters are leaves of the grammar instead,
+    /// so they are the one form without point predicates.
+    #[must_use]
+    pub fn supports_point_predicates(&self) -> bool {
+        !self.is_bool()
+    }
+
+    /// The constants a valued candidate may use for this return
+    /// type without looking at the tests or the body: every value
+    /// of a finite type. An integer return has no such set; its
+    /// constants are the values appearing in the tests and the
+    /// body (design R2), so this returns `None` there.
+    #[must_use]
+    pub fn enumerated_constants(&self) -> Option<Vec<Value>> {
+        match self {
+            Self::Int { .. } => None,
+            _ => Some(self.values()),
+        }
+    }
+
+    /// The stated (guard-given) domain of an integer type, as
+    /// `(min, max)`; `None` for other types and for inferred
+    /// domains.
+    #[must_use]
+    pub fn stated_domain(&self) -> Option<(i64, i64)> {
+        match self {
+            Self::Int {
+                domain: IntDomain::Stated { min, max },
+                ..
+            } => Some((*min, *max)),
+            _ => None,
+        }
+    }
+
+    /// The inferred point set of an integer type, as the points
+    /// and the representative; `None` for other types and for
+    /// stated domains.
+    #[must_use]
+    pub fn inferred_domain(&self) -> Option<(&[i64], Option<i64>)> {
+        match self {
+            Self::Int {
+                domain:
+                    IntDomain::Inferred {
+                        points,
+                        representative,
+                    },
+                ..
+            } => Some((points, *representative)),
+            _ => None,
         }
     }
 }

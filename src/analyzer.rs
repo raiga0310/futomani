@@ -6,9 +6,7 @@ use serde::Serialize;
 
 use crate::candidate::{CandidateSpace, SpaceSummary, ValuedCandidateSpace};
 use crate::contract::{DiagnosticStatus, TestCase};
-use crate::ir::{
-    Body, Expr, IntDomain, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr,
-};
+use crate::ir::{Body, Expr, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr};
 use crate::semantics::{assignments, behavior, eval, eval_value, value_behavior};
 
 use DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated};
@@ -246,48 +244,31 @@ impl Metadata {
     }
 
     fn build(signature: &Signature, space: SpaceSummary, valued: bool) -> Self {
-        let all_bool = signature
-            .param_types()
-            .iter()
-            .all(|ty| matches!(ty, Ty::Bool));
-        let has_int = signature
-            .param_types()
-            .iter()
-            .any(|ty| matches!(ty, Ty::Int { .. }));
+        let all_bool = signature.param_types().iter().all(Ty::is_bool);
+        let has_int = signature.param_types().iter().any(Ty::is_int);
         let domains = signature
             .params()
             .iter()
             .zip(signature.param_types())
-            .filter_map(|(param, ty)| match ty {
-                Ty::Int {
-                    domain: IntDomain::Stated { min, max },
-                    ..
-                } => Some(DeclaredDomain {
+            .filter_map(|(param, ty)| {
+                ty.stated_domain().map(|(min, max)| DeclaredDomain {
                     parameter: param.clone(),
-                    min: *min,
-                    max: *max,
-                }),
-                _ => None,
+                    min,
+                    max,
+                })
             })
             .collect();
         let inferred_domains: Vec<InferredDomain> = signature
             .params()
             .iter()
             .zip(signature.param_types())
-            .filter_map(|(param, ty)| match ty {
-                Ty::Int {
-                    domain:
-                        IntDomain::Inferred {
-                            points,
-                            representative,
-                        },
-                    ..
-                } => Some(InferredDomain {
-                    parameter: param.clone(),
-                    points: points.clone(),
-                    representative: *representative,
-                }),
-                _ => None,
+            .filter_map(|(param, ty)| {
+                ty.inferred_domain()
+                    .map(|(points, representative)| InferredDomain {
+                        parameter: param.clone(),
+                        points: points.to_vec(),
+                        representative,
+                    })
             })
             .collect();
         let has_inferred = !inferred_domains.is_empty();
@@ -314,7 +295,7 @@ impl Metadata {
             truncated: space.truncated,
             verified: Vec::new(),
             not_verified: Vec::new(),
-            guarantee_scope: if valued && matches!(signature.return_ty(), Ty::Int { .. }) {
+            guarantee_scope: if valued && signature.return_ty().is_int() {
                 if has_inferred {
                     GUARANTEE_SCOPE_VALUED_INT_INFERRED
                 } else {

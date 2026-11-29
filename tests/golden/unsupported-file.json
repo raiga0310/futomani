@@ -1,0 +1,25 @@
+{
+  "status": "Unsupported",
+  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool parameter",
+  "metadata": {
+    "function_name": "f",
+    "signature": null,
+    "parameters": null,
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": null
+    },
+    "input_domain_size": null,
+    "max_candidates": 100000,
+    "generated_count": 0,
+    "truncated": null,
+    "verified": [],
+    "not_verified": [
+      "Test Soundness",
+      "Test Sufficiency",
+      "Implementation–Test Conformance"
+    ],
+    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

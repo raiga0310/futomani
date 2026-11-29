@@ -1,0 +1,12 @@
+Target: f
+Signature: unavailable
+Requested candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
+Maximum nodes: 7
+Arity and input domain: unavailable
+Exploration: skipped (candidate cap: 100000)
+
+Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool parameter
+
+Verified: none
+Not verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
+Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

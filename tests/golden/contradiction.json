@@ -1,0 +1,60 @@
+{
+  "soundness": {
+    "status": "Inconsistent",
+    "reason": "Tests require conflicting outputs.",
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": [
+        {
+          "inputs": [
+            true
+          ],
+          "expected_values": [
+            false,
+            true
+          ]
+        }
+      ]
+    }
+  },
+  "sufficiency": {
+    "status": "Unknown",
+    "reason": "No candidate passes the tests; sufficiency is not meaningful until the tests are realisable.",
+    "evidence": null
+  },
+  "implementation_conformance": {
+    "status": "Violated",
+    "reason": null,
+    "evidence": {
+      "inputs": [
+        true
+      ],
+      "implementation_output": true,
+      "expected": false
+    }
+  },
+  "metadata": {
+    "function_name": "f",
+    "signature": "fn f(a: bool) -> bool",
+    "parameters": [
+      "a"
+    ],
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 1
+    },
+    "input_domain_size": 2,
+    "max_candidates": 100000,
+    "generated_count": 8427,
+    "truncated": false,
+    "verified": [
+      "Test Soundness",
+      "Implementation–Test Conformance"
+    ],
+    "not_verified": [
+      "Test Sufficiency"
+    ],
+    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

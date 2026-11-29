@@ -1,0 +1,45 @@
+{
+  "soundness": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": []
+    }
+  },
+  "sufficiency": {
+    "status": "Unknown",
+    "reason": "The candidate exploration limit was reached before enumeration finished.",
+    "evidence": null
+  },
+  "implementation_conformance": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
+  },
+  "metadata": {
+    "function_name": "both",
+    "signature": "fn both(a: bool, b: bool) -> bool",
+    "parameters": [
+      "a",
+      "b"
+    ],
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 2
+    },
+    "input_domain_size": 4,
+    "max_candidates": 40,
+    "generated_count": 40,
+    "truncated": true,
+    "verified": [
+      "Test Soundness",
+      "Implementation–Test Conformance"
+    ],
+    "not_verified": [
+      "Test Sufficiency"
+    ],
+    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

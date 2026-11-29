@@ -26,6 +26,8 @@ OFFLINE=1 scripts/check.sh  # 依存がローカルキャッシュにある環�
 | ツールチェーンのドリフト | rust-toolchain.toml + `rust-version` | stable 固定＋コンポーネント明示。MSRV は edition 2024 の下限 1.85 を `Cargo.toml` に宣言 |
 | テストの腐敗 | cargo test | 全テストを毎回回す（静的ではないが、ハーネスの段として含める） |
 | 公開 API の意図せぬ破壊的変更 | cargo-semver-checks | git ベースライン（既定 HEAD）と比較。202 チェックを実行 |
+| 出力バイト列のドリフト（文言・JSON キーと順序・代表式・訪問カウンタ） | cargo test（スナップショット） | `tests/snapshots.rs` が9シナリオ（基本形・矛盾・重複・実現不可能・不足・打ち切り・本体のみ Unsupported・全体 Unsupported・空テスト）について `--color never` のテキストと JSON を `tests/golden/` とバイト比較する。意図した変更は `UPDATE_GOLDEN=1` で再生成し、diff をレビューして取り込む |
+| 候補探索の既定完走と規模のドリフト | cargo test | `tests/candidate_space.rs` が既定（k=7、cap=100,000）での arity 1〜4 の訪問数・相異なる真理値表の数・`truncated = false` を固定する。文法・葉集合・列挙順を変えたら、ここが落ちるのが正しい |
 
 lint の採用セットは `Cargo.toml` の `[lints]` にある。土台は clippy の `all` + `pedantic` で、
 個別に restriction 系から「panic と暗黙変換」に関わるものだけを追加採用した形。
@@ -51,4 +53,8 @@ lint の採用セットは `Cargo.toml` の `[lints]` にある。土台は clip
 - 解決済み（RESOLVED）: 深くネストした入力式によるスタック溢れへの対策として、
   フロントエンドは深さの上限を 256 とし、超過時は syn が再帰する前に `Unsupported` を返す。
   元のソース上で区切り記号を数える保守的な検査であり、すべての再帰の安全性を保証するものではない。
+- 解決済み（RESOLVED）: レポートのバイト列（文言・JSON・代表式・訪問数）は従来どのテストも
+  固定しておらず、互換性の主張が目視頼みだった。2026-11-29 にゴールデンスナップショット
+  （`tests/snapshots.rs`）と候補空間の回帰ピン（`tests/candidate_space.rs`）を追加して解消。
+  型拡張の設計メモ v2 の不変条件3は、この段を前提に書かれている。
 - ロジックの誤り一般。テストと、このツール自身の診断（候補列挙）が担う範囲のみ。

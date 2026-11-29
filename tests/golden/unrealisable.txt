@@ -1,0 +1,20 @@
+Target: xor
+Signature: fn xor(a: bool, b: bool) -> bool
+Candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
+Maximum nodes: 7; arity: 2
+Input domain: all 4 Boolean assignments
+Exploration: 22140 expressions visited (cap: 100000, truncated: false)
+Guarantee scope: C_k at the stated node bound
+
+A. Test Soundness: Violated
+  The tests are mutually consistent, but no expression in C_k realises them. A function outside C_k may still realise them.
+  Duplicate test cases ignored: 0
+
+B. Test Sufficiency: Unknown
+  No candidate passes the tests; sufficiency is not meaningful until the tests are realisable.
+
+C. Implementation–Test Conformance: Satisfied
+
+Verified: Test Soundness, Implementation–Test Conformance
+Not verified: Test Sufficiency
+Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

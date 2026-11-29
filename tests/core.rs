@@ -2,7 +2,7 @@
 //! subset, rejecting unsupported syntax, and evaluating truth tables.
 
 use contract_lens::frontend::{FrontendError, parse_function, parse_implementation, parse_tests};
-use contract_lens::ir::{Expr, Value};
+use contract_lens::ir::{Body, Expr, Value};
 
 const IMPLEMENTATION: &str = include_str!("../examples/eligible/implementation.rs");
 const TESTS: &str = include_str!("../examples/eligible/tests.rs");
@@ -22,7 +22,7 @@ fn limits_implementation_nesting_before_parsing() {
         Err(FrontendError::Unsupported(reason)) if reason == "nesting depth exceeds the maximum of 256"
     ));
     let implementation = parse_implementation(&nested(32), "f").unwrap();
-    assert_eq!(implementation.body.unwrap(), Expr::Lit(true));
+    assert_eq!(implementation.body.unwrap(), Body::Bool(Expr::Lit(true)));
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn ignores_delimiters_in_comments_and_literals() {
         "###
     );
     let implementation = parse_implementation(&source, "f").unwrap();
-    assert_eq!(implementation.body.unwrap(), Expr::Lit(true));
+    assert_eq!(implementation.body.unwrap(), Body::Bool(Expr::Lit(true)));
 }
 
 #[test]
@@ -94,9 +94,9 @@ fn extracts_eligible_test_cases() {
     let cases = parse_tests(TESTS, &implementation.signature).unwrap();
     assert_eq!(cases.len(), 2);
     assert_eq!(cases[0].inputs, [Value::Bool(true), Value::Bool(true)]);
-    assert!(cases[0].expected);
+    assert_eq!(cases[0].expected, Value::Bool(true));
     assert_eq!(cases[1].inputs, [Value::Bool(false), Value::Bool(true)]);
-    assert!(!cases[1].expected);
+    assert_eq!(cases[1].expected, Value::Bool(false));
 }
 
 #[test]

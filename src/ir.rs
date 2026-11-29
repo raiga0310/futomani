@@ -59,6 +59,21 @@ pub enum IntDomain {
 }
 
 impl Ty {
+    /// Whether this type and another name the same type, ignoring
+    /// an integer type's domain: a parameter and a return type
+    /// written with the same integer type name are the same type
+    /// for passthrough, whatever domains they carry.
+    #[must_use]
+    pub fn same_type(&self, other: &Ty) -> bool {
+        match (self, other) {
+            (Ty::Bool, Ty::Bool) => true,
+            (Ty::Option(left), Ty::Option(right)) => left.same_type(right),
+            (Ty::Enum { name: left, .. }, Ty::Enum { name: right, .. })
+            | (Ty::Int { name: left, .. }, Ty::Int { name: right, .. }) => left == right,
+            _ => false,
+        }
+    }
+
     /// Renders this type as it is written in a Rust signature.
     #[must_use]
     pub fn rust_source(&self) -> String {
@@ -139,7 +154,7 @@ impl Ty {
 ///
 /// Values are built only by domain enumeration and by test parsing,
 /// so every value belongs to its parameter's [`Ty`] by construction.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     /// A Boolean argument.
     Bool(bool),
@@ -185,6 +200,7 @@ pub struct Signature {
     pub(crate) name: String,
     pub(crate) params: Vec<String>,
     pub(crate) param_types: Vec<Ty>,
+    pub(crate) return_ty: Ty,
     pub(crate) precondition: Option<Expr>,
 }
 
@@ -217,7 +233,17 @@ impl Signature {
             .map(|(name, ty)| format!("{name}: {}", ty.rust_source()))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("fn {}({params}) -> bool", self.name())
+        format!(
+            "fn {}({params}) -> {}",
+            self.name(),
+            self.return_ty.rust_source()
+        )
+    }
+
+    /// Returns the function's return type.
+    #[must_use]
+    pub fn return_ty(&self) -> &Ty {
+        &self.return_ty
     }
 
     /// Returns the precondition read from the body's leading assert
@@ -256,12 +282,68 @@ pub enum Expr {
     /// Produced only for non-Boolean parameters compared against a
     /// literal, in bodies and in generated candidates alike.
     Is(usize, Value),
+    /// Ordering predicate: the integer parameter at this index
+    /// compares to the literal by the given operator.
+    ///
+    /// Produced only when lowering precondition guards, where a
+    /// one-sided bound is kept as a condition instead of completing
+    /// a domain. Candidates never contain it.
+    Cmp(usize, CmpOp, i64),
     /// Negation of its operand.
     Not(Box<Expr>),
     /// Conjunction evaluated from left to right with short-circuiting.
     And(Box<Expr>, Box<Expr>),
     /// Disjunction evaluated from left to right with short-circuiting.
     Or(Box<Expr>, Box<Expr>),
+}
+
+/// An ordering comparison between an integer parameter and a literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum CmpOp {
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    Le,
+    /// Greater than (`>`).
+    Gt,
+    /// Greater than or equal (`>=`).
+    Ge,
+}
+
+impl CmpOp {
+    /// Renders the operator as written in Rust.
+    #[must_use]
+    pub fn rust_source(&self) -> &'static str {
+        match self {
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    /// Applies the comparison to two integer values.
+    #[must_use]
+    pub fn apply(&self, left: i64, right: i64) -> bool {
+        match self {
+            Self::Lt => left < right,
+            Self::Le => left <= right,
+            Self::Gt => left > right,
+            Self::Ge => left >= right,
+        }
+    }
+
+    /// The operator with the operands swapped, for a literal written
+    /// on the left of the comparison.
+    #[must_use]
+    pub fn flipped(&self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
 }
 
 /// Leaves count as one node. Each operator adds one to the size of its operands.
@@ -273,7 +355,7 @@ pub fn node_count(expr: &Expr) -> usize {
     match expr {
         Expr::Lit(_) | Expr::Var(_) => 1,
         // Parameter, literal, and the equality itself: three nodes.
-        Expr::Is(..) => 3,
+        Expr::Is(..) | Expr::Cmp(..) => 3,
         Expr::Not(child) => node_count(child).saturating_add(1),
         Expr::And(left, right) | Expr::Or(left, right) => node_count(left)
             .saturating_add(node_count(right))
@@ -313,6 +395,21 @@ pub fn render_expr(expr: &Expr, params: &[String]) -> String {
                 out.push_str(&value.render());
                 out.push(')');
             }
+            Expr::Cmp(index, op, value) => {
+                let Some(name) = params.get(*index) else {
+                    panic!(
+                        "variable index {index} must be below parameter count {}",
+                        params.len()
+                    );
+                };
+                out.push('(');
+                out.push_str(name);
+                out.push(' ');
+                out.push_str(op.rust_source());
+                out.push(' ');
+                out.push_str(&value.to_string());
+                out.push(')');
+            }
             Expr::Not(child) => {
                 out.push('!');
                 write_expr(out, child, params);
@@ -334,4 +431,68 @@ pub fn render_expr(expr: &Expr, params: &[String]) -> String {
     let mut body = String::new();
     write_expr(&mut body, expr, params);
     body
+}
+
+/// A value-producing expression for functions with a non-Boolean
+/// return type: a constant, a parameter of the return type passed
+/// through, or a conditional whose condition is a Boolean [`Expr`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueExpr {
+    /// A constant result independent of the input assignment.
+    Const(Value),
+    /// Parameter index in signature order; the parameter's type is
+    /// the function's return type.
+    Param(usize),
+    /// Conditional: condition, then-branch, else-branch.
+    If(Box<Expr>, Box<ValueExpr>, Box<ValueExpr>),
+}
+
+/// A lowered function body: a Boolean expression for `bool`
+/// returns, a value expression otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    /// Body of a function returning `bool`.
+    Bool(Expr),
+    /// Body of a function returning a non-Boolean type.
+    Valued(ValueExpr),
+}
+
+/// Counts nodes in a value expression: leaves count as one, and an
+/// `if` adds one to the sizes of its condition and both branches.
+#[must_use]
+pub fn value_node_count(expr: &ValueExpr) -> usize {
+    match expr {
+        ValueExpr::Const(_) | ValueExpr::Param(_) => 1,
+        ValueExpr::If(condition, then_branch, else_branch) => node_count(condition)
+            .saturating_add(value_node_count(then_branch))
+            .saturating_add(value_node_count(else_branch))
+            .saturating_add(1),
+    }
+}
+
+/// Render a value expression with names from the target signature.
+///
+/// # Panics
+///
+/// Panics if a variable index is outside the supplied parameter names.
+#[must_use]
+pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
+    match expr {
+        ValueExpr::Const(value) => value.render(),
+        ValueExpr::Param(index) => {
+            let Some(name) = params.get(*index) else {
+                panic!(
+                    "variable index {index} must be below parameter count {}",
+                    params.len()
+                );
+            };
+            name.clone()
+        }
+        ValueExpr::If(condition, then_branch, else_branch) => format!(
+            "if {} {{ {} }} else {{ {} }}",
+            render_expr(condition, params),
+            render_value_expr(then_branch, params),
+            render_value_expr(else_branch, params)
+        ),
+    }
 }

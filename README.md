@@ -4,7 +4,7 @@ contract-lens diagnoses tests for a small Rust function using its signature
 and a bounded class of candidate expressions. Parameters may be `bool`,
 `Option<bool>`, an enum declared in the same file, or an integer type whose
 domain is stated by a precondition guard in the function body or inferred
-from the literals in play; the return type is `bool`. The absence of a specification
+from the literals in play. The return type may be `bool`, `Option<bool>`, an enum declared in the same file, or an integer type. The absence of a specification
 is intentional. Tests are the only statement of intended behavior, and the
 tool measures what those tests require and distinguish. The implementation
 body is evaluated separately against the tests.
@@ -105,8 +105,9 @@ literal, and the equality itself). Signatures whose parameters are all
 
 The frontend accepts plain functions with one to four named parameters of
 type `bool`, `Option<bool>`, an enum declared in the implementation file,
-or an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), and a `bool` return
-type, with at most 64 input assignments in total. An enum declaration must
+or an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), and a return type
+of `bool`, `Option<bool>`, a declared enum, or an integer type, with at
+most 64 input assignments in total. An enum declaration must
 be plain: no attributes, visibility, generics, or discriminants, and one
 to eight unit variants. An integer parameter's domain is read from the
 function's own precondition: the `assert!` and `debug_assert!` statements
@@ -123,7 +124,24 @@ from the representative, so the set is complete for soundness and
 sufficiency, but the report marks the domain as inferred and scopes
 its guarantees to the point set rather than to a span the code never
 stated. Stating the domain with a guard remains available whenever
-the stronger, span-wide guarantee is wanted.
+the stronger, span-wide guarantee is wanted. A guard that bounds an
+integer parameter on one side only composes with inference: the
+bound stays as a precondition condition filtering the domain rows,
+and the parameter takes an inferred point set.
+
+For a non-`bool` return type the candidate class changes shape:
+candidates are constants and parameters of the return type, combined
+by `if` expressions whose conditions use the Boolean candidate
+grammar, and behaviors are compared as output columns rather than
+truth tables. `Option<bool>` and enum returns draw their constants
+from the type itself. An integer return has no stated domain, so its
+candidates draw constants from the values appearing in the tests and
+the body; the report's guarantee scope says so, and a behavior whose
+outputs use a value appearing nowhere is outside the class. The
+implementation body for such a function is a literal, a parameter of
+the return type, or an `if` / `else if` / `else` chain over those;
+a `match` body leaves conformance Unsupported while soundness and
+sufficiency still run.
 Conformance evaluates a single tail expression in that grammar, plus `==`
 and `!=` between a non-Boolean parameter and a literal of its domain.
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,

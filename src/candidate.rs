@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::ir::{Expr, Ty, Value};
+use crate::ir::{Expr, Ty, Value, ValueExpr};
 use crate::semantics::{assignments, inputs};
 
 /// Visited portion of the bounded expression class at a fixed arity.
@@ -334,4 +334,289 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
         offsets.push(entries.len());
     }
     space
+}
+
+/// Exploration counts shared by the Boolean and valued candidate
+/// spaces, for report metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpaceSummary {
+    /// Inclusive upper bound on candidate expression size.
+    pub max_nodes: usize,
+    /// Number of positional parameters available to candidates.
+    pub arity: usize,
+    /// Cap on expressions visited before deduplication.
+    pub max_candidates: usize,
+    /// Number of input assignments in the explored domain.
+    pub domain_size: usize,
+    /// Expressions visited before deduplication.
+    pub generated_count: usize,
+    /// Whether the cap prevented visiting the whole bounded class.
+    pub truncated: bool,
+}
+
+impl CandidateSpace {
+    pub(crate) fn summary(&self) -> SpaceSummary {
+        SpaceSummary {
+            max_nodes: self.max_nodes,
+            arity: self.arity,
+            max_candidates: self.max_candidates,
+            domain_size: self.domain_size,
+            generated_count: self.generated_count,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// The result of enumerating valued candidates: one smallest
+/// expression per distinct output column over the full type domain.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValuedCandidateSpace {
+    pub(crate) arity: usize,
+    pub(crate) max_nodes: usize,
+    pub(crate) max_candidates: usize,
+    pub(crate) domain_size: usize,
+    candidates: Vec<ValueExpr>,
+    truncated: bool,
+    generated_count: usize,
+}
+
+impl ValuedCandidateSpace {
+    /// Returns the earliest expression for each visited output
+    /// column, in enumeration order.
+    #[must_use]
+    pub fn candidates(&self) -> &[ValueExpr] {
+        &self.candidates
+    }
+
+    /// Returns whether the cap left at least one expression unvisited.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Counts visited expressions before output deduplication.
+    #[must_use]
+    pub fn generated_count(&self) -> usize {
+        self.generated_count
+    }
+
+    /// Returns the number of input assignments in the explored domain.
+    #[must_use]
+    pub fn domain_size(&self) -> usize {
+        self.domain_size
+    }
+
+    pub(crate) fn summary(&self) -> SpaceSummary {
+        SpaceSummary {
+            max_nodes: self.max_nodes,
+            arity: self.arity,
+            max_candidates: self.max_candidates,
+            domain_size: self.domain_size,
+            generated_count: self.generated_count,
+            truncated: self.truncated,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ValuedNode {
+    Const(Value),
+    Param(usize),
+    If(Expr, usize, usize),
+}
+
+struct ValuedEntry {
+    node: ValuedNode,
+    outputs: Vec<Value>,
+}
+
+/// Enumerate bounded value expressions for a non-Boolean return
+/// type. Leaves are the given constants (for an integer return, the
+/// values appearing in the tests and the body; for finite return
+/// types, every value of the type) and each parameter whose type is
+/// the return type. Larger expressions are `if` conditionals whose
+/// conditions come from the Boolean candidate enumeration over the
+/// same parameters, at one plus the condition's size plus both
+/// branches' sizes. Visiting order is by increasing size, then by
+/// increasing condition size and then-branch size, with conditions
+/// and branches in their own enumeration order. The limit counts
+/// expressions before output deduplication.
+///
+/// # Panics
+///
+/// Panics if the parameter count is outside 1 through 4 or the
+/// domain has more than 64 rows. The frontend rejects both
+/// beforehand.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Completed layers append entries and offset boundaries together, as in generate_typed. Branch sizes reference completed layers, whose ranges contain only initialized entries."
+)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "Size partitions subtract only positive sizes from a larger size, and the count increments only below the cap."
+)]
+pub fn generate_valued(
+    types: &[Ty],
+    return_ty: &Ty,
+    constants: &[Value],
+    max_nodes: usize,
+    max_candidates: usize,
+) -> ValuedCandidateSpace {
+    assert!(
+        (1..=4).contains(&types.len()),
+        "parameter count must be 1 through 4, got {}",
+        types.len()
+    );
+    let rows = assignments(types);
+    assert!(
+        rows.len() <= 64,
+        "domain must have at most 64 rows, got {}",
+        rows.len()
+    );
+    let (conditions, pool_truncated) = condition_pool(types, &rows, max_nodes, max_candidates);
+
+    let mut space = ValuedCandidateSpace {
+        arity: types.len(),
+        max_nodes,
+        max_candidates,
+        domain_size: rows.len(),
+        candidates: Vec::new(),
+        truncated: pool_truncated,
+        generated_count: 0,
+    };
+    let mut entries = Vec::<ValuedEntry>::new();
+    let mut offsets = vec![0];
+    let mut seen = HashSet::new();
+
+    for size in 1..=max_nodes {
+        let mut layer = Vec::new();
+        let nodes: Vec<ValuedNode> = if size == 1 {
+            constants
+                .iter()
+                .cloned()
+                .map(ValuedNode::Const)
+                .chain(
+                    types
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ty)| ty.same_type(return_ty))
+                        .map(|(index, _)| ValuedNode::Param(index)),
+                )
+                .collect()
+        } else {
+            let mut nodes = Vec::new();
+            for (cond_size, pool) in conditions.iter().enumerate() {
+                if cond_size == 0 || cond_size > size.saturating_sub(3) {
+                    continue;
+                }
+                for then_size in 1..=(size - 2 - cond_size) {
+                    let else_size = size - 1 - cond_size - then_size;
+                    for (condition, _) in pool {
+                        for then_index in offsets[then_size - 1]..offsets[then_size] {
+                            for else_index in offsets[else_size - 1]..offsets[else_size] {
+                                nodes.push(ValuedNode::If(
+                                    condition.clone(),
+                                    then_index,
+                                    else_index,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            nodes
+        };
+        for node in nodes {
+            if space.generated_count == max_candidates {
+                space.truncated = true;
+                return space;
+            }
+            let outputs = valued_outputs(&node, &entries, &rows);
+            if seen.insert(outputs.clone()) {
+                space.candidates.push(to_value_expr(&node, &entries));
+            }
+            layer.push(ValuedEntry { node, outputs });
+            space.generated_count += 1;
+        }
+        entries.extend(layer);
+        offsets.push(entries.len());
+    }
+    space
+}
+
+/// Boolean candidate conditions grouped by node count, each with
+/// its truth table over the valued domain rows.
+type ConditionPool = Vec<Vec<(Expr, Vec<bool>)>>;
+
+/// The condition pool for valued generation: Boolean candidates
+/// over the same parameters, grouped by node count, each with its
+/// truth table over the same rows the valued outputs range over.
+/// Also returns whether the Boolean exploration truncated, which
+/// truncates the valued exploration too.
+fn condition_pool(
+    types: &[Ty],
+    rows: &[Vec<Value>],
+    max_nodes: usize,
+    max_candidates: usize,
+) -> (ConditionPool, bool) {
+    let bool_space = if types.iter().all(|ty| matches!(ty, Ty::Bool)) {
+        generate(types.len(), max_nodes, max_candidates)
+    } else {
+        generate_typed(types, max_nodes, max_candidates)
+    };
+    let mut conditions: ConditionPool = vec![Vec::new(); max_nodes.saturating_add(1)];
+    for candidate in bool_space.candidates() {
+        let size = crate::ir::node_count(candidate);
+        if let Some(pool) = conditions.get_mut(size) {
+            pool.push((
+                candidate.clone(),
+                crate::semantics::behavior(candidate, rows),
+            ));
+        }
+    }
+    (conditions, bool_space.truncated())
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Branch indices reference completed layers, whose entries are all initialized, as in generate_valued."
+)]
+fn to_value_expr(node: &ValuedNode, entries: &[ValuedEntry]) -> ValueExpr {
+    match node {
+        ValuedNode::Const(value) => ValueExpr::Const(value.clone()),
+        ValuedNode::Param(index) => ValueExpr::Param(*index),
+        ValuedNode::If(condition, then_index, else_index) => ValueExpr::If(
+            Box::new(condition.clone()),
+            Box::new(to_value_expr(&entries[*then_index].node, entries)),
+            Box::new(to_value_expr(&entries[*else_index].node, entries)),
+        ),
+    }
+}
+
+/// The output column of one valued node over the domain rows.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Branch indices reference completed layers, whose entries are all initialized, as in generate_valued."
+)]
+fn valued_outputs(node: &ValuedNode, entries: &[ValuedEntry], rows: &[Vec<Value>]) -> Vec<Value> {
+    match node {
+        ValuedNode::Const(value) => vec![value.clone(); rows.len()],
+        ValuedNode::Param(index) => rows.iter().map(|row| row[*index].clone()).collect(),
+        ValuedNode::If(condition, then_index, else_index) => {
+            let table = crate::semantics::behavior(condition, rows);
+            let then_outputs = &entries[*then_index].outputs;
+            let else_outputs = &entries[*else_index].outputs;
+            table
+                .iter()
+                .zip(then_outputs.iter().zip(else_outputs.iter()))
+                .map(|(picked, (then_value, else_value))| {
+                    if *picked {
+                        then_value.clone()
+                    } else {
+                        else_value.clone()
+                    }
+                })
+                .collect()
+        }
+    }
 }

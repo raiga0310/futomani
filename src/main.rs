@@ -11,9 +11,9 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use contract_lens::{
-    analyzer::analyze,
-    candidate::{generate, generate_typed},
-    frontend::{parse_implementation, parse_tests},
+    analyzer::{analyze, analyze_valued},
+    candidate::{generate, generate_typed, generate_valued},
+    frontend::{parse_implementation, parse_tests, return_constants},
     ir::Ty,
     report::{self, TextStyle, UnsupportedReport},
 };
@@ -104,29 +104,38 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                     match implementation.finalize_domains(&tests) {
                         Ok(()) => {
                             let signature = &implementation.signature;
-                            // The all-Boolean generator is frozen;
-                            // signatures with a typed parameter use
-                            // the typed generator.
-                            let space = if signature
-                                .param_types()
-                                .iter()
-                                .all(|ty| matches!(ty, Ty::Bool))
-                            {
-                                generate(signature.arity(), args.max_nodes, args.max_candidates)
+                            let body = implementation.body.as_ref().map_err(ToString::to_string);
+                            let body = body.as_ref().map_err(String::as_str).copied();
+                            let analysis = if matches!(signature.return_ty(), Ty::Bool) {
+                                // The all-Boolean generator is frozen;
+                                // signatures with a typed parameter use
+                                // the typed generator.
+                                let space = if signature
+                                    .param_types()
+                                    .iter()
+                                    .all(|ty| matches!(ty, Ty::Bool))
+                                {
+                                    generate(signature.arity(), args.max_nodes, args.max_candidates)
+                                } else {
+                                    generate_typed(
+                                        signature.param_types(),
+                                        args.max_nodes,
+                                        args.max_candidates,
+                                    )
+                                };
+                                analyze(signature, body, &tests, &space)
                             } else {
-                                generate_typed(
+                                let constants =
+                                    return_constants(signature, &tests, &implementation.body);
+                                let space = generate_valued(
                                     signature.param_types(),
+                                    signature.return_ty(),
+                                    &constants,
                                     args.max_nodes,
                                     args.max_candidates,
-                                )
+                                );
+                                analyze_valued(signature, body, &tests, &space)
                             };
-                            let body = implementation.body.as_ref().map_err(ToString::to_string);
-                            let analysis = analyze(
-                                signature,
-                                body.as_ref().map_err(String::as_str).copied(),
-                                &tests,
-                                &space,
-                            );
                             match args.format {
                                 Format::Text => {
                                     report::write_styled_text(&mut out, &analysis, style)?;

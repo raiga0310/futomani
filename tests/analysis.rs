@@ -1,10 +1,10 @@
 //! Integration tests for the three diagnostics and their evidence.
 
 use contract_lens::{
-    analyzer::{Analysis, SufficiencyEvidence, analyze},
-    candidate::{generate, generate_typed},
+    analyzer::{Analysis, SufficiencyEvidence, analyze, analyze_valued},
+    candidate::{generate, generate_typed, generate_valued},
     contract::DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated},
-    frontend::{FrontendError, parse_implementation, parse_tests},
+    frontend::{FrontendError, parse_implementation, parse_tests, return_constants},
     ir::{IntDomain, Ty, Value},
 };
 
@@ -46,7 +46,10 @@ fn contradictory_tests_take_precedence_over_truncation() {
         panic!("expected exactly one contradiction");
     };
     assert_eq!(conflict.inputs, [Value::Bool(true)]);
-    assert_eq!(conflict.expected_values, [false, true]);
+    assert_eq!(
+        conflict.expected_values,
+        [Value::Bool(false), Value::Bool(true)]
+    );
     assert_eq!(result.sufficiency.status, Unknown);
     assert_eq!(result.implementation_conformance.status, Violated);
 }
@@ -110,7 +113,7 @@ fn insufficient_tests_have_two_witnesses_and_a_distinguishing_input() {
     };
     assert_eq!(example.witnesses, ["is_adult", "(is_adult && has_consent)"]);
     assert_eq!(example.inputs, [Value::Bool(true), Value::Bool(false)]);
-    assert_eq!(example.outputs, [true, false]);
+    assert_eq!(example.outputs, [Value::Bool(true), Value::Bool(false)]);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
@@ -127,8 +130,8 @@ fn conformance_reports_the_first_failure_in_file_order() {
     assert_eq!(result.implementation_conformance.status, Violated);
     let failure = result.implementation_conformance.evidence.unwrap();
     assert_eq!(failure.inputs, [Value::Bool(true)]);
-    assert!(!failure.implementation_output);
-    assert!(failure.expected);
+    assert_eq!(failure.implementation_output, Value::Bool(false));
+    assert_eq!(failure.expected, Value::Bool(true));
     assert_eq!(result.sufficiency.status, Satisfied);
 }
 
@@ -230,7 +233,7 @@ fn option_insufficient_tests_have_a_distinguishing_input() {
     };
     assert_eq!(example.witnesses, ["true", "(x == Some(true))"]);
     assert_eq!(example.inputs, [Value::Option(None)]);
-    assert_eq!(example.outputs, [true, false]);
+    assert_eq!(example.outputs, [Value::Bool(true), Value::Bool(false)]);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
@@ -558,15 +561,31 @@ fn comparison_guards_determine_the_integer_domain() {
 }
 
 #[test]
-fn half_bounded_guard_is_unsupported() {
-    let result = parse_implementation(
+fn half_bounded_guard_composes_with_inference() {
+    // A one-sided guard no longer rejects the run: the guard stays
+    // as a precondition condition (filtering the representative
+    // point -1 out of the domain) and the parameter takes an
+    // inferred point set from the literals in play.
+    let result = inspect_bounded(
         "fn f(n: i32) -> bool {
             assert!(n >= 0);
             true
         }",
         "f",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(f(0), true);
+}
+",
     );
-    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+    assert_eq!(result.metadata.inferred_domains.len(), 1);
+    assert_eq!(result.metadata.inferred_domains[0].points, [-1, 0]);
+    assert_eq!(result.metadata.inferred_domains[0].representative, Some(-1));
+    assert_eq!(result.metadata.input_domain_size, 1);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]
@@ -686,7 +705,7 @@ fn representative_point_distinguishes_once_the_grammar_can_express_it() {
         panic!("expected two witnesses");
     };
     assert_eq!(ambiguity.inputs, [Value::Int(11)]);
-    assert_eq!(ambiguity.outputs, [false, true]);
+    assert_eq!(ambiguity.outputs, [Value::Bool(false), Value::Bool(true)]);
 }
 
 #[test]
@@ -749,4 +768,241 @@ fn stated_and_inferred_domains_coexist() {
     assert_eq!(result.metadata.input_domain_size, 12);
     assert_eq!(result.soundness.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+fn inspect_valued(source: &str, target: &str, tests: &str) -> Analysis {
+    let mut implementation = parse_implementation(source, target).unwrap();
+    let tests = parse_tests(tests, &implementation.signature).unwrap();
+    implementation.finalize_domains(&tests).unwrap();
+    let signature = &implementation.signature;
+    let constants = return_constants(signature, &tests, &implementation.body);
+    let space = generate_valued(
+        signature.param_types(),
+        signature.return_ty(),
+        &constants,
+        7,
+        100_000,
+    );
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    analyze_valued(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &space,
+    )
+}
+
+#[test]
+fn valued_int_return_is_determined_by_its_tests() {
+    let result = inspect_valued(
+        "fn classify(n: i32) -> i32 {
+            assert!((0..=2).contains(&n));
+            if n == 0 { 10 } else { 20 }
+        }",
+        "classify",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(classify(0), 10);
+    assert_eq!(classify(1), 20);
+    assert_eq!(classify(2), 20);
+}
+",
+    );
+    assert_eq!(result.metadata.signature, "fn classify(n: i32) -> i32");
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::UniqueValued(example)) = &result.sufficiency.evidence else {
+        panic!(
+            "expected a valued representative, got {:?}",
+            result.sufficiency.evidence
+        );
+    };
+    assert_eq!(example.body, "if (n == 0) { 10 } else { 20 }");
+    assert_eq!(
+        example.outputs,
+        [Value::Int(10), Value::Int(20), Value::Int(20)]
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn valued_enum_return_swaps_variants() {
+    let result = inspect_valued(
+        "enum Light {
+            Red,
+            Green,
+        }
+
+        fn next(l: Light) -> Light {
+            if l == Light::Red { Light::Green } else { Light::Red }
+        }",
+        "next",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(next(Light::Red), Light::Green);
+    assert_eq!(next(Light::Green), Light::Red);
+}
+",
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::UniqueValued(example)) = &result.sufficiency.evidence else {
+        panic!(
+            "expected a valued representative, got {:?}",
+            result.sufficiency.evidence
+        );
+    };
+    assert_eq!(
+        example.body,
+        "if (l == Light::Red) { Light::Green } else { Light::Red }"
+    );
+    assert_eq!(
+        example.outputs,
+        [
+            Value::Variant("Light::Green".to_string()),
+            Value::Variant("Light::Red".to_string())
+        ]
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn valued_option_return_from_a_bool_parameter() {
+    let result = inspect_valued(
+        "fn wrap(a: bool) -> Option<bool> {
+            if a { Some(true) } else { None }
+        }",
+        "wrap",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(wrap(false), None);
+    assert_eq!(wrap(true), Some(true));
+}
+",
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::UniqueValued(example)) = &result.sufficiency.evidence else {
+        panic!(
+            "expected a valued representative, got {:?}",
+            result.sufficiency.evidence
+        );
+    };
+    assert_eq!(example.body, "if a { Some(true) } else { None }");
+    assert_eq!(
+        example.outputs,
+        [Value::Option(None), Value::Option(Some(true))]
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn valued_passthrough_is_a_candidate_leaf() {
+    let result = inspect_valued(
+        "fn identity(x: Option<bool>) -> Option<bool> {
+            x
+        }",
+        "identity",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(identity(None), None);
+    assert_eq!(identity(Some(true)), Some(true));
+}
+",
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    // The passthrough and an if that agrees on both tested rows
+    // differ at Some(false), which no test pins down.
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(example)) = &result.sufficiency.evidence else {
+        panic!(
+            "expected a distinguishing test, got {:?}",
+            result.sufficiency.evidence
+        );
+    };
+    assert_eq!(example.inputs, [Value::Option(Some(false))]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn valued_behavior_beyond_seven_nodes_is_not_realised() {
+    // The body chains two conditionals (twelve nodes), so it passes
+    // its own tests while no candidate in C_7 realises them.
+    let result = inspect_valued(
+        "fn step(n: i32) -> i32 {
+            assert!((0..=2).contains(&n));
+            if n == 0 { 1 } else if n == 1 { 2 } else { 3 }
+        }",
+        "step",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(step(0), 1);
+    assert_eq!(step(1), 2);
+    assert_eq!(step(2), 3);
+}
+",
+    );
+    assert_eq!(result.soundness.status, Violated);
+    assert_eq!(result.sufficiency.status, Unknown);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn valued_conformance_reports_the_first_failing_value() {
+    let result = inspect_valued(
+        "fn classify(n: i32) -> i32 {
+            assert!((0..=2).contains(&n));
+            if n == 0 { 10 } else { 99 }
+        }",
+        "classify",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(classify(0), 10);
+    assert_eq!(classify(1), 20);
+    assert_eq!(classify(2), 20);
+}
+",
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Violated);
+    let failure = result
+        .implementation_conformance
+        .evidence
+        .as_ref()
+        .expect("a failing test");
+    assert_eq!(failure.inputs, [Value::Int(1)]);
+    assert_eq!(failure.implementation_output, Value::Int(99));
+    assert_eq!(failure.expected, Value::Int(20));
+}
+
+#[test]
+fn valued_match_body_is_conformance_unsupported_only() {
+    let result = inspect_valued(
+        "fn classify(n: i32) -> i32 {
+            assert!((0..=2).contains(&n));
+            match n {
+                0 => 10,
+                _ => 20,
+            }
+        }",
+        "classify",
+        "\
+#[test]
+fn cases() {
+    assert_eq!(classify(0), 10);
+    assert_eq!(classify(1), 20);
+    assert_eq!(classify(2), 20);
+}
+",
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Unsupported);
 }

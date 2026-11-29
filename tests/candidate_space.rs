@@ -8,8 +8,8 @@
 //! has to update them deliberately rather than drift past unnoticed.
 
 use contract_lens::{
-    candidate::{generate, generate_typed},
-    ir::{IntDomain, Ty},
+    candidate::{generate, generate_typed, generate_valued},
+    ir::{IntDomain, Ty, Value},
     semantics::{assignments, behavior},
 };
 
@@ -96,4 +96,48 @@ fn bounded_integer_space_covers_all_sixteen_behaviors() {
     assert_eq!(space.generated_count(), 3_034);
     assert_eq!(space.candidates().len(), 16);
     assert_eq!(space.domain_size(), 4);
+}
+
+/// Valued exploration at the defaults: an integer parameter with a
+/// stated domain and an integer return over two constants, and two
+/// Option parameters returning an Option. Neither truncates, and
+/// the visited counts pin the valued enumeration order.
+#[test]
+fn valued_exploration_completes_with_pinned_counts() {
+    let int_param = Ty::Int {
+        name: "i32".to_string(),
+        domain: IntDomain::Stated { min: 0, max: 3 },
+    };
+    let int_return = Ty::Int {
+        name: "i32".to_string(),
+        domain: IntDomain::Inferred {
+            points: Vec::new(),
+            representative: None,
+        },
+    };
+    let space = generate_valued(
+        &[int_param],
+        &int_return,
+        &[Value::Int(0), Value::Int(1)],
+        7,
+        100_000,
+    );
+    assert!(!space.truncated());
+    assert_eq!(space.generated_count(), 309);
+    assert_eq!(space.candidates().len(), 21);
+    assert_eq!(space.domain_size(), 4);
+
+    let option = Ty::Option(Box::new(Ty::Bool));
+    let constants = option.values();
+    let space = generate_valued(
+        &[option.clone(), option.clone()],
+        &option,
+        &constants,
+        7,
+        100_000,
+    );
+    assert!(!space.truncated());
+    assert_eq!(space.generated_count(), 1_355);
+    assert_eq!(space.candidates().len(), 83);
+    assert_eq!(space.domain_size(), 9);
 }

@@ -10,7 +10,7 @@ use syn::{
 };
 
 use crate::contract::{TestCase, TestSuite};
-use crate::ir::{Expr, Function, IntDomain, Signature, Ty, Value};
+use crate::ir::{Body, CmpOp, Expr, Function, IntDomain, Signature, Ty, Value, ValueExpr};
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured
 /// overflowing the stack in syn at roughly 550–600 nested parentheses.
@@ -210,6 +210,41 @@ fn after_char_literal(source: &str) -> Option<&str> {
     tail.strip_prefix('\'')
 }
 
+/// The constants available to valued candidates for a signature:
+/// every value of a finite return type, or for an integer return
+/// the values appearing in the tests' expectations and in the
+/// body's constants (design R2), in ascending order.
+#[must_use]
+pub fn return_constants(
+    signature: &Signature,
+    tests: &[TestCase],
+    body: &Result<Body, FrontendError>,
+) -> Vec<Value> {
+    match signature.return_ty() {
+        Ty::Int { .. } => {
+            let mut values: Vec<Value> = tests.iter().map(|test| test.expected.clone()).collect();
+            if let Ok(Body::Valued(expression)) = body {
+                collect_body_constants(expression, &mut values);
+            }
+            values.sort();
+            values.dedup();
+            values
+        }
+        ty => ty.values(),
+    }
+}
+
+fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
+    match expr {
+        ValueExpr::Const(value) => values.push(value.clone()),
+        ValueExpr::Param(_) => {}
+        ValueExpr::If(_, then_branch, else_branch) => {
+            collect_body_constants(then_branch, values);
+            collect_body_constants(else_branch, values);
+        }
+    }
+}
+
 /// Lower the sole item of a Rust file into a Boolean function.
 ///
 /// # Errors
@@ -232,8 +267,8 @@ pub fn parse_function(source: &str) -> Result<Function, FrontendError> {
 pub struct ParsedImplementation {
     /// Signature used to interpret tests and generate candidates.
     pub signature: Signature,
-    /// Lowered expression or the reason the body is unsupported.
-    pub body: Result<Expr, FrontendError>,
+    /// Lowered body or the reason the body is unsupported.
+    pub body: Result<Body, FrontendError>,
     /// Integer literals the body compares against each parameter,
     /// by parameter position: the seed material for inferred
     /// domains, kept so `finalize_domains` can rebuild each point
@@ -331,14 +366,26 @@ pub fn parse_implementation(
     }
     let (mut signature, body_literals) = lower_signature(function, &enums, &guard_domains)?;
     if let Some((first, rest)) = bool_atoms.split_first() {
-        let mut precondition = parse_expr(first, &signature)?;
+        let lower = |atom: &RustExpr| {
+            parse_condition(atom, &signature, true).map_err(|error| match error {
+                FrontendError::Unsupported(reason) => {
+                    unsupported(format!("could not read the precondition guard: {reason}"))
+                }
+                FrontendError::Parse(_) => error,
+            })
+        };
+        let mut precondition = lower(first)?;
         for atom in rest {
-            let lowered = parse_expr(atom, &signature)?;
+            let lowered = lower(atom)?;
             precondition = Expr::And(Box::new(precondition), Box::new(lowered));
         }
         signature.precondition = Some(precondition);
     }
-    let body = lower_body(function, &signature);
+    let body = if matches!(signature.return_ty(), Ty::Bool) {
+        lower_body(function, &signature).map(Body::Bool)
+    } else {
+        lower_value_body(function, &signature).map(Body::Valued)
+    };
     Ok(ParsedImplementation {
         signature,
         body,
@@ -467,6 +514,86 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
     parse_expr(expression, signature)
 }
 
+/// Lowers the tail expression of a function with a non-Boolean
+/// return type to a value expression. Leading guards are skipped the
+/// same way as for Boolean bodies.
+fn lower_value_body(function: &ItemFn, signature: &Signature) -> Result<ValueExpr, FrontendError> {
+    let (_, rest) = split_guards(function)?;
+    let [Stmt::Expr(expression, None)] = rest else {
+        return Err(unsupported(
+            "expected a single tail expression in the function body",
+        ));
+    };
+    parse_value_expr(expression, signature)
+}
+
+/// The single tail expression of a block, for `if` branches.
+fn block_tail(block: &syn::Block) -> Result<&RustExpr, FrontendError> {
+    let [Stmt::Expr(expression, None)] = block.stmts.as_slice() else {
+        return Err(unsupported(
+            "expected a single tail expression in each branch of the body",
+        ));
+    };
+    Ok(expression)
+}
+
+fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr, FrontendError> {
+    match expr {
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => {
+            parse_value_expr(&paren.expr, signature)
+        }
+        RustExpr::Group(group) if group.attrs.is_empty() => {
+            parse_value_expr(&group.expr, signature)
+        }
+        RustExpr::Block(block) if block.attrs.is_empty() && block.label.is_none() => {
+            // An else branch written as a block arrives as a block
+            // expression, unlike the then branch's bare block.
+            parse_value_expr(block_tail(&block.block)?, signature)
+        }
+        RustExpr::If(if_expr) if if_expr.attrs.is_empty() => {
+            let condition = parse_expr(&if_expr.cond, signature)?;
+            let then_branch = parse_value_expr(block_tail(&if_expr.then_branch)?, signature)?;
+            let Some((_, else_branch)) = &if_expr.else_branch else {
+                return Err(unsupported("expected an else branch in the function body"));
+            };
+            let else_branch = parse_value_expr(else_branch, signature)?;
+            Ok(ValueExpr::If(
+                Box::new(condition),
+                Box::new(then_branch),
+                Box::new(else_branch),
+            ))
+        }
+        _ => {
+            if let Some(value) = return_literal(expr, signature.return_ty()) {
+                return Ok(ValueExpr::Const(value));
+            }
+            if let RustExpr::Path(path) = expr {
+                if path.attrs.is_empty() && path.qself.is_none() {
+                    if let Some(ident) = path.path.get_ident() {
+                        let name = ident.to_string();
+                        if let Some(index) = signature
+                            .params()
+                            .iter()
+                            .position(|param| same_name(param, &name))
+                        {
+                            let same = signature
+                                .param_types()
+                                .get(index)
+                                .is_some_and(|ty| ty.same_type(signature.return_ty()));
+                            if same {
+                                return Ok(ValueExpr::Param(index));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(unsupported(
+                "expected a literal, a parameter of the return type, or an if expression in the function body",
+            ))
+        }
+    }
+}
+
 fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
     let signature = &function.sig;
     if signature.constness.is_some()
@@ -494,9 +621,10 @@ fn parse_signature(
     if !(1..=4).contains(&signature.inputs.len()) {
         return Err(unsupported("expected one to four parameters"));
     }
-    if !matches!(&signature.output, ReturnType::Type(_, ty) if is_bool(ty)) {
-        return Err(unsupported("expected a bool return type"));
-    }
+    let ReturnType::Type(_, return_type) = &signature.output else {
+        return Err(unsupported("expected a return type"));
+    };
+    let return_ty = parse_return_type(return_type, enums)?;
     let mut params = Vec::with_capacity(signature.inputs.len());
     let mut param_types = Vec::with_capacity(signature.inputs.len());
     for (index, arg) in signature.inputs.iter().enumerate() {
@@ -539,6 +667,7 @@ fn parse_signature(
         name: signature.ident.to_string(),
         params,
         param_types,
+        return_ty,
         precondition: None,
     })
 }
@@ -556,6 +685,71 @@ fn int_type_range(name: &str) -> Option<(i64, i64)> {
         "u32" => (0, i64::from(u32::MAX)),
         _ => return None,
     })
+}
+
+/// Maps a return type to its descriptor: `bool`, `Option<bool>`, an
+/// enum declared in the same file, or an integer type. An integer
+/// return type carries no domain: candidates draw their constants
+/// from the tests and the body instead (design R2), and the domain
+/// field is never enumerated for a return type.
+fn parse_return_type(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
+    if is_bool(ty) {
+        return Ok(Ty::Bool);
+    }
+    let Type::Path(path) = ty else {
+        return Err(unsupported(
+            "expected a bool, Option<bool>, declared enum, or integer return type",
+        ));
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Err(unsupported(
+            "expected a bool, Option<bool>, declared enum, or integer return type",
+        ));
+    }
+    let Some(segment) = path.path.segments.last() else {
+        return Err(unsupported(
+            "expected a bool, Option<bool>, declared enum, or integer return type",
+        ));
+    };
+    if segment.ident == "Option" {
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+            return Err(unsupported("expected Option<bool> with one type argument"));
+        };
+        if arguments.args.len() != 1 {
+            return Err(unsupported("expected Option<bool> with one type argument"));
+        }
+        let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
+            return Err(unsupported("expected Option<bool> with one type argument"));
+        };
+        if !is_bool(inner) {
+            return Err(unsupported("expected Option<bool>"));
+        }
+        return Ok(Ty::Option(Box::new(Ty::Bool)));
+    }
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return Err(unsupported(
+            "expected a bool, Option<bool>, declared enum, or integer return type",
+        ));
+    }
+    let name = segment.ident.to_string();
+    if let Some(ty) = enums
+        .iter()
+        .find(|ty| matches!(ty, Ty::Enum { name: other, .. } if *other == name))
+    {
+        return Ok(ty.clone());
+    }
+    if int_type_range(&name).is_some() {
+        return Ok(Ty::Int {
+            name,
+            domain: IntDomain::Inferred {
+                points: Vec::new(),
+                representative: None,
+            },
+        });
+    }
+    Err(unsupported(
+        "expected a bool, Option<bool>, declared enum, or integer return type",
+    ))
 }
 
 /// Maps a source type to its descriptor, for the types the allowlist
@@ -652,6 +846,18 @@ fn same_name(left: &str, right: &str) -> bool {
 }
 
 fn parse_expr(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendError> {
+    parse_condition(expr, signature, false)
+}
+
+/// Lowers a Boolean condition. Ordering comparisons against an
+/// integer literal lower to ordering predicates only when
+/// `allow_ordering` holds, which is the precondition path: bodies
+/// keep the point-predicate grammar.
+fn parse_condition(
+    expr: &RustExpr,
+    signature: &Signature,
+    allow_ordering: bool,
+) -> Result<Expr, FrontendError> {
     match expr {
         RustExpr::Lit(_) => bool_literal(expr).map(Expr::Lit),
         RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
@@ -667,21 +873,39 @@ fn parse_expr(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendEr
                 .map(Expr::Var)
                 .ok_or_else(|| unsupported(format!("unknown parameter `{name}`")))
         }
-        RustExpr::Paren(paren) if paren.attrs.is_empty() => parse_expr(&paren.expr, signature),
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => {
+            parse_condition(&paren.expr, signature, allow_ordering)
+        }
         RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Not(_)) => {
-            Ok(Expr::Not(Box::new(parse_expr(&unary.expr, signature)?)))
+            Ok(Expr::Not(Box::new(parse_condition(
+                &unary.expr,
+                signature,
+                allow_ordering,
+            )?)))
         }
         RustExpr::Binary(binary) if binary.attrs.is_empty() => match binary.op {
             BinOp::And(_) => Ok(Expr::And(
-                Box::new(parse_expr(&binary.left, signature)?),
-                Box::new(parse_expr(&binary.right, signature)?),
+                Box::new(parse_condition(&binary.left, signature, allow_ordering)?),
+                Box::new(parse_condition(&binary.right, signature, allow_ordering)?),
             )),
             BinOp::Or(_) => Ok(Expr::Or(
-                Box::new(parse_expr(&binary.left, signature)?),
-                Box::new(parse_expr(&binary.right, signature)?),
+                Box::new(parse_condition(&binary.left, signature, allow_ordering)?),
+                Box::new(parse_condition(&binary.right, signature, allow_ordering)?),
             )),
             BinOp::Eq(_) => parse_point_predicate(&binary.left, &binary.right, signature, false),
             BinOp::Ne(_) => parse_point_predicate(&binary.left, &binary.right, signature, true),
+            BinOp::Gt(_) if allow_ordering => {
+                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Gt)
+            }
+            BinOp::Ge(_) if allow_ordering => {
+                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Ge)
+            }
+            BinOp::Lt(_) if allow_ordering => {
+                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Lt)
+            }
+            BinOp::Le(_) if allow_ordering => {
+                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Le)
+            }
             _ => Err(unsupported("only && and || are supported binary operators")),
         },
         _ => Err(unsupported(
@@ -733,6 +957,74 @@ fn parse_point_predicate(
         });
     }
     Err(unsupported("only && and || are supported binary operators"))
+}
+
+/// Reads a test's expected value as a literal of the return type.
+fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
+    match ty {
+        Ty::Bool => bool_literal(expr).map(Value::Bool),
+        Ty::Option(_) => option_literal(expr)
+            .ok_or_else(|| unsupported("expected None or Some(bool) as the expected value")),
+        Ty::Enum { name, .. } => enum_literal(expr, ty).ok_or_else(|| {
+            unsupported(format!(
+                "expected a variant of enum `{name}` as the expected value"
+            ))
+        }),
+        Ty::Int { .. } => int_literal(expr, ty)
+            .map(Value::Int)
+            .ok_or_else(|| unsupported("expected an integer literal as the expected value")),
+    }
+}
+
+/// Reads a literal of the given type in return position: a constant
+/// of a value body. Integer literals are range-checked against the
+/// type only; a return type has no domain to belong to.
+fn return_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+    match ty {
+        Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
+        Ty::Option(_) => option_literal(expr),
+        Ty::Enum { .. } => enum_literal(expr, ty),
+        Ty::Int { .. } => int_literal(expr, ty).map(Value::Int),
+    }
+}
+
+/// Lowers `param <op> literal` (or the mirrored form) for an integer
+/// parameter to an ordering predicate, on the precondition path.
+fn parse_ordering_predicate(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    op: CmpOp,
+) -> Result<Expr, FrontendError> {
+    for (parameter, literal, op) in [(left, right, op), (right, left, op.flipped())] {
+        let RustExpr::Path(path) = parameter else {
+            continue;
+        };
+        if !path.attrs.is_empty() || path.qself.is_some() {
+            continue;
+        }
+        let Some(ident) = path.path.get_ident() else {
+            continue;
+        };
+        let name = ident.to_string();
+        let Some(index) = signature
+            .params()
+            .iter()
+            .position(|param| same_name(param, &name))
+        else {
+            continue;
+        };
+        let Some(ty) = signature.param_types().get(index) else {
+            continue;
+        };
+        let Some(value) = int_literal(literal, ty) else {
+            continue;
+        };
+        return Ok(Expr::Cmp(index, op, value));
+    }
+    Err(unsupported(
+        "expected an integer parameter compared against an integer literal",
+    ))
 }
 
 /// Reads a literal of the given parameter type, in body or test position.
@@ -873,26 +1165,34 @@ fn analyze_guards(
     int_params: &[IntParam],
 ) -> Result<GuardOutcome, FrontendError> {
     let mut bounds: Vec<Bounds> = int_params.iter().map(|_| Bounds::default()).collect();
+    let mut bound_atoms: Vec<Vec<RustExpr>> = int_params.iter().map(|_| Vec::new()).collect();
     let mut bool_atoms = Vec::new();
     for guard in guards {
         let mut atoms = Vec::new();
         split_conjunction(guard, &mut atoms);
         for atom in atoms {
-            if !int_atom(&atom, int_params, &mut bounds)? {
-                bool_atoms.push(atom);
+            match int_atom(&atom, int_params, &mut bounds)? {
+                Some(index) => {
+                    if let Some(collected) = bound_atoms.get_mut(index) {
+                        collected.push(atom);
+                    }
+                }
+                None => bool_atoms.push(atom),
             }
         }
     }
     let mut domains = Vec::new();
-    for (param, collected) in int_params.iter().zip(&bounds) {
+    for (param, (collected, atoms)) in int_params.iter().zip(bounds.iter().zip(&bound_atoms)) {
         if !collected.mentioned {
             continue;
         }
         let (Some(min), Some(max)) = (collected.min, collected.max) else {
-            return Err(unsupported(format!(
-                "could not determine the domain of `{}` from its precondition: only one side is bounded",
-                param.name
-            )));
+            // A partially bounded parameter keeps its guard atoms as
+            // precondition conditions and takes an inferred domain:
+            // the bounds filter rows, the point set carries the
+            // candidate checks.
+            bool_atoms.extend(atoms.iter().cloned());
+            continue;
         };
         let min = min.max(i128::from(param.type_min));
         let max = max.min(i128::from(param.type_max));
@@ -931,14 +1231,15 @@ fn split_conjunction(expr: &RustExpr, atoms: &mut Vec<RustExpr>) {
     }
 }
 
-/// Consumes one atom as an integer bound, returning whether it was
-/// one. `!=` against a literal is not a bound; it stays a Boolean atom
-/// (a point predicate the precondition filter evaluates per row).
+/// Consumes one atom as an integer bound, returning the index of
+/// the parameter it bounds when it was one. `!=` against a literal
+/// is not a bound; it stays a Boolean atom (a point predicate the
+/// precondition filter evaluates per row).
 fn int_atom(
     atom: &RustExpr,
     int_params: &[IntParam],
     bounds: &mut [Bounds],
-) -> Result<bool, FrontendError> {
+) -> Result<Option<usize>, FrontendError> {
     if let RustExpr::MethodCall(call) = atom {
         if call.method == "contains" && call.args.len() == 1 {
             if let Some((lo, hi)) = range_bounds(&call.receiver) {
@@ -948,7 +1249,7 @@ fn int_atom(
                     .and_then(|arg| param_index(arg, int_params))
                 {
                     let Some(entry) = bounds.get_mut(index) else {
-                        return Ok(false);
+                        return Ok(None);
                     };
                     entry.mentioned = true;
                     if let Some(lo) = lo {
@@ -957,7 +1258,7 @@ fn int_atom(
                     if let Some(hi) = hi {
                         entry.max = Some(entry.max.map_or(hi, |held| held.min(hi)));
                     }
-                    return Ok(true);
+                    return Ok(Some(index));
                 }
             }
         }
@@ -974,7 +1275,7 @@ fn int_atom(
                 if let Some(entry) = bounds.get_mut(index) {
                     apply_comparison(entry, &binary.op, value, false);
                 }
-                return Ok(true);
+                return Ok(Some(index));
             }
             if let (Some(value), Some(index)) = (
                 guard_literal(&binary.left),
@@ -983,13 +1284,13 @@ fn int_atom(
                 if let Some(entry) = bounds.get_mut(index) {
                     apply_comparison(entry, &binary.op, value, true);
                 }
-                return Ok(true);
+                return Ok(Some(index));
             }
         }
         if matches!(binary.op, BinOp::Ne(_)) {
             // A point exclusion, not a bound: leave it to the Boolean
             // precondition, which is evaluated per domain row.
-            return Ok(false);
+            return Ok(None);
         }
     }
     if let Some(param) = int_params
@@ -1001,7 +1302,7 @@ fn int_atom(
             param.name
         )));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Applies one comparison to a parameter's bounds. `flipped` records
@@ -1503,6 +1804,6 @@ fn parse_assertion(assertion: &Macro, target: &Signature) -> Result<TestCase, Fr
         .collect::<Result<_, _>>()?;
     Ok(TestCase {
         inputs,
-        expected: bool_literal(expected)?,
+        expected: expected_value(expected, target.return_ty())?,
     })
 }

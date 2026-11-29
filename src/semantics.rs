@@ -1,6 +1,6 @@
 //! Evaluates the IR and enumerates input domains in a fixed order.
 
-use crate::ir::{Expr, Ty, Value};
+use crate::ir::{Expr, Ty, Value, ValueExpr};
 
 /// Evaluate an expression whose variable indices are valid for the supplied inputs.
 ///
@@ -32,6 +32,18 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
                 );
             };
             value == expected
+        }
+        Expr::Cmp(index, op, expected) => {
+            let Some(value) = inputs.get(*index) else {
+                panic!(
+                    "variable index {index} must be below input count {}",
+                    inputs.len()
+                );
+            };
+            let Value::Int(value) = value else {
+                panic!("variable index {index} must hold an integer value");
+            };
+            op.apply(*value, *expected)
         }
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
@@ -91,6 +103,44 @@ pub fn assignments(types: &[Ty]) -> Vec<Vec<Value>> {
 #[must_use]
 pub fn behavior(expr: &Expr, rows: &[Vec<Value>]) -> Vec<bool> {
     rows.iter().map(|row| eval(expr, row)).collect()
+}
+
+/// Evaluate a value expression whose variable indices are valid for
+/// the supplied inputs.
+///
+/// # Panics
+///
+/// Panics if an evaluated variable index is outside the supplied
+/// inputs, or if a Boolean condition uses a variable holding a
+/// non-Boolean value.
+#[must_use]
+pub fn eval_value(expr: &ValueExpr, inputs: &[Value]) -> Value {
+    match expr {
+        ValueExpr::Const(value) => value.clone(),
+        ValueExpr::Param(index) => {
+            let Some(value) = inputs.get(*index) else {
+                panic!(
+                    "variable index {index} must be below input count {}",
+                    inputs.len()
+                );
+            };
+            value.clone()
+        }
+        ValueExpr::If(condition, then_branch, else_branch) => {
+            if eval(condition, inputs) {
+                eval_value(then_branch, inputs)
+            } else {
+                eval_value(else_branch, inputs)
+            }
+        }
+    }
+}
+
+/// The outputs of a value expression over a whole domain, in the
+/// domain's row order.
+#[must_use]
+pub fn value_behavior(expr: &ValueExpr, domain: &[Vec<Value>]) -> Vec<Value> {
+    domain.iter().map(|row| eval_value(expr, row)).collect()
 }
 
 #[cfg(test)]

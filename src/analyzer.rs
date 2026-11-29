@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::candidate::CandidateSpace;
+use crate::candidate::{CandidateSpace, SpaceSummary, ValuedCandidateSpace};
 use crate::contract::{DiagnosticStatus, TestCase};
-use crate::ir::{Expr, IntDomain, Signature, Ty, Value, render_expr};
-use crate::semantics::{assignments, behavior, eval};
+use crate::ir::{
+    Body, Expr, IntDomain, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr,
+};
+use crate::semantics::{assignments, behavior, eval, eval_value, value_behavior};
 
 use DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated};
 
@@ -22,13 +24,13 @@ pub struct Check<T> {
     pub evidence: T,
 }
 
-/// Inputs for which the suite requires both Boolean outputs.
+/// Inputs for which the suite requires conflicting outputs.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Contradiction {
     /// Conflicting test arguments in signature order.
     pub inputs: Vec<Value>,
     /// Distinct outputs required for those arguments.
-    pub expected_values: Vec<bool>,
+    pub expected_values: Vec<Value>,
 }
 
 /// Constraint counts and any contradictions found before searching candidates.
@@ -52,9 +54,9 @@ pub struct FailingTest {
     /// Arguments of the failing test.
     pub inputs: Vec<Value>,
     /// Observed implementation output.
-    pub implementation_output: bool,
+    pub implementation_output: Value,
     /// Output required by the test.
-    pub expected: bool,
+    pub expected: Value,
 }
 
 /// The smallest visited expression for a particular truth table.
@@ -74,9 +76,19 @@ pub struct DistinguishingTest {
     /// Proposed test arguments in signature order.
     pub inputs: Vec<Value>,
     /// Outputs on the proposed input in witness order.
-    pub outputs: [bool; 2],
+    pub outputs: [Value; 2],
     /// Why the suggested test leaves the expected value open.
     pub expected_value_guidance: &'static str,
+}
+
+/// The smallest visited expression for a particular output column
+/// of a valued candidate.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ValuedRepresentative {
+    /// Expression rendered with the target's parameter names.
+    pub body: String,
+    /// One output for each input in domain order.
+    pub outputs: Vec<Value>,
 }
 
 /// Evidence that the passing candidates determine one table or disagree.
@@ -85,6 +97,9 @@ pub struct DistinguishingTest {
 pub enum SufficiencyEvidence {
     /// A representative for the single passing table.
     Unique(Representative),
+    /// A representative for the single passing output column of a
+    /// valued candidate class.
+    UniqueValued(ValuedRepresentative),
     /// A distinguishing input for two passing tables.
     Ambiguous(DistinguishingTest),
 }
@@ -202,10 +217,13 @@ impl<T> Check<T> {
 pub(crate) const GRAMMAR: &str = "Boolean literals, parameters, !, &&, ||, and parentheses";
 pub(crate) const GRAMMAR_TYPED: &str =
     "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses";
+pub(crate) const GRAMMAR_VALUED: &str = "Return-type constants and parameters, and if expressions whose conditions are Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses";
 pub(crate) const GUARANTEE_SCOPE: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_TYPED: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_INFERRED: &str = "Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred point sets. An inferred point set holds the literals the tests and the body compare against the parameter, plus one representative value; within C_k a value equal to no literal is indistinguishable from the representative, so sufficiency over an inferred set speaks about those points, not about a span the code never stated. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_INT: &str = "Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+pub(crate) const GUARANTEE_SCOPE_VALUED_INT: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine unique outputs over the input domain within C_k. The constants available to candidates for an integer return are the values appearing in the tests and the body; a behavior whose outputs use a value appearing nowhere is outside C_k and can leave sufficiency unknown. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+pub(crate) const GUARANTEE_SCOPE_VALUED_INT_INFERRED: &str = "Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred point sets. An inferred point set holds the literals the tests and the body compare against the parameter, plus one representative value; within C_k a value equal to no literal is indistinguishable from the representative, so sufficiency over an inferred set speaks about those points, not about a span the code never stated. The constants available to candidates for an integer return are the values appearing in the tests and the body; a behavior whose outputs use a value appearing nowhere is outside C_k and can leave sufficiency unknown. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const CHECK_NAMES: [&str; 3] = [
     "Test Soundness",
     "Test Sufficiency",
@@ -220,6 +238,14 @@ const EXPECTED_VALUE_GUIDANCE: &str =
 
 impl Metadata {
     fn new(signature: &Signature, space: &CandidateSpace) -> Self {
+        Self::build(signature, space.summary(), false)
+    }
+
+    fn new_valued(signature: &Signature, space: &ValuedCandidateSpace) -> Self {
+        Self::build(signature, space.summary(), true)
+    }
+
+    fn build(signature: &Signature, space: SpaceSummary, valued: bool) -> Self {
         let all_bool = signature
             .param_types()
             .iter()
@@ -272,21 +298,33 @@ impl Metadata {
             domains,
             inferred_domains,
             candidate_class: CandidateClass {
-                grammar: if all_bool { GRAMMAR } else { GRAMMAR_TYPED },
+                grammar: if valued {
+                    GRAMMAR_VALUED
+                } else if all_bool {
+                    GRAMMAR
+                } else {
+                    GRAMMAR_TYPED
+                },
                 max_nodes: space.max_nodes,
                 arity: space.arity,
             },
-            input_domain_size: space.domain_size(),
+            input_domain_size: space.domain_size,
             max_candidates: space.max_candidates,
-            generated_count: space.generated_count(),
-            truncated: space.truncated(),
+            generated_count: space.generated_count,
+            truncated: space.truncated,
             verified: Vec::new(),
             not_verified: Vec::new(),
-            guarantee_scope: if has_inferred {
+            guarantee_scope: if valued && matches!(signature.return_ty(), Ty::Int { .. }) {
+                if has_inferred {
+                    GUARANTEE_SCOPE_VALUED_INT_INFERRED
+                } else {
+                    GUARANTEE_SCOPE_VALUED_INT
+                }
+            } else if has_inferred {
                 GUARANTEE_SCOPE_INFERRED
             } else if has_int {
                 GUARANTEE_SCOPE_INT
-            } else if all_bool {
+            } else if all_bool && !valued {
                 GUARANTEE_SCOPE
             } else {
                 GUARANTEE_SCOPE_TYPED
@@ -314,7 +352,7 @@ impl Metadata {
 #[must_use]
 pub fn analyze(
     signature: &Signature,
-    body: Result<&Expr, &str>,
+    body: Result<&Body, &str>,
     tests: &[TestCase],
     space: &CandidateSpace,
 ) -> Analysis {
@@ -323,9 +361,77 @@ pub fn analyze(
         signature.arity(),
         "candidate space arity must match implementation arity"
     );
+    let (rows, tests, outside_domain) = prepare(signature, tests);
+    let (expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
+    let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
+        check_candidates(signature, space, &expectations, evidence, &rows)
+    } else {
+        (
+            Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
+            Check::with_reason(Unknown, None, NO_PASSING),
+        )
+    };
+    let soundness = apply_outside_domain(soundness);
+    let implementation_conformance = check_implementation(body, &tests);
+    finish(
+        Metadata::new(signature, space),
+        rows.len(),
+        soundness,
+        sufficiency,
+        implementation_conformance,
+    )
+}
 
-    // The domain is the set of rows satisfying the precondition read
-    // from the body's guards (all type rows when there is none).
+/// Diagnose a suite against a signature with a non-Boolean return
+/// type, an optional supported body, and a valued candidate space.
+///
+/// The three checks mirror [`analyze`], with behaviors compared as
+/// output columns of values instead of truth tables.
+///
+/// # Panics
+///
+/// Panics under the same conditions as [`analyze`].
+#[must_use]
+pub fn analyze_valued(
+    signature: &Signature,
+    body: Result<&Body, &str>,
+    tests: &[TestCase],
+    space: &ValuedCandidateSpace,
+) -> Analysis {
+    assert_eq!(
+        space.arity,
+        signature.arity(),
+        "candidate space arity must match implementation arity"
+    );
+    let (rows, tests, outside_domain) = prepare(signature, tests);
+    let (expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
+    let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
+        check_candidates_valued(signature, space, &expectations, evidence, &rows)
+    } else {
+        (
+            Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
+            Check::with_reason(Unknown, None, NO_PASSING),
+        )
+    };
+    let soundness = apply_outside_domain(soundness);
+    let implementation_conformance = check_implementation_valued(body, &tests);
+    finish(
+        Metadata::new_valued(signature, space),
+        rows.len(),
+        soundness,
+        sufficiency,
+        implementation_conformance,
+    )
+}
+
+/// Partitions the suite by the analysis domain: the rows satisfying
+/// the precondition read from the body's guards (all type rows when
+/// there is none). Returns the rows, the in-domain tests, and the
+/// inputs of the tests left outside.
+fn prepare(
+    signature: &Signature,
+    tests: &[TestCase],
+) -> (Vec<Vec<Value>>, Vec<TestCase>, Vec<Vec<Value>>) {
     let rows = domain_rows(signature);
     let in_domain = |test: &TestCase| rows.iter().any(|row| row == &test.inputs);
     let outside_domain: Vec<Vec<Value>> = tests
@@ -338,9 +444,17 @@ pub fn analyze(
         .filter(|test| in_domain(test))
         .cloned()
         .collect();
-    let tests = tests.as_slice();
+    (rows, tests, outside_domain)
+}
 
-    let mut expectations = BTreeMap::<&[Value], BTreeSet<bool>>::new();
+/// Groups the in-domain tests into expectations per input, counting
+/// duplicates and collecting contradictions as soundness evidence.
+fn expectations_and_evidence<'a>(
+    signature: &Signature,
+    tests: &'a [TestCase],
+    outside_domain: Vec<Vec<Value>>,
+) -> (BTreeMap<&'a [Value], BTreeSet<Value>>, SoundnessEvidence) {
+    let mut expectations = BTreeMap::<&[Value], BTreeSet<Value>>::new();
     let duplicate_count = tests
         .iter()
         .filter(|test| {
@@ -352,7 +466,7 @@ pub fn analyze(
             !expectations
                 .entry(&test.inputs)
                 .or_default()
-                .insert(test.expected)
+                .insert(test.expected.clone())
         })
         .count();
     let contradictions: Vec<_> = expectations
@@ -360,7 +474,7 @@ pub fn analyze(
         .filter(|(_, values)| values.len() > 1)
         .map(|(&input, values)| Contradiction {
             inputs: input.to_vec(),
-            expected_values: values.iter().copied().collect(),
+            expected_values: values.iter().cloned().collect(),
         })
         .collect();
     let evidence = SoundnessEvidence {
@@ -368,21 +482,15 @@ pub fn analyze(
         contradictions,
         outside_domain,
     };
-    let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
-        check_candidates(signature, space, &expectations, evidence, &rows)
-    } else {
-        (
-            Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
-            Check::with_reason(Unknown, None, NO_PASSING),
-        )
-    };
-    // Revised D8: a test outside the precondition domain asserts
-    // behavior the function never promised. That is a soundness
-    // violation of the suite, reported with the tests as evidence;
-    // the remaining checks proceed on the in-domain tests.
-    let soundness = if !soundness.evidence.outside_domain.is_empty()
-        && soundness.status == Satisfied
-    {
+    (expectations, evidence)
+}
+
+/// Revised D8: a test outside the precondition domain asserts
+/// behavior the function never promised. That is a soundness
+/// violation of the suite, reported with the tests as evidence;
+/// the remaining checks proceed on the in-domain tests.
+fn apply_outside_domain(soundness: Check<SoundnessEvidence>) -> Check<SoundnessEvidence> {
+    if !soundness.evidence.outside_domain.is_empty() && soundness.status == Satisfied {
         Check::with_reason(
             Violated,
             soundness.evidence,
@@ -390,11 +498,19 @@ pub fn analyze(
         )
     } else {
         soundness
-    };
+    }
+}
 
-    let implementation_conformance = check_implementation(body, tests);
-    let mut metadata = Metadata::new(signature, space);
-    metadata.input_domain_size = rows.len();
+/// Records the check outcomes on the metadata and assembles the
+/// analysis.
+fn finish(
+    mut metadata: Metadata,
+    domain_size: usize,
+    soundness: Check<SoundnessEvidence>,
+    sufficiency: Check<Option<SufficiencyEvidence>>,
+    implementation_conformance: Check<Option<FailingTest>>,
+) -> Analysis {
+    metadata.input_domain_size = domain_size;
     for (name, status) in CHECK_NAMES.into_iter().zip([
         soundness.status,
         sufficiency.status,
@@ -411,19 +527,57 @@ pub fn analyze(
 }
 
 fn check_implementation(
-    body: Result<&Expr, &str>,
+    body: Result<&Body, &str>,
     tests: &[TestCase],
 ) -> Check<Option<FailingTest>> {
     let body = match body {
-        Ok(body) => body,
+        Ok(Body::Bool(body)) => body,
+        Ok(Body::Valued(_)) => {
+            return Check::with_reason(
+                Unsupported,
+                None,
+                "the implementation body is not a Boolean expression",
+            );
+        }
         Err(reason) => return Check::with_reason(Unsupported, None, reason),
     };
     let failure = tests.iter().find_map(|test| {
         let implementation_output = eval(body, &test.inputs);
+        (Value::Bool(implementation_output) != test.expected).then(|| FailingTest {
+            inputs: test.inputs.clone(),
+            implementation_output: Value::Bool(implementation_output),
+            expected: test.expected.clone(),
+        })
+    });
+    let status = if failure.is_some() {
+        Violated
+    } else {
+        Satisfied
+    };
+    Check::new(status, failure)
+}
+
+fn check_implementation_valued(
+    body: Result<&Body, &str>,
+    tests: &[TestCase],
+) -> Check<Option<FailingTest>> {
+    let body = match body {
+        Ok(Body::Valued(body)) => body,
+        Ok(Body::Bool(_)) => {
+            return Check::with_reason(
+                Unsupported,
+                None,
+                "the implementation body is not a value expression",
+            );
+        }
+        Err(reason) => return Check::with_reason(Unsupported, None, reason),
+    };
+    let failure = tests.iter().find_map(|test| {
+        let implementation_output = eval_value(body, &test.inputs);
         (implementation_output != test.expected).then(|| FailingTest {
             inputs: test.inputs.clone(),
             implementation_output,
-            expected: test.expected,
+            expected: test.expected.clone(),
         })
     });
     let status = if failure.is_some() {
@@ -451,7 +605,7 @@ fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
 fn check_candidates(
     signature: &Signature,
     space: &CandidateSpace,
-    expectations: &BTreeMap<&[Value], BTreeSet<bool>>,
+    expectations: &BTreeMap<&[Value], BTreeSet<Value>>,
     evidence: SoundnessEvidence,
     domain: &[Vec<Value>],
 ) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
@@ -462,7 +616,7 @@ fn check_candidates(
             expectations
                 .get(input.as_slice())?
                 .first()
-                .map(|&expected| (row, expected))
+                .map(|expected| (row, expected.clone()))
         })
         .collect();
     // Candidates are deduplicated again on this domain: generation
@@ -471,9 +625,11 @@ fn check_candidates(
     let mut passing: Vec<(&Expr, Vec<bool>)> = Vec::new();
     for candidate in space.candidates() {
         let table = behavior(candidate, domain);
-        let passes = expected_rows
-            .iter()
-            .all(|&(row, expected)| table.get(row) == Some(&expected));
+        let passes = expected_rows.iter().all(|(row, expected)| {
+            table
+                .get(*row)
+                .is_some_and(|actual| Value::Bool(*actual) == *expected)
+        });
         if passes && !passing.iter().any(|(_, held)| *held == table) {
             passing.push((candidate, table));
         }
@@ -511,7 +667,7 @@ fn check_candidates(
                             render_expr(second, signature.params()),
                         ],
                         inputs,
-                        outputs: [left, right],
+                        outputs: [Value::Bool(left), Value::Bool(right)],
                         expected_value_guidance: EXPECTED_VALUE_GUIDANCE,
                     })
                 })
@@ -526,6 +682,90 @@ fn check_candidates(
             Some(SufficiencyEvidence::Unique(Representative {
                 body: render_expr(first, signature.params()),
                 truth_table: first_table,
+            })),
+        )
+    };
+    (Check::new(Satisfied, evidence), sufficiency)
+}
+
+/// The valued counterpart of [`check_candidates`]: behaviors are
+/// output columns of values, compared against the same expectations.
+fn check_candidates_valued(
+    signature: &Signature,
+    space: &ValuedCandidateSpace,
+    expectations: &BTreeMap<&[Value], BTreeSet<Value>>,
+    evidence: SoundnessEvidence,
+    domain: &[Vec<Value>],
+) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
+    let expected_rows: Vec<_> = domain
+        .iter()
+        .zip(0..)
+        .filter_map(|(input, row)| {
+            expectations
+                .get(input.as_slice())?
+                .first()
+                .map(|expected| (row, expected.clone()))
+        })
+        .collect();
+    // Candidates are deduplicated again on this domain, as in the
+    // Boolean check: generation dedupes on the full type domain.
+    let mut passing: Vec<(&ValueExpr, Vec<Value>)> = Vec::new();
+    for candidate in space.candidates() {
+        let outputs = value_behavior(candidate, domain);
+        let passes = expected_rows
+            .iter()
+            .all(|(row, expected)| outputs.get(*row) == Some(expected));
+        if passes && !passing.iter().any(|(_, held)| *held == outputs) {
+            passing.push((candidate, outputs));
+        }
+    }
+    let mut passing = passing.into_iter();
+    let Some((first, first_outputs)) = passing.next() else {
+        return if space.truncated() {
+            (
+                Check::with_reason(Unknown, evidence, TRUNCATED),
+                Check::with_reason(Unknown, None, TRUNCATED),
+            )
+        } else {
+            (
+                Check::with_reason(
+                    Violated,
+                    evidence,
+                    "The tests are mutually consistent, but no expression in C_k realises them. A function outside C_k may still realise them.",
+                ),
+                Check::with_reason(Unknown, None, NO_PASSING),
+            )
+        };
+    };
+
+    let sufficiency = if let Some((second, second_outputs)) = passing.next() {
+        let example = domain
+            .iter()
+            .cloned()
+            .zip(first_outputs.into_iter().zip(second_outputs))
+            .find_map(|(inputs, (left, right))| {
+                (left != right).then(|| {
+                    SufficiencyEvidence::Ambiguous(DistinguishingTest {
+                        witnesses: [
+                            render_value_expr(first, signature.params()),
+                            render_value_expr(second, signature.params()),
+                        ],
+                        inputs,
+                        outputs: [left, right],
+                        expected_value_guidance: EXPECTED_VALUE_GUIDANCE,
+                    })
+                })
+            })
+            .expect("distinct candidate outputs must differ on a domain input");
+        Check::new(Violated, Some(example))
+    } else if space.truncated() {
+        Check::with_reason(Unknown, None, TRUNCATED)
+    } else {
+        Check::new(
+            Satisfied,
+            Some(SufficiencyEvidence::UniqueValued(ValuedRepresentative {
+                body: render_value_expr(first, signature.params()),
+                outputs: first_outputs,
             })),
         )
     };

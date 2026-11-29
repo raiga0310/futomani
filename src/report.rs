@@ -245,6 +245,62 @@ pub fn write_text(out: &mut impl Write, analysis: &Analysis) -> io::Result<()> {
     write_styled_text(out, analysis, TextStyle::Plain)
 }
 
+/// Renders the sufficiency evidence: a representative with its
+/// truth table or output column, or two witnesses with a
+/// distinguishing input and a suggested test.
+fn write_sufficiency_evidence(
+    out: &mut impl Write,
+    meta: &Metadata,
+    evidence: Option<&SufficiencyEvidence>,
+    style: TextStyle,
+) -> io::Result<()> {
+    match evidence {
+        Some(SufficiencyEvidence::Unique(example)) => {
+            writeln!(out, "  {} {}", style.label("Representative:"), example.body)?;
+            let table_label = if meta.candidate_class.grammar == GRAMMAR {
+                "Truth table (false-first input order):"
+            } else {
+                "Truth table (domain order):"
+            };
+            writeln!(
+                out,
+                "  {} [{}]",
+                style.label(table_label),
+                arguments(&example.truth_table)
+            )?;
+        }
+        Some(SufficiencyEvidence::UniqueValued(example)) => {
+            writeln!(out, "  {} {}", style.label("Representative:"), example.body)?;
+            writeln!(
+                out,
+                "  {} [{}]",
+                style.label("Outputs (domain order):"),
+                value_arguments(&example.outputs)
+            )?;
+        }
+        Some(SufficiencyEvidence::Ambiguous(example)) => {
+            for (witness, output) in example.witnesses.iter().zip(&example.outputs) {
+                writeln!(
+                    out,
+                    "  {} {witness} → {}",
+                    style.label("Witness:"),
+                    output.render()
+                )?;
+            }
+            let inputs = value_arguments(&example.inputs);
+            writeln!(out, "  {} ({inputs})", style.label("Distinguishing input:"))?;
+            writeln!(out, "  {}", style.label("Suggested additional test:"))?;
+            writeln!(
+                out,
+                "  assert_eq!({}({inputs}), /* expected: your call */);",
+                meta.function_name
+            )?;
+            writeln!(out, "  {}", example.expected_value_guidance)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
 /// Render all three checks with the selected text style.
 ///
 /// # Errors
@@ -273,7 +329,7 @@ pub fn write_styled_text(
             "  {} ({}) requires both {}",
             style.label("Conflicting input:"),
             value_arguments(&conflict.inputs),
-            arguments(&conflict.expected_values)
+            value_arguments(&conflict.expected_values)
         )?;
     }
     for inputs in &evidence.outside_domain {
@@ -286,37 +342,7 @@ pub fn write_styled_text(
     }
 
     write_check(out, 'B', sufficiency, &analysis.sufficiency, style)?;
-    match &analysis.sufficiency.evidence {
-        Some(SufficiencyEvidence::Unique(example)) => {
-            writeln!(out, "  {} {}", style.label("Representative:"), example.body)?;
-            let table_label = if meta.candidate_class.grammar == GRAMMAR {
-                "Truth table (false-first input order):"
-            } else {
-                "Truth table (domain order):"
-            };
-            writeln!(
-                out,
-                "  {} [{}]",
-                style.label(table_label),
-                arguments(&example.truth_table)
-            )?;
-        }
-        Some(SufficiencyEvidence::Ambiguous(example)) => {
-            for (witness, output) in example.witnesses.iter().zip(example.outputs) {
-                writeln!(out, "  {} {witness} → {output}", style.label("Witness:"))?;
-            }
-            let inputs = value_arguments(&example.inputs);
-            writeln!(out, "  {} ({inputs})", style.label("Distinguishing input:"))?;
-            writeln!(out, "  {}", style.label("Suggested additional test:"))?;
-            writeln!(
-                out,
-                "  assert_eq!({}({inputs}), /* expected: your call */);",
-                meta.function_name
-            )?;
-            writeln!(out, "  {}", example.expected_value_guidance)?;
-        }
-        None => {}
-    }
+    write_sufficiency_evidence(out, meta, analysis.sufficiency.evidence.as_ref(), style)?;
 
     write_check(
         out,
@@ -336,9 +362,9 @@ pub fn write_styled_text(
             out,
             "  {} {}; {} {}",
             style.label("Implementation output:"),
-            failure.implementation_output,
+            failure.implementation_output.render(),
             style.label("expected output:"),
-            failure.expected
+            failure.expected.render()
         )?;
     }
 

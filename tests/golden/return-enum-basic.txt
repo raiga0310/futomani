@@ -1,0 +1,20 @@
+Target: next
+Signature: fn next(l: Light) -> Light
+Candidate class C_k: Return-type constants and parameters, and if expressions whose conditions are Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
+Maximum nodes: 7; arity: 1
+Input domain: all 2 domain assignments
+Exploration: 255 expressions visited (cap: 100000, truncated: false)
+Guarantee scope: C_k at the stated node bound
+
+A. Test Soundness: Satisfied
+  Duplicate test cases ignored: 0
+
+B. Test Sufficiency: Satisfied
+  Representative: if (l == Light::Red) { Light::Green } else { Light::Red }
+  Outputs (domain order): [Light::Green, Light::Red]
+
+C. Implementation–Test Conformance: Satisfied
+
+Verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
+Not verified: none
+Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

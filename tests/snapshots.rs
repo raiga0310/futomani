@@ -102,6 +102,16 @@ const SCENARIOS: &[Scenario] = &[
         function: "is_teen",
         extra_args: &[],
     },
+    Scenario {
+        name: "return-int-basic",
+        function: "classify",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "return-enum-basic",
+        function: "next",
+        extra_args: &[],
+    },
 ];
 
 fn manifest_dir() -> &'static Path {

@@ -1,0 +1,59 @@
+{
+  "soundness": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": []
+    }
+  },
+  "sufficiency": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "unique_valued": {
+        "body": "if (n == 0) { 10 } else { 20 }",
+        "outputs": [
+          10,
+          20,
+          20
+        ]
+      }
+    }
+  },
+  "implementation_conformance": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
+  },
+  "metadata": {
+    "function_name": "classify",
+    "signature": "fn classify(n: i32) -> i32",
+    "parameters": [
+      "n"
+    ],
+    "domains": [
+      {
+        "parameter": "n",
+        "min": 0,
+        "max": 2
+      }
+    ],
+    "candidate_class": {
+      "grammar": "Return-type constants and parameters, and if expressions whose conditions are Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 1
+    },
+    "input_domain_size": 3,
+    "max_candidates": 100000,
+    "generated_count": 291,
+    "truncated": false,
+    "verified": [
+      "Test Soundness",
+      "Test Sufficiency",
+      "Implementation–Test Conformance"
+    ],
+    "not_verified": [],
+    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine unique outputs over the input domain within C_k. The constants available to candidates for an integer return are the values appearing in the tests and the body; a behavior whose outputs use a value appearing nowhere is outside C_k and can leave sufficiency unknown. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

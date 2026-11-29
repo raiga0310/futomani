@@ -15,7 +15,7 @@ pub struct TestCase {
     /// Argument values in target signature order.
     pub inputs: Vec<Value>,
     /// Result the test requires at this assignment.
-    pub expected: bool,
+    pub expected: Value,
 }
 
 /// Outcome of evaluating one diagnostic condition.

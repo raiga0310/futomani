@@ -4,14 +4,16 @@ use serde::Serialize;
 
 use std::fmt;
 
+use crate::ir::Value;
+
 /// Concrete test constraints in source order.
 pub type TestSuite = Vec<TestCase>;
 
-/// One required output at a particular Boolean assignment.
+/// One required output at a particular input assignment.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct TestCase {
     /// Argument values in target signature order.
-    pub inputs: Vec<bool>,
+    pub inputs: Vec<Value>,
     /// Result the test requires at this assignment.
     pub expected: bool,
 }

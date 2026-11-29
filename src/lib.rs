@@ -1,8 +1,10 @@
-//! Diagnoses Boolean tests against a Rust function signature and its implementation.
+//! Diagnoses tests against a Rust function signature and its implementation.
 //!
+//! Parameters may be `bool` or `Option<bool>`; the return type is `bool`.
 //! Soundness asks whether a candidate in `C_k` passes the tests. Sufficiency asks whether the
-//! passing candidates determine one truth table within `C_k`. The conformance check evaluates
-//! the implementation on the test inputs. Tests are the only source of expected outputs.
+//! passing candidates determine one behavior over the input domain within `C_k`. The conformance
+//! check evaluates the implementation on the test inputs. Tests are the only source of expected
+//! outputs.
 //!
 //! The [frontend] lowers source into [ir] expressions and [contract] test cases.
 //! [semantics] evaluates expressions and [candidate] enumerates the bounded class.

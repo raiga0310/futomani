@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use crate::candidate::CandidateSpace;
 use crate::contract::{DiagnosticStatus, TestCase};
-use crate::ir::{Expr, Signature, render_expr};
-use crate::semantics::{eval, inputs, truth_table};
+use crate::ir::{Expr, Signature, Ty, Value, render_expr};
+use crate::semantics::{assignments, behavior, eval};
 
 use DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated};
 
@@ -26,7 +26,7 @@ pub struct Check<T> {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Contradiction {
     /// Conflicting test arguments in signature order.
-    pub inputs: Vec<bool>,
+    pub inputs: Vec<Value>,
     /// Distinct outputs required for those arguments.
     pub expected_values: Vec<bool>,
 }
@@ -36,7 +36,7 @@ pub struct Contradiction {
 pub struct SoundnessEvidence {
     /// Number of repeated input/output pairs ignored during the search.
     pub duplicate_count: usize,
-    /// Contradictory inputs in Boolean domain order.
+    /// Contradictory inputs in domain order.
     pub contradictions: Vec<Contradiction>,
 }
 
@@ -44,7 +44,7 @@ pub struct SoundnessEvidence {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct FailingTest {
     /// Arguments of the failing test.
-    pub inputs: Vec<bool>,
+    pub inputs: Vec<Value>,
     /// Observed implementation output.
     pub implementation_output: bool,
     /// Output required by the test.
@@ -56,7 +56,7 @@ pub struct FailingTest {
 pub struct Representative {
     /// Expression rendered with the target's parameter names.
     pub body: String,
-    /// One output for each input in Boolean domain order, with false before true.
+    /// One output for each input in domain order.
     pub truth_table: Vec<bool>,
 }
 
@@ -66,7 +66,7 @@ pub struct DistinguishingTest {
     /// The first two passing representatives in enumeration order.
     pub witnesses: [String; 2],
     /// Proposed test arguments in signature order.
-    pub inputs: Vec<bool>,
+    pub inputs: Vec<Value>,
     /// Outputs on the proposed input in witness order.
     pub outputs: [bool; 2],
     /// Why the suggested test leaves the expected value open.
@@ -90,7 +90,7 @@ pub struct CandidateClass {
     pub grammar: &'static str,
     /// Inclusive upper bound on candidate expression size.
     pub max_nodes: usize,
-    /// Number of positional Boolean parameters available to candidates.
+    /// Number of positional parameters available to candidates.
     pub arity: usize,
 }
 
@@ -105,7 +105,7 @@ pub struct Metadata {
     pub parameters: Vec<String>,
     /// Grammar, node bound, and arity used during enumeration.
     pub candidate_class: CandidateClass,
-    /// Number of Boolean assignments at the target arity.
+    /// Number of input assignments in the target domain.
     pub input_domain_size: usize,
     /// Cap on expressions visited before truth-table deduplication.
     pub max_candidates: usize,
@@ -153,7 +153,10 @@ impl<T> Check<T> {
 }
 
 pub(crate) const GRAMMAR: &str = "Boolean literals, parameters, !, &&, ||, and parentheses";
+pub(crate) const GRAMMAR_TYPED: &str =
+    "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses";
 pub(crate) const GUARANTEE_SCOPE: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+pub(crate) const GUARANTEE_SCOPE_TYPED: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const CHECK_NAMES: [&str; 3] = [
     "Test Soundness",
     "Test Sufficiency",
@@ -168,22 +171,30 @@ const EXPECTED_VALUE_GUIDANCE: &str =
 
 impl Metadata {
     fn new(signature: &Signature, space: &CandidateSpace) -> Self {
+        let all_bool = signature
+            .param_types()
+            .iter()
+            .all(|ty| matches!(ty, Ty::Bool));
         Self {
             function_name: signature.name().to_owned(),
             signature: signature.rust_source(),
             parameters: signature.params().to_vec(),
             candidate_class: CandidateClass {
-                grammar: GRAMMAR,
+                grammar: if all_bool { GRAMMAR } else { GRAMMAR_TYPED },
                 max_nodes: space.max_nodes,
                 arity: space.arity,
             },
-            input_domain_size: 1 << space.arity,
+            input_domain_size: space.domain_size(),
             max_candidates: space.max_candidates,
             generated_count: space.generated_count(),
             truncated: space.truncated(),
             verified: Vec::new(),
             not_verified: Vec::new(),
-            guarantee_scope: GUARANTEE_SCOPE,
+            guarantee_scope: if all_bool {
+                GUARANTEE_SCOPE
+            } else {
+                GUARANTEE_SCOPE_TYPED
+            },
         }
     }
 
@@ -217,7 +228,7 @@ pub fn analyze(
         "candidate space arity must match implementation arity"
     );
 
-    let mut expectations = BTreeMap::<&[bool], BTreeSet<bool>>::new();
+    let mut expectations = BTreeMap::<&[Value], BTreeSet<bool>>::new();
     let duplicate_count = tests
         .iter()
         .filter(|test| {
@@ -297,10 +308,10 @@ fn check_implementation(
 fn check_candidates(
     signature: &Signature,
     space: &CandidateSpace,
-    expectations: &BTreeMap<&[bool], BTreeSet<bool>>,
+    expectations: &BTreeMap<&[Value], BTreeSet<bool>>,
     evidence: SoundnessEvidence,
 ) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
-    let domain: Vec<_> = inputs(signature.arity()).collect();
+    let domain = assignments(signature.param_types());
     let expected_rows: Vec<_> = domain
         .iter()
         .zip(0..)
@@ -312,7 +323,7 @@ fn check_candidates(
         })
         .collect();
     let mut passing = space.candidates().iter().filter_map(|candidate| {
-        let table = truth_table(candidate, signature.arity());
+        let table = behavior(candidate, &domain);
         expected_rows
             .iter()
             .all(|&(row, expected)| table.get(row) == Some(&expected))

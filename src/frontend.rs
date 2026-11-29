@@ -10,7 +10,7 @@ use syn::{
 };
 
 use crate::contract::{TestCase, TestSuite};
-use crate::ir::{Expr, Function, Signature, Ty};
+use crate::ir::{Expr, Function, Signature, Ty, Value};
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured
 /// overflowing the stack in syn at roughly 550–600 nested parentheses.
@@ -295,7 +295,7 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
             "expected a single tail expression in the function body",
         ));
     };
-    parse_expr(expression, signature.params())
+    parse_expr(expression, signature)
 }
 
 fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
@@ -318,19 +318,28 @@ fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
 
 fn parse_signature(signature: &syn::Signature) -> Result<Signature, FrontendError> {
     if !(1..=4).contains(&signature.inputs.len()) {
-        return Err(unsupported("expected one to four bool parameters"));
+        return Err(unsupported("expected one to four parameters"));
     }
     if !matches!(&signature.output, ReturnType::Type(_, ty) if is_bool(ty)) {
         return Err(unsupported("expected a bool return type"));
     }
     let mut params = Vec::with_capacity(signature.inputs.len());
+    let mut param_types = Vec::with_capacity(signature.inputs.len());
     for arg in &signature.inputs {
         let FnArg::Typed(arg) = arg else {
             return Err(unsupported("receiver parameters are unsupported"));
         };
-        if !arg.attrs.is_empty() || !is_bool(&arg.ty) {
-            return Err(unsupported("expected an unannotated bool parameter"));
+        let Some(ty) = parse_type(&arg.ty) else {
+            return Err(unsupported(
+                "expected an unannotated bool or Option<bool> parameter",
+            ));
+        };
+        if !arg.attrs.is_empty() {
+            return Err(unsupported(
+                "expected an unannotated bool or Option<bool> parameter",
+            ));
         }
+        param_types.push(ty);
         let Pat::Ident(pattern) = arg.pat.as_ref() else {
             return Err(unsupported("expected a parameter name"));
         };
@@ -347,14 +356,47 @@ fn parse_signature(signature: &syn::Signature) -> Result<Signature, FrontendErro
         }
         params.push(name);
     }
-    // Every parameter passed the `is_bool` check above, so the Phase 0
-    // allowlist contributes only `Ty::Bool` descriptors.
-    let param_types = vec![Ty::Bool; params.len()];
+    let domain_size = param_types
+        .iter()
+        .try_fold(1_usize, |size, ty| size.checked_mul(ty.values().len()));
+    if domain_size.is_none_or(|size| size > 64) {
+        return Err(unsupported(
+            "input domain exceeds the maximum of 64 assignments",
+        ));
+    }
     Ok(Signature {
         name: signature.ident.to_string(),
         params,
         param_types,
     })
+}
+
+/// Maps a source type to its descriptor, for the types the allowlist
+/// accepts today: `bool` and `Option<bool>`.
+fn parse_type(ty: &Type) -> Option<Ty> {
+    if is_bool(ty) {
+        return Some(Ty::Bool);
+    }
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() {
+        return None;
+    }
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    if arguments.args.len() != 1 {
+        return None;
+    }
+    let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
+        return None;
+    };
+    is_bool(inner).then(|| Ty::Option(Box::new(Ty::Bool)))
 }
 
 fn is_bool(ty: &Type) -> bool {
@@ -365,7 +407,7 @@ fn same_name(left: &str, right: &str) -> bool {
     left.strip_prefix("r#").unwrap_or(left) == right.strip_prefix("r#").unwrap_or(right)
 }
 
-fn parse_expr(expr: &RustExpr, params: &[String]) -> Result<Expr, FrontendError> {
+fn parse_expr(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendError> {
     match expr {
         RustExpr::Lit(_) => bool_literal(expr).map(Expr::Lit),
         RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
@@ -374,30 +416,105 @@ fn parse_expr(expr: &RustExpr, params: &[String]) -> Result<Expr, FrontendError>
                 .get_ident()
                 .ok_or_else(|| unsupported("expected a parameter name without path qualifiers"))?;
             let name = ident.to_string();
-            params
+            signature
+                .params()
                 .iter()
                 .position(|param| same_name(param, &name))
                 .map(Expr::Var)
                 .ok_or_else(|| unsupported(format!("unknown parameter `{name}`")))
         }
-        RustExpr::Paren(paren) if paren.attrs.is_empty() => parse_expr(&paren.expr, params),
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => parse_expr(&paren.expr, signature),
         RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Not(_)) => {
-            Ok(Expr::Not(Box::new(parse_expr(&unary.expr, params)?)))
+            Ok(Expr::Not(Box::new(parse_expr(&unary.expr, signature)?)))
         }
-        RustExpr::Binary(binary) if binary.attrs.is_empty() => {
-            let operator = match binary.op {
-                BinOp::And(_) => Expr::And,
-                BinOp::Or(_) => Expr::Or,
-                _ => return Err(unsupported("only && and || are supported binary operators")),
-            };
-            Ok(operator(
-                Box::new(parse_expr(&binary.left, params)?),
-                Box::new(parse_expr(&binary.right, params)?),
-            ))
-        }
+        RustExpr::Binary(binary) if binary.attrs.is_empty() => match binary.op {
+            BinOp::And(_) => Ok(Expr::And(
+                Box::new(parse_expr(&binary.left, signature)?),
+                Box::new(parse_expr(&binary.right, signature)?),
+            )),
+            BinOp::Or(_) => Ok(Expr::Or(
+                Box::new(parse_expr(&binary.left, signature)?),
+                Box::new(parse_expr(&binary.right, signature)?),
+            )),
+            BinOp::Eq(_) => parse_point_predicate(&binary.left, &binary.right, signature, false),
+            BinOp::Ne(_) => parse_point_predicate(&binary.left, &binary.right, signature, true),
+            _ => Err(unsupported("only && and || are supported binary operators")),
+        },
         _ => Err(unsupported(
             "expected a parameter, Boolean literal, !, &&, ||, or parentheses",
         )),
+    }
+}
+
+/// Lowers `param == literal` (or `!=`) for an `Option<bool>` parameter
+/// to a point predicate. Either side may hold the parameter.
+fn parse_point_predicate(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    negate: bool,
+) -> Result<Expr, FrontendError> {
+    for (parameter, literal) in [(left, right), (right, left)] {
+        let RustExpr::Path(path) = parameter else {
+            continue;
+        };
+        if !path.attrs.is_empty() || path.qself.is_some() {
+            continue;
+        }
+        let Some(ident) = path.path.get_ident() else {
+            continue;
+        };
+        let name = ident.to_string();
+        let Some(index) = signature
+            .params()
+            .iter()
+            .position(|param| same_name(param, &name))
+        else {
+            continue;
+        };
+        let Some(ty) = signature.param_types().get(index) else {
+            continue;
+        };
+        if !matches!(ty, Ty::Option(_)) {
+            continue;
+        }
+        let Some(value) = option_literal(literal) else {
+            continue;
+        };
+        let predicate = Expr::Is(index, value);
+        return Ok(if negate {
+            Expr::Not(Box::new(predicate))
+        } else {
+            predicate
+        });
+    }
+    Err(unsupported("only && and || are supported binary operators"))
+}
+
+/// Reads an `Option<bool>` literal: `None` or `Some(true)` / `Some(false)`.
+fn option_literal(expr: &RustExpr) -> Option<Value> {
+    match expr {
+        RustExpr::Path(path)
+            if path.attrs.is_empty() && path.qself.is_none() && path.path.is_ident("None") =>
+        {
+            Some(Value::Option(None))
+        }
+        RustExpr::Call(call) if call.attrs.is_empty() => {
+            let RustExpr::Path(callee) = call.func.as_ref() else {
+                return None;
+            };
+            if !callee.attrs.is_empty() || callee.qself.is_some() || !callee.path.is_ident("Some") {
+                return None;
+            }
+            if call.args.len() != 1 {
+                return None;
+            }
+            let argument = call.args.first()?;
+            bool_literal(argument)
+                .ok()
+                .map(|value| Value::Option(Some(value)))
+        }
+        _ => None,
     }
 }
 
@@ -417,7 +534,7 @@ fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
 /// for excessive nesting, a shebang, file attributes, unsupported test declarations, or assertions
-/// other than `assert_eq!` with a matching target call and literal Boolean values.
+/// other than `assert_eq!` with a matching target call and literal values.
 pub fn parse_tests(source: &str, target: &Signature) -> Result<TestSuite, FrontendError> {
     let file = parse_file(source)?;
     let mut cases = Vec::new();
@@ -487,12 +604,19 @@ fn parse_assertion(assertion: &Macro, target: &Signature) -> Result<TestCase, Fr
             target.arity()
         )));
     }
+    let inputs = call
+        .args
+        .iter()
+        .zip(target.param_types())
+        .map(|(argument, ty)| match ty {
+            Ty::Bool => bool_literal(argument).map(Value::Bool),
+            Ty::Option(_) => option_literal(argument).ok_or_else(|| {
+                unsupported("expected None or Some(bool) for an Option<bool> argument")
+            }),
+        })
+        .collect::<Result<_, _>>()?;
     Ok(TestCase {
-        inputs: call
-            .args
-            .iter()
-            .map(bool_literal)
-            .collect::<Result<_, _>>()?,
+        inputs,
         expected: bool_literal(expected)?,
     })
 }

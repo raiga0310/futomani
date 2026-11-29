@@ -7,7 +7,11 @@
 //! candidate class, so a grammar, leaf-set, or enumeration-order change
 //! has to update them deliberately rather than drift past unnoticed.
 
-use contract_lens::{candidate::generate, semantics::truth_table};
+use contract_lens::{
+    candidate::{generate, generate_typed},
+    ir::Ty,
+    semantics::{assignments, behavior},
+};
 
 /// (arity, expressions visited, distinct truth tables retained)
 const DEFAULT_SPACE: &[(usize, usize, usize)] = &[
@@ -32,13 +36,27 @@ fn two_argument_space_has_no_xor_or_xnor_table() {
     // 14 of the 16 possible tables: XOR and XNOR need nine nodes, so
     // they stay outside C_7. This is why the xor example is Violated.
     let space = generate(2, 7, 100_000);
+    let rows = assignments(&[Ty::Bool, Ty::Bool]);
     for table in [[false, true, true, false], [true, false, false, true]] {
         assert!(
             space
                 .candidates()
                 .iter()
-                .all(|candidate| truth_table(candidate, 2) != table),
+                .all(|candidate| behavior(candidate, &rows) != table),
             "table {table:?} must stay outside the default space"
         );
     }
+}
+
+#[test]
+fn option_parameter_space_covers_all_eight_behaviors() {
+    // One Option<bool> parameter has three domain rows and therefore
+    // eight possible behaviors; point predicates reach all of them
+    // within seven nodes (a two-row behavior is an Or of two
+    // predicates, exactly seven nodes).
+    let space = generate_typed(&[Ty::Option(Box::new(Ty::Bool))], 7, 100_000);
+    assert!(!space.truncated());
+    assert_eq!(space.generated_count(), 2_839);
+    assert_eq!(space.candidates().len(), 8);
+    assert_eq!(space.domain_size(), 3);
 }

@@ -4,21 +4,84 @@ use serde::Serialize;
 
 /// A type that can appear in a supported signature.
 ///
-/// Phase 0 of the type expansion only carries `Bool`; the frontend's
-/// allowlist decides which variants a signature may actually use, and
-/// it rejects everything else before a descriptor is built.
+/// The frontend's allowlist decides which variants a signature may
+/// actually use, and it rejects everything else before a descriptor
+/// is built. Today that is `bool` and `Option<bool>` parameters, with
+/// a `bool` return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
-    /// The Boolean type, the only type supported today.
+    /// The Boolean type.
     Bool,
+    /// An optional value of the inner type.
+    Option(Box<Ty>),
 }
 
 impl Ty {
-    /// Returns the Rust source name of this type, as written in a signature.
+    /// Renders this type as it is written in a Rust signature.
     #[must_use]
-    pub fn rust_source(&self) -> &'static str {
+    pub fn rust_source(&self) -> String {
         match self {
-            Self::Bool => "bool",
+            Self::Bool => "bool".to_owned(),
+            Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
+        }
+    }
+
+    /// Enumerates this type's values in domain order: `false` before
+    /// `true`, and `None` before the `Some` values in inner order.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a nesting the frontend allowlist never builds, such
+    /// as `Option<Option<bool>>`, whose values [`Value`] cannot hold.
+    #[must_use]
+    pub fn values(&self) -> Vec<Value> {
+        match self {
+            Self::Bool => vec![Value::Bool(false), Value::Bool(true)],
+            Self::Option(inner) => {
+                let Self::Bool = **inner else {
+                    panic!("only Option<bool> values can be enumerated");
+                };
+                vec![
+                    Value::Option(None),
+                    Value::Option(Some(false)),
+                    Value::Option(Some(true)),
+                ]
+            }
+        }
+    }
+}
+
+/// A concrete argument value of a supported type.
+///
+/// Values are built only by domain enumeration and by test parsing,
+/// so every value belongs to its parameter's [`Ty`] by construction.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Value {
+    /// A Boolean argument.
+    Bool(bool),
+    /// An `Option<bool>` argument.
+    Option(Option<bool>),
+}
+
+impl Value {
+    /// Renders this value as it is written in Rust source.
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Option(None) => "None".to_owned(),
+            Self::Option(Some(value)) => format!("Some({value})"),
+        }
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Booleans keep their plain JSON form so existing reports are
+        // unchanged; Option values use their Rust rendering as a string.
+        match self {
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Option(_) => serializer.serialize_str(&self.render()),
         }
     }
 }
@@ -86,6 +149,11 @@ pub enum Expr {
     Lit(bool),
     /// Parameter index in signature order, so evaluation needs no name lookup.
     Var(usize),
+    /// Point predicate: the parameter at this index equals the given value.
+    ///
+    /// Produced only for non-Boolean parameters compared against a
+    /// literal, in bodies and in generated candidates alike.
+    Is(usize, Value),
     /// Negation of its operand.
     Not(Box<Expr>),
     /// Conjunction evaluated from left to right with short-circuiting.
@@ -102,6 +170,8 @@ pub enum Expr {
 pub fn node_count(expr: &Expr) -> usize {
     match expr {
         Expr::Lit(_) | Expr::Var(_) => 1,
+        // Parameter, literal, and the equality itself: three nodes.
+        Expr::Is(..) => 3,
         Expr::Not(child) => node_count(child).saturating_add(1),
         Expr::And(left, right) | Expr::Or(left, right) => node_count(left)
             .saturating_add(node_count(right))
@@ -127,6 +197,19 @@ pub fn render_expr(expr: &Expr, params: &[String]) -> String {
                     );
                 };
                 out.push_str(name);
+            }
+            Expr::Is(index, value) => {
+                let Some(name) = params.get(*index) else {
+                    panic!(
+                        "variable index {index} must be below parameter count {}",
+                        params.len()
+                    );
+                };
+                out.push('(');
+                out.push_str(name);
+                out.push_str(" == ");
+                out.push_str(&value.render());
+                out.push(')');
             }
             Expr::Not(child) => {
                 out.push('!');

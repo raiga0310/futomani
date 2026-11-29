@@ -2,9 +2,10 @@
 
 use contract_lens::{
     analyzer::{Analysis, SufficiencyEvidence, analyze},
-    candidate::generate,
+    candidate::{generate, generate_typed},
     contract::DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated},
-    frontend::{parse_implementation, parse_tests},
+    frontend::{FrontendError, parse_implementation, parse_tests},
+    ir::Value,
 };
 
 const ELIGIBLE: &str = include_str!("../examples/eligible/implementation.rs");
@@ -43,7 +44,7 @@ fn contradictory_tests_take_precedence_over_truncation() {
     let [conflict] = result.soundness.evidence.contradictions.as_slice() else {
         panic!("expected exactly one contradiction");
     };
-    assert_eq!(conflict.inputs, [true]);
+    assert_eq!(conflict.inputs, [Value::Bool(true)]);
     assert_eq!(conflict.expected_values, [false, true]);
     assert_eq!(result.sufficiency.status, Unknown);
     assert_eq!(result.implementation_conformance.status, Violated);
@@ -107,7 +108,7 @@ fn insufficient_tests_have_two_witnesses_and_a_distinguishing_input() {
         panic!("expected two distinguishing witnesses");
     };
     assert_eq!(example.witnesses, ["is_adult", "(is_adult && has_consent)"]);
-    assert_eq!(example.inputs, [true, false]);
+    assert_eq!(example.inputs, [Value::Bool(true), Value::Bool(false)]);
     assert_eq!(example.outputs, [true, false]);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
@@ -124,7 +125,7 @@ fn conformance_reports_the_first_failure_in_file_order() {
     );
     assert_eq!(result.implementation_conformance.status, Violated);
     let failure = result.implementation_conformance.evidence.unwrap();
-    assert_eq!(failure.inputs, [true]);
+    assert_eq!(failure.inputs, [Value::Bool(true)]);
     assert!(!failure.implementation_output);
     assert!(failure.expected);
     assert_eq!(result.sufficiency.status, Satisfied);
@@ -170,4 +171,96 @@ fn truncated_search_retains_witnesses_but_cannot_prove_uniqueness() {
         assert_eq!(result.sufficiency.status, sufficiency);
         assert_eq!(result.implementation_conformance.status, Satisfied);
     }
+}
+
+fn inspect_typed(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
+    let implementation = parse_implementation(source, target).unwrap();
+    let signature = &implementation.signature;
+    let tests = parse_tests(tests, signature).unwrap();
+    let space = generate_typed(signature.param_types(), nodes, cap);
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    analyze(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &space,
+    )
+}
+
+const OPTION_IMPL: &str = "fn is_ready(x: Option<bool>) -> bool { x == Some(true) }";
+
+#[test]
+fn option_exhaustive_tests_determine_a_unique_behavior() {
+    let result = inspect_typed(
+        OPTION_IMPL,
+        "is_ready",
+        "#[test] fn cases() {
+            assert_eq!(is_ready(None), false);
+            assert_eq!(is_ready(Some(false)), false);
+            assert_eq!(is_ready(Some(true)), true);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.metadata.input_domain_size, 3);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
+        panic!("expected a unique representative");
+    };
+    assert_eq!(example.body, "(x == Some(true))");
+    assert_eq!(example.truth_table, [false, false, true]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn option_insufficient_tests_have_a_distinguishing_input() {
+    let result = inspect_typed(
+        OPTION_IMPL,
+        "is_ready",
+        "#[test] fn cases() { assert_eq!(is_ready(Some(true)), true); }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(example)) = result.sufficiency.evidence else {
+        panic!("expected two distinguishing witnesses");
+    };
+    assert_eq!(example.witnesses, ["true", "(x == Some(true))"]);
+    assert_eq!(example.inputs, [Value::Option(None)]);
+    assert_eq!(example.outputs, [true, false]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn option_match_body_leaves_candidate_checks_available() {
+    let result = inspect_typed(
+        "fn is_ready(x: Option<bool>) -> bool {
+            match x { Some(true) => true, _ => false }
+        }",
+        "is_ready",
+        "#[test] fn cases() {
+            assert_eq!(is_ready(None), false);
+            assert_eq!(is_ready(Some(false)), false);
+            assert_eq!(is_ready(Some(true)), true);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Unsupported);
+}
+
+#[test]
+fn option_domain_above_the_cap_is_unsupported() {
+    // Four Option<bool> parameters have 3^4 = 81 assignments.
+    let result = parse_implementation(
+        "fn f(a: Option<bool>, b: Option<bool>, c: Option<bool>, d: Option<bool>) -> bool {
+            true
+        }",
+        "f",
+    );
+    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
 }

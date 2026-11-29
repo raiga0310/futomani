@@ -1,6 +1,6 @@
 {
   "status": "Unsupported",
-  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool parameter",
+  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool or Option<bool> parameter",
   "metadata": {
     "function_name": "f",
     "signature": null,

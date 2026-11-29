@@ -12,8 +12,9 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use contract_lens::{
     analyzer::analyze,
-    candidate::generate,
+    candidate::{generate, generate_typed},
     frontend::{parse_implementation, parse_tests},
+    ir::Ty,
     report::{self, TextStyle, UnsupportedReport},
 };
 
@@ -99,7 +100,17 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
             let signature = &implementation.signature;
             match parse_tests(&tests_source, signature) {
                 Ok(tests) => {
-                    let space = generate(signature.arity(), args.max_nodes, args.max_candidates);
+                    // The all-Boolean generator is frozen; signatures
+                    // with a typed parameter use the typed generator.
+                    let space = if signature
+                        .param_types()
+                        .iter()
+                        .all(|ty| matches!(ty, Ty::Bool))
+                    {
+                        generate(signature.arity(), args.max_nodes, args.max_candidates)
+                    } else {
+                        generate_typed(signature.param_types(), args.max_nodes, args.max_candidates)
+                    };
                     let body = implementation.body.as_ref().map_err(ToString::to_string);
                     let analysis = analyze(
                         signature,

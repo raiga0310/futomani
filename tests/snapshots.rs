@@ -67,6 +67,16 @@ const SCENARIOS: &[Scenario] = &[
         function: "f",
         extra_args: &[],
     },
+    Scenario {
+        name: "option-basic",
+        function: "is_ready",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "option-insufficient",
+        function: "is_ready",
+        extra_args: &[],
+    },
 ];
 
 fn manifest_dir() -> &'static Path {

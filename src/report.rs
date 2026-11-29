@@ -8,10 +8,11 @@ use std::{
 use serde::Serialize;
 
 use crate::analyzer::{
-    Analysis, CHECK_NAMES, Check, GRAMMAR, GUARANTEE_SCOPE, Metadata, SufficiencyEvidence,
+    Analysis, CHECK_NAMES, Check, GRAMMAR, GRAMMAR_TYPED, GUARANTEE_SCOPE, GUARANTEE_SCOPE_TYPED,
+    Metadata, SufficiencyEvidence,
 };
 use crate::contract::DiagnosticStatus;
-use crate::ir::Signature;
+use crate::ir::{Signature, Ty, Value};
 
 /// Presentation mode for text reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,6 +100,12 @@ impl<'a> UnsupportedReport<'a> {
         reason: String,
     ) -> Self {
         let arity = signature.map(Signature::arity);
+        let typed = signature.is_some_and(|signature| {
+            signature
+                .param_types()
+                .iter()
+                .any(|ty| !matches!(ty, Ty::Bool))
+        });
         Self {
             status: DiagnosticStatus::Unsupported,
             reason,
@@ -107,17 +114,27 @@ impl<'a> UnsupportedReport<'a> {
                 signature: signature.map(Signature::rust_source),
                 parameters: signature.map(|signature| signature.params().to_vec()),
                 candidate_class: RequestedClass {
-                    grammar: GRAMMAR,
+                    grammar: if typed { GRAMMAR_TYPED } else { GRAMMAR },
                     max_nodes,
                     arity,
                 },
-                input_domain_size: arity.map(|arity| 1 << arity),
+                input_domain_size: signature.map(|signature| {
+                    signature
+                        .param_types()
+                        .iter()
+                        .map(|ty| ty.values().len())
+                        .product()
+                }),
                 max_candidates,
                 generated_count: 0,
                 truncated: None,
                 verified: [],
                 not_verified: CHECK_NAMES,
-                guarantee_scope: GUARANTEE_SCOPE,
+                guarantee_scope: if typed {
+                    GUARANTEE_SCOPE_TYPED
+                } else {
+                    GUARANTEE_SCOPE
+                },
             },
         }
     }
@@ -160,14 +177,18 @@ impl<'a> UnsupportedReport<'a> {
             style.metadata("Maximum nodes:", format_args!(" {}", class.max_nodes))
         )?;
         if let (Some(arity), Some(size)) = (class.arity, meta.input_domain_size) {
+            // The grammar string doubles as the typed marker: reports
+            // for typed signatures use the typed grammar wording.
+            let assignments = if class.grammar == GRAMMAR {
+                "Boolean assignments"
+            } else {
+                "domain assignments"
+            };
             writeln!(
                 out,
                 "{}{}",
                 style.metadata("Arity:", format_args!(" {arity}; ")),
-                style.metadata(
-                    "input domain:",
-                    format_args!(" all {size} Boolean assignments")
-                )
+                style.metadata("input domain:", format_args!(" all {size} {assignments}"))
             )?;
         } else {
             writeln!(
@@ -241,7 +262,7 @@ pub fn write_styled_text(
             out,
             "  {} ({}) requires both {}",
             style.label("Conflicting input:"),
-            arguments(&conflict.inputs),
+            value_arguments(&conflict.inputs),
             arguments(&conflict.expected_values)
         )?;
     }
@@ -250,10 +271,15 @@ pub fn write_styled_text(
     match &analysis.sufficiency.evidence {
         Some(SufficiencyEvidence::Unique(example)) => {
             writeln!(out, "  {} {}", style.label("Representative:"), example.body)?;
+            let table_label = if meta.candidate_class.grammar == GRAMMAR {
+                "Truth table (false-first input order):"
+            } else {
+                "Truth table (domain order):"
+            };
             writeln!(
                 out,
                 "  {} [{}]",
-                style.label("Truth table (false-first input order):"),
+                style.label(table_label),
                 arguments(&example.truth_table)
             )?;
         }
@@ -261,7 +287,7 @@ pub fn write_styled_text(
             for (witness, output) in example.witnesses.iter().zip(example.outputs) {
                 writeln!(out, "  {} {witness} → {output}", style.label("Witness:"))?;
             }
-            let inputs = arguments(&example.inputs);
+            let inputs = value_arguments(&example.inputs);
             writeln!(out, "  {} ({inputs})", style.label("Distinguishing input:"))?;
             writeln!(out, "  {}", style.label("Suggested additional test:"))?;
             writeln!(
@@ -286,7 +312,7 @@ pub fn write_styled_text(
             out,
             "  {} ({})",
             style.label("First failing test input:"),
-            arguments(&failure.inputs)
+            value_arguments(&failure.inputs)
         )?;
         writeln!(
             out,
@@ -326,12 +352,17 @@ fn write_analysis_header(
         style.metadata("Maximum nodes:", format_args!(" {}; ", class.max_nodes)),
         style.metadata("arity:", format_args!(" {}", class.arity))
     )?;
+    let assignments = if class.grammar == GRAMMAR {
+        "Boolean assignments"
+    } else {
+        "domain assignments"
+    };
     writeln!(
         out,
         "{}",
         style.metadata(
             "Input domain:",
-            format_args!(" all {} Boolean assignments", meta.input_domain_size)
+            format_args!(" all {} {assignments}", meta.input_domain_size)
         )
     )?;
     writeln!(
@@ -376,6 +407,14 @@ fn arguments(inputs: &[bool]) -> String {
     inputs
         .iter()
         .map(bool::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn value_arguments(inputs: &[Value]) -> String {
+    inputs
+        .iter()
+        .map(Value::render)
         .collect::<Vec<_>>()
         .join(", ")
 }

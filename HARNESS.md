@@ -27,7 +27,7 @@ OFFLINE=1 scripts/check.sh  # 依存がローカルキャッシュにある環�
 | テストの腐敗 | cargo test | 全テストを毎回回す（静的ではないが、ハーネスの段として含める） |
 | 公開 API の意図せぬ破壊的変更 | cargo-semver-checks | git ベースライン（既定 HEAD）と比較。202 チェックを実行 |
 | 出力バイト列のドリフト（文言・JSON キーと順序・代表式・訪問カウンタ） | cargo test（スナップショット） | `tests/snapshots.rs` が9シナリオ（基本形・矛盾・重複・実現不可能・不足・打ち切り・本体のみ Unsupported・全体 Unsupported・空テスト）について `--color never` のテキストと JSON を `tests/golden/` とバイト比較する。意図した変更は `UPDATE_GOLDEN=1` で再生成し、diff をレビューして取り込む |
-| 候補探索の既定完走と規模のドリフト | cargo test | `tests/candidate_space.rs` が既定（k=7、cap=100,000）での arity 1〜4 の訪問数・相異なる真理値表の数・`truncated = false` を固定する。文法・葉集合・列挙順を変えたら、ここが落ちるのが正しい |
+| 候補探索の既定完走と規模のドリフト | cargo test | `tests/candidate_space.rs` が既定（k=7、cap=100,000）での arity 1〜4 の訪問数・相異なる真理値表の数・`truncated = false` を固定する。文法・葉集合・列挙順を変えたら、ここが落ちるのが正しい。型つき生成器（Phase 1）についても `Option<bool>` 1引数の訪問数 2,839・候補8件（全振る舞い）を固定している |
 
 lint の採用セットは `Cargo.toml` の `[lints]` にある。土台は clippy の `all` + `pedantic` で、
 個別に restriction 系から「panic と暗黙変換」に関わるものだけを追加採用した形。

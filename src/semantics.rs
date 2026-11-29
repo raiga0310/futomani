@@ -1,14 +1,15 @@
-//! Evaluates the Boolean IR and orders assignments for comparable truth tables.
+//! Evaluates the IR and enumerates input domains in a fixed order.
 
-use crate::ir::Expr;
+use crate::ir::{Expr, Ty, Value};
 
 /// Evaluate an expression whose variable indices are valid for the supplied inputs.
 ///
 /// # Panics
 ///
-/// Panics if an evaluated variable index is outside the supplied inputs.
+/// Panics if an evaluated variable index is outside the supplied inputs,
+/// or if a variable used as a Boolean holds a non-Boolean value.
 #[must_use]
-pub fn eval(expr: &Expr, inputs: &[bool]) -> bool {
+pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
     match expr {
         Expr::Lit(value) => *value,
         Expr::Var(index) => {
@@ -18,7 +19,19 @@ pub fn eval(expr: &Expr, inputs: &[bool]) -> bool {
                     inputs.len()
                 );
             };
+            let Value::Bool(value) = value else {
+                panic!("variable index {index} must hold a Boolean value");
+            };
             *value
+        }
+        Expr::Is(index, expected) => {
+            let Some(value) = inputs.get(*index) else {
+                panic!(
+                    "variable index {index} must be below input count {}",
+                    inputs.len()
+                );
+            };
+            value == expected
         }
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
@@ -26,8 +39,9 @@ pub fn eval(expr: &Expr, inputs: &[bool]) -> bool {
     }
 }
 
-/// Enumerate assignments in binary counting order, with the first parameter
-/// as the most significant bit and false before true. Arity must be 1 through 4.
+/// Enumerate Boolean assignments in binary counting order, with the first
+/// parameter as the most significant bit and false before true. Arity must
+/// be 1 through 4.
 ///
 /// # Panics
 ///
@@ -46,15 +60,37 @@ pub fn inputs(arity: usize) -> impl Iterator<Item = Vec<bool>> {
     })
 }
 
-/// Store one result per assignment in the order returned by [`inputs`].
+/// Enumerate the input domain for the given parameter types, as the
+/// cartesian product of each type's values in [`Ty::values`] order.
+/// The first parameter varies slowest, matching [`inputs`] for
+/// all-Boolean signatures.
+#[must_use]
+pub fn assignments(types: &[Ty]) -> Vec<Vec<Value>> {
+    let mut rows = vec![Vec::new()];
+    for ty in types {
+        let values = ty.values();
+        rows = rows
+            .iter()
+            .flat_map(|row| {
+                values.iter().map(|value| {
+                    let mut row = row.clone();
+                    row.push(value.clone());
+                    row
+                })
+            })
+            .collect();
+    }
+    rows
+}
+
+/// Evaluate an expression on every domain row, in row order.
 ///
 /// # Panics
 ///
-/// Panics if arity is outside 1 through 4 or an evaluated variable index
-/// is outside the assignment.
+/// Panics under the same conditions as [`eval`].
 #[must_use]
-pub fn truth_table(expr: &Expr, arity: usize) -> Vec<bool> {
-    inputs(arity).map(|row| eval(expr, &row)).collect()
+pub fn behavior(expr: &Expr, rows: &[Vec<Value>]) -> Vec<bool> {
+    rows.iter().map(|row| eval(expr, row)).collect()
 }
 
 #[cfg(test)]
@@ -70,12 +106,24 @@ mod tests {
         )
     }
 
+    fn bools(values: &[bool]) -> Vec<Value> {
+        values.iter().map(|value| Value::Bool(*value)).collect()
+    }
+
     #[test]
     fn evaluates_nested_expressions() {
         let expr = nested_expression();
-        assert!(eval(&expr, &[false, true]));
-        assert!(!eval(&expr, &[true, true]));
-        assert!(!eval(&expr, &[false, false]));
+        assert!(eval(&expr, &bools(&[false, true])));
+        assert!(!eval(&expr, &bools(&[true, true])));
+        assert!(!eval(&expr, &bools(&[false, false])));
+    }
+
+    #[test]
+    fn evaluates_point_predicates() {
+        let expr = Expr::Is(0, Value::Option(Some(true)));
+        assert!(eval(&expr, &[Value::Option(Some(true))]));
+        assert!(!eval(&expr, &[Value::Option(None)]));
+        assert_eq!(node_count(&expr), 3);
     }
 
     #[test]
@@ -104,17 +152,41 @@ mod tests {
     }
 
     #[test]
-    fn computes_truth_tables() {
+    fn enumerates_assignments_in_domain_order() {
+        assert_eq!(
+            assignments(&[Ty::Bool, Ty::Bool]),
+            inputs(2).map(|row| bools(&row)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            assignments(&[Ty::Option(Box::new(Ty::Bool))]),
+            [
+                vec![Value::Option(None)],
+                vec![Value::Option(Some(false))],
+                vec![Value::Option(Some(true))],
+            ]
+        );
+        // The first parameter varies slowest.
+        let rows = assignments(&[Ty::Option(Box::new(Ty::Bool)), Ty::Bool]);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0], [Value::Option(None), Value::Bool(false)]);
+        assert_eq!(rows[5], [Value::Option(Some(true)), Value::Bool(true)]);
+    }
+
+    #[test]
+    fn computes_behavior_over_rows() {
         let a = || Box::new(Expr::Var(0));
         let b = || Box::new(Expr::Var(1));
+        let rows = assignments(&[Ty::Bool, Ty::Bool]);
         assert_eq!(
-            truth_table(&Expr::And(a(), b()), 2),
-            [false, false, false, true],
+            behavior(&Expr::And(a(), b()), &rows),
+            [false, false, false, true]
         );
-        assert_eq!(truth_table(&Expr::Not(a()), 1), [true, false]);
         assert_eq!(
-            truth_table(&Expr::Or(a(), b()), 2),
-            [false, true, true, true],
+            behavior(
+                &Expr::Is(0, Value::Option(Some(true))),
+                &assignments(&[Ty::Option(Box::new(Ty::Bool))])
+            ),
+            [false, false, true]
         );
     }
 }

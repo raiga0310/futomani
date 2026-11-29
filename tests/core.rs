@@ -2,7 +2,7 @@
 //! subset, rejecting unsupported syntax, and evaluating truth tables.
 
 use contract_lens::frontend::{FrontendError, parse_function, parse_implementation, parse_tests};
-use contract_lens::ir::Expr;
+use contract_lens::ir::{Expr, Value};
 
 const IMPLEMENTATION: &str = include_str!("../examples/eligible/implementation.rs");
 const TESTS: &str = include_str!("../examples/eligible/tests.rs");
@@ -94,9 +94,9 @@ fn extracts_eligible_test_cases() {
     let implementation = parse_function(IMPLEMENTATION).unwrap();
     let cases = parse_tests(TESTS, &implementation.signature).unwrap();
     assert_eq!(cases.len(), 2);
-    assert_eq!(cases[0].inputs, [true, true]);
+    assert_eq!(cases[0].inputs, [Value::Bool(true), Value::Bool(true)]);
     assert!(cases[0].expected);
-    assert_eq!(cases[1].inputs, [false, true]);
+    assert_eq!(cases[1].inputs, [Value::Bool(false), Value::Bool(true)]);
     assert!(!cases[1].expected);
 }
 

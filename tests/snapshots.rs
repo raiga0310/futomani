@@ -90,12 +90,12 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "bounded-basic",
         function: "is_zero",
-        extra_args: &["--domain", "n=0..=3"],
+        extra_args: &[],
     },
     Scenario {
         name: "bounded-out-of-domain",
         function: "is_zero",
-        extra_args: &["--domain", "n=0..=3"],
+        extra_args: &[],
     },
 ];
 

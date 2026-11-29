@@ -12,7 +12,7 @@ const ELIGIBLE: &str = include_str!("../examples/eligible/implementation.rs");
 const ELIGIBLE_TESTS: &str = include_str!("../examples/eligible/tests.rs");
 
 fn inspect(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
-    let implementation = parse_implementation(source, target, &[]).unwrap();
+    let implementation = parse_implementation(source, target).unwrap();
     let signature = &implementation.signature;
     let tests = parse_tests(tests, signature).unwrap();
     let space = generate(signature.arity(), nodes, cap);
@@ -174,7 +174,7 @@ fn truncated_search_retains_witnesses_but_cannot_prove_uniqueness() {
 }
 
 fn inspect_typed(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
-    let implementation = parse_implementation(source, target, &[]).unwrap();
+    let implementation = parse_implementation(source, target).unwrap();
     let signature = &implementation.signature;
     let tests = parse_tests(tests, signature).unwrap();
     let space = generate_typed(signature.param_types(), nodes, cap);
@@ -261,7 +261,6 @@ fn option_domain_above_the_cap_is_unsupported() {
             true
         }",
         "f",
-        &[],
     );
     assert!(matches!(result, Err(FrontendError::Unsupported(_))));
 }
@@ -333,7 +332,7 @@ fn enum_declaration_restrictions_are_enforced() {
     ] {
         assert!(
             matches!(
-                parse_implementation(source, "f", &[]),
+                parse_implementation(source, "f"),
                 Err(FrontendError::Unsupported(_))
             ),
             "source must be unsupported: {source}"
@@ -343,7 +342,7 @@ fn enum_declaration_restrictions_are_enforced() {
 
 #[test]
 fn enum_tests_must_name_a_declared_variant() {
-    let implementation = parse_implementation(ENUM_IMPL, "is_red", &[]).unwrap();
+    let implementation = parse_implementation(ENUM_IMPL, "is_red").unwrap();
     let result = parse_tests(
         "#[test] fn cases() { assert_eq!(is_red(Color::Purple), true); }",
         &implementation.signature,
@@ -351,17 +350,8 @@ fn enum_tests_must_name_a_declared_variant() {
     assert!(matches!(result, Err(FrontendError::Unsupported(_))));
 }
 
-fn inspect_bounded(
-    source: &str,
-    target: &str,
-    tests: &str,
-    domains: &[(&str, i64, i64)],
-) -> Analysis {
-    let domains: Vec<(String, i64, i64)> = domains
-        .iter()
-        .map(|(name, min, max)| (name.to_string(), *min, *max))
-        .collect();
-    let implementation = parse_implementation(source, target, &domains).unwrap();
+fn inspect_bounded(source: &str, target: &str, tests: &str) -> Analysis {
+    let implementation = parse_implementation(source, target).unwrap();
     let signature = &implementation.signature;
     let tests = parse_tests(tests, signature).unwrap();
     let space = generate_typed(signature.param_types(), 7, 100_000);
@@ -377,7 +367,10 @@ fn inspect_bounded(
 #[test]
 fn bounded_exhaustive_tests_determine_a_unique_behavior() {
     let result = inspect_bounded(
-        "fn is_zero(n: i32) -> bool { n == 0 }",
+        "fn is_zero(n: i32) -> bool {
+            assert!((0..=3).contains(&n));
+            n == 0
+        }",
         "is_zero",
         "#[test] fn cases() {
             assert_eq!(is_zero(0), true);
@@ -385,7 +378,6 @@ fn bounded_exhaustive_tests_determine_a_unique_behavior() {
             assert_eq!(is_zero(2), false);
             assert_eq!(is_zero(3), false);
         }",
-        &[("n", 0, 3)],
     );
     assert_eq!(result.metadata.input_domain_size, 4);
     assert_eq!(result.metadata.domains.len(), 1);
@@ -405,7 +397,10 @@ fn bounded_exhaustive_tests_determine_a_unique_behavior() {
 #[test]
 fn bounded_negative_domain_and_body_literal() {
     let result = inspect_bounded(
-        "fn is_minus_one(n: i32) -> bool { n == -1 }",
+        "fn is_minus_one(n: i32) -> bool {
+            assert!((-2..=1).contains(&n));
+            n == -1
+        }",
         "is_minus_one",
         "#[test] fn cases() {
             assert_eq!(is_minus_one(-2), false);
@@ -413,7 +408,6 @@ fn bounded_negative_domain_and_body_literal() {
             assert_eq!(is_minus_one(0), false);
             assert_eq!(is_minus_one(1), false);
         }",
-        &[("n", -2, 1)],
     );
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Satisfied);
@@ -421,33 +415,165 @@ fn bounded_negative_domain_and_body_literal() {
 
 #[test]
 fn integer_parameter_without_a_domain_is_unsupported() {
-    let result = parse_implementation("fn f(n: i32) -> bool { true }", "f", &[]);
+    let result = parse_implementation("fn f(n: i32) -> bool { true }", "f");
     assert!(matches!(result, Err(FrontendError::Unsupported(_))));
 }
 
 #[test]
-fn declared_domain_must_fit_the_integer_type() {
-    // i8 ends at 127.
-    let domains = vec![("n".to_owned(), 0, 200)];
-    let result = parse_implementation("fn f(n: i8) -> bool { true }", "f", &domains);
-    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+fn guard_bounds_are_intersected_with_the_integer_type() {
+    // The guard states 100..=200, but i8 ends at 127: the domain is
+    // the satisfying set within the type, so the range clamps to
+    // 100..=127.
+    let implementation = parse_implementation(
+        "fn f(n: i8) -> bool {
+            assert!((100..=200).contains(&n));
+            true
+        }",
+        "f",
+    )
+    .unwrap();
+    assert!(matches!(
+        implementation.signature.param_types()[0],
+        contract_lens::ir::Ty::Int {
+            min: 100,
+            max: 127,
+            ..
+        }
+    ));
 }
 
 #[test]
-fn domain_for_a_non_integer_parameter_is_unsupported() {
-    let domains = vec![("a".to_owned(), 0, 3)];
-    let result = parse_implementation("fn f(a: bool) -> bool { a }", "f", &domains);
-    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
-}
-
-#[test]
-fn test_outside_the_declared_domain_rejects_the_run() {
-    let domains = vec![("n".to_owned(), 0, 3)];
-    let implementation =
-        parse_implementation("fn is_zero(n: i32) -> bool { n == 0 }", "is_zero", &domains).unwrap();
-    let result = parse_tests(
-        "#[test] fn cases() { assert_eq!(is_zero(4), false); }",
-        &implementation.signature,
+fn guard_referencing_an_unknown_name_is_unsupported() {
+    let result = parse_implementation(
+        "fn f(n: i32) -> bool {
+            assert!((0..=3).contains(&m));
+            true
+        }",
+        "f",
     );
     assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+}
+
+#[test]
+fn test_outside_the_domain_is_a_soundness_violation_not_a_rejection() {
+    // Revised D8: the run proceeds; soundness reports the test as
+    // asserting behavior outside the domain, and the other checks run
+    // on the in-domain tests.
+    let result = inspect_bounded(
+        "fn is_zero(n: i32) -> bool {
+            assert!((0..=3).contains(&n));
+            n == 0
+        }",
+        "is_zero",
+        "#[test] fn cases() {
+            assert_eq!(is_zero(0), true);
+            assert_eq!(is_zero(1), false);
+            assert_eq!(is_zero(2), false);
+            assert_eq!(is_zero(3), false);
+            assert_eq!(is_zero(4), false);
+        }",
+    );
+    assert_eq!(result.soundness.status, Violated);
+    assert_eq!(
+        result.soundness.evidence.outside_domain,
+        vec![vec![Value::Int(4)]]
+    );
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn guard_alone_determines_the_integer_domain() {
+    // The precondition assert in the body is the only source of
+    // the domain; nothing is declared anywhere else.
+    let implementation = parse_implementation(
+        "fn is_zero(n: i32) -> bool {
+            assert!((0..=3).contains(&n));
+            n == 0
+        }",
+        "is_zero",
+    )
+    .unwrap();
+    assert!(matches!(
+        implementation.signature.param_types()[0],
+        contract_lens::ir::Ty::Int { min: 0, max: 3, .. }
+    ));
+    let signature = &implementation.signature;
+    let tests = parse_tests(
+        "#[test] fn cases() {
+            assert_eq!(is_zero(0), true);
+            assert_eq!(is_zero(1), false);
+            assert_eq!(is_zero(2), false);
+            assert_eq!(is_zero(3), false);
+        }",
+        signature,
+    )
+    .unwrap();
+    let space = generate_typed(signature.param_types(), 7, 100_000);
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    let result = analyze(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &space,
+    );
+    assert_eq!(result.metadata.input_domain_size, 4);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn comparison_guards_determine_the_integer_domain() {
+    let implementation = parse_implementation(
+        "fn is_zero(n: i32) -> bool {
+            assert!(n >= 0 && n <= 3, \"n out of range\");
+            n == 0
+        }",
+        "is_zero",
+    )
+    .unwrap();
+    assert!(matches!(
+        implementation.signature.param_types()[0],
+        contract_lens::ir::Ty::Int { min: 0, max: 3, .. }
+    ));
+}
+
+#[test]
+fn half_bounded_guard_is_unsupported() {
+    let result = parse_implementation(
+        "fn f(n: i32) -> bool {
+            assert!(n >= 0);
+            true
+        }",
+        "f",
+    );
+    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+}
+
+#[test]
+fn bool_precondition_filters_the_domain() {
+    // D17: (false, false) is outside the contract, so three tests
+    // determine the behavior on the remaining domain.
+    let result = inspect(
+        "fn either(a: bool, b: bool) -> bool {
+            assert!(a || b);
+            a || b
+        }",
+        "either",
+        "#[test] fn cases() {
+            assert_eq!(either(false, true), true);
+            assert_eq!(either(true, false), true);
+            assert_eq!(either(true, true), true);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.metadata.input_domain_size, 3);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
+        panic!("expected a unique representative");
+    };
+    assert_eq!(example.truth_table, [true, true, true]);
 }

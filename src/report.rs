@@ -276,6 +276,14 @@ pub fn write_styled_text(
             arguments(&conflict.expected_values)
         )?;
     }
+    for inputs in &evidence.outside_domain {
+        writeln!(
+            out,
+            "  {} ({})",
+            style.label("Outside the precondition domain:"),
+            value_arguments(inputs)
+        )?;
+    }
 
     write_check(out, 'B', sufficiency, &analysis.sufficiency, style)?;
     match &analysis.sufficiency.evidence {
@@ -385,7 +393,7 @@ fn write_analysis_header(
         writeln!(
             out,
             "{}",
-            style.metadata("Declared domains:", format_args!(" {domains}"))
+            style.metadata("Precondition domains:", format_args!(" {domains}"))
         )?;
     }
     writeln!(

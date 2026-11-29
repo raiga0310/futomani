@@ -38,6 +38,12 @@ pub struct SoundnessEvidence {
     pub duplicate_count: usize,
     /// Contradictory inputs in domain order.
     pub contradictions: Vec<Contradiction>,
+    /// Tests whose inputs fall outside the precondition domain, in
+    /// file order. The function makes no promise there, so these are
+    /// reported as a soundness violation and excluded from the other
+    /// checks. Omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside_domain: Vec<Vec<Value>>,
 }
 
 /// First test case that disagrees with the implementation.
@@ -94,15 +100,16 @@ pub struct CandidateClass {
     pub arity: usize,
 }
 
-/// An integer parameter's declared domain, echoed so reports state
+/// An integer parameter's domain, read from the function's
+/// precondition guards and echoed so reports state
 /// the range every guarantee is relative to.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct DeclaredDomain {
     /// Name of the integer parameter.
     pub parameter: String,
-    /// Smallest value in the declared domain.
+    /// Smallest value in the domain.
     pub min: i64,
-    /// Largest value in the declared domain.
+    /// Largest value in the domain.
     pub max: i64,
 }
 
@@ -115,7 +122,8 @@ pub struct Metadata {
     pub signature: String,
     /// Parameter names in signature order.
     pub parameters: Vec<String>,
-    /// Declared domains of integer parameters, in signature order.
+    /// Domains of integer parameters, in signature order, as read
+    /// from the function's precondition guards.
     /// Empty for signatures without integer parameters, and omitted
     /// from JSON in that case so earlier reports are unchanged.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -174,7 +182,7 @@ pub(crate) const GRAMMAR_TYPED: &str =
     "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses";
 pub(crate) const GUARANTEE_SCOPE: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_TYPED: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
-pub(crate) const GUARANTEE_SCOPE_INT: &str = "Candidate guarantees are relative to C_k and to the declared integer domains. Sufficiency means the tests determine a unique behavior over the declared input domain within C_k; behavior outside a declared domain is unconstrained, and a predicate that holds on a whole declared domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+pub(crate) const GUARANTEE_SCOPE_INT: &str = "Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const CHECK_NAMES: [&str; 3] = [
     "Test Soundness",
     "Test Sufficiency",
@@ -266,6 +274,22 @@ pub fn analyze(
         "candidate space arity must match implementation arity"
     );
 
+    // The domain is the set of rows satisfying the precondition read
+    // from the body's guards (all type rows when there is none).
+    let rows = domain_rows(signature);
+    let in_domain = |test: &TestCase| rows.iter().any(|row| row == &test.inputs);
+    let outside_domain: Vec<Vec<Value>> = tests
+        .iter()
+        .filter(|test| !in_domain(test))
+        .map(|test| test.inputs.clone())
+        .collect();
+    let tests: Vec<TestCase> = tests
+        .iter()
+        .filter(|test| in_domain(test))
+        .cloned()
+        .collect();
+    let tests = tests.as_slice();
+
     let mut expectations = BTreeMap::<&[Value], BTreeSet<bool>>::new();
     let duplicate_count = tests
         .iter()
@@ -292,18 +316,35 @@ pub fn analyze(
     let evidence = SoundnessEvidence {
         duplicate_count,
         contradictions,
+        outside_domain,
     };
     let (soundness, sufficiency) = if evidence.contradictions.is_empty() {
-        check_candidates(signature, space, &expectations, evidence)
+        check_candidates(signature, space, &expectations, evidence, &rows)
     } else {
         (
             Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
             Check::with_reason(Unknown, None, NO_PASSING),
         )
     };
+    // Revised D8: a test outside the precondition domain asserts
+    // behavior the function never promised. That is a soundness
+    // violation of the suite, reported with the tests as evidence;
+    // the remaining checks proceed on the in-domain tests.
+    let soundness = if !soundness.evidence.outside_domain.is_empty()
+        && soundness.status == Satisfied
+    {
+        Check::with_reason(
+            Violated,
+            soundness.evidence,
+            "Some tests assert behavior outside the function's precondition domain; the function makes no promise there.",
+        )
+    } else {
+        soundness
+    };
 
     let implementation_conformance = check_implementation(body, tests);
     let mut metadata = Metadata::new(signature, space);
+    metadata.input_domain_size = rows.len();
     for (name, status) in CHECK_NAMES.into_iter().zip([
         soundness.status,
         sufficiency.status,
@@ -343,13 +384,27 @@ fn check_implementation(
     Check::new(status, failure)
 }
 
+/// Enumerates the analysis domain: every assignment of the parameter
+/// types, filtered by the signature's precondition when one was read
+/// from the body's guards.
+fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
+    let rows = assignments(signature.param_types());
+    match signature.precondition() {
+        Some(precondition) => rows
+            .into_iter()
+            .filter(|row| eval(precondition, row))
+            .collect(),
+        None => rows,
+    }
+}
+
 fn check_candidates(
     signature: &Signature,
     space: &CandidateSpace,
     expectations: &BTreeMap<&[Value], BTreeSet<bool>>,
     evidence: SoundnessEvidence,
+    domain: &[Vec<Value>],
 ) -> (Check<SoundnessEvidence>, Check<Option<SufficiencyEvidence>>) {
-    let domain = assignments(signature.param_types());
     let expected_rows: Vec<_> = domain
         .iter()
         .zip(0..)
@@ -360,13 +415,20 @@ fn check_candidates(
                 .map(|&expected| (row, expected))
         })
         .collect();
-    let mut passing = space.candidates().iter().filter_map(|candidate| {
-        let table = behavior(candidate, &domain);
-        expected_rows
+    // Candidates are deduplicated again on this domain: generation
+    // dedupes on the full type domain, and two candidates that differ
+    // only outside the precondition domain are the same behavior here.
+    let mut passing: Vec<(&Expr, Vec<bool>)> = Vec::new();
+    for candidate in space.candidates() {
+        let table = behavior(candidate, domain);
+        let passes = expected_rows
             .iter()
-            .all(|&(row, expected)| table.get(row) == Some(&expected))
-            .then_some((candidate, table))
-    });
+            .all(|&(row, expected)| table.get(row) == Some(&expected));
+        if passes && !passing.iter().any(|(_, held)| *held == table) {
+            passing.push((candidate, table));
+        }
+    }
+    let mut passing = passing.into_iter();
     let Some((first, first_table)) = passing.next() else {
         return if space.truncated() {
             (
@@ -388,7 +450,8 @@ fn check_candidates(
     // CandidateSpace already keeps exactly one smallest representative per visited table.
     let sufficiency = if let Some((second, second_table)) = passing.next() {
         let example = domain
-            .into_iter()
+            .iter()
+            .cloned()
             .zip(first_table.into_iter().zip(second_table))
             .find_map(|(inputs, (left, right))| {
                 (left != right).then(|| {

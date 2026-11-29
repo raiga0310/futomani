@@ -1,6 +1,6 @@
 {
   "status": "Unsupported",
-  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: integer parameter `a` has no declared domain",
+  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: could not determine the domain of integer parameter `a`: no precondition guard bounds it",
   "metadata": {
     "function_name": "f",
     "signature": null,

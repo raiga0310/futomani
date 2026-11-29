@@ -1,12 +1,27 @@
 Target: is_zero
 Signature: fn is_zero(n: i32) -> bool
-Requested candidate class C_k: Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
-Maximum nodes: 7
-Arity: 1; input domain: all 4 domain assignments
-Exploration: skipped (candidate cap: 100000)
+Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
+Maximum nodes: 7; arity: 1
+Input domain: all 4 domain assignments
+Precondition domains: n in 0..=3
+Exploration: 3034 expressions visited (cap: 100000, truncated: false)
+Guarantee scope: C_k at the stated node bound
 
-Unsupported: tests/fixtures/bounded-out-of-domain/tests.rs: Unsupported: test input 4 for parameter `n` is outside its declared domain 0..=3
+A. Test Soundness: Violated
+  Some tests assert behavior outside the function's precondition domain; the function makes no promise there.
+  Duplicate test cases ignored: 0
+  Outside the precondition domain: (4)
 
-Verified: none
-Not verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
-Guarantee scope: Candidate guarantees are relative to C_k and to the declared integer domains. Sufficiency means the tests determine a unique behavior over the declared input domain within C_k; behavior outside a declared domain is unconstrained, and a predicate that holds on a whole declared domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+B. Test Sufficiency: Violated
+  Witness: true → true
+  Witness: (n == 0) → false
+  Distinguishing input: (1)
+  Suggested additional test:
+  assert_eq!(is_zero(1), /* expected: your call */);
+  You decide the expected value because there is no specification.
+
+C. Implementation–Test Conformance: Satisfied
+
+Verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
+Not verified: none
+Guarantee scope: Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

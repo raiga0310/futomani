@@ -21,13 +21,14 @@ pub enum Ty {
         /// Unit variant names in declaration order.
         variants: Vec<String>,
     },
-    /// An integer type restricted to a declared domain.
+    /// An integer type restricted to the domain its precondition
+    /// guard states.
     Int {
         /// The Rust integer type name, such as `i32`.
         name: String,
-        /// Smallest value in the declared domain.
+        /// Smallest value in the domain.
         min: i64,
-        /// Largest value in the declared domain.
+        /// Largest value in the domain.
         max: i64,
     },
 }
@@ -109,7 +110,7 @@ pub enum Value {
     /// name is part of the value, so variants of different enums never
     /// compare equal.
     Variant(String),
-    /// An integer argument within its parameter's declared domain.
+    /// An integer argument within its parameter's domain.
     Int(i64),
 }
 
@@ -145,6 +146,7 @@ pub struct Signature {
     pub(crate) name: String,
     pub(crate) params: Vec<String>,
     pub(crate) param_types: Vec<Ty>,
+    pub(crate) precondition: Option<Expr>,
 }
 
 impl Signature {
@@ -179,7 +181,15 @@ impl Signature {
         format!("fn {}({params}) -> bool", self.name())
     }
 
-    /// Returns the number of Boolean arguments, which determines the input domain.
+    /// Returns the precondition read from the body's leading assert
+    /// guards, when one was present. The analysis domain is the set of
+    /// inputs satisfying it.
+    #[must_use]
+    pub fn precondition(&self) -> Option<&Expr> {
+        self.precondition.as_ref()
+    }
+
+    /// Returns the number of arguments, which determines the input domain.
     #[must_use]
     pub fn arity(&self) -> usize {
         self.params.len()

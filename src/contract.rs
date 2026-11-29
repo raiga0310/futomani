@@ -10,7 +10,7 @@ use crate::ir::Value;
 pub type TestSuite = Vec<TestCase>;
 
 /// One required output at a particular input assignment.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestCase {
     /// Argument values in target signature order.
     pub inputs: Vec<Value>,

@@ -246,7 +246,6 @@ pub struct ParsedImplementation {
 pub fn parse_implementation(
     source: &str,
     target: &str,
-    domains: &[(String, i64, i64)],
 ) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
     let enums = file_enums(&file)?;
@@ -259,18 +258,26 @@ pub fn parse_implementation(
             "expected exactly one definition of `{target}`"
         )));
     };
-    let signature = lower_signature(function, &enums, domains)?;
-    for (name, _, _) in domains {
-        let consumed = signature
-            .params()
-            .iter()
-            .zip(signature.param_types())
-            .any(|(param, ty)| param == name && matches!(ty, Ty::Int { .. }));
-        if !consumed {
-            return Err(unsupported(format!(
-                "domain declared for `{name}`, which is not an integer parameter of `{target}`"
-            )));
+    // Integer domains come from the body's precondition guards: the
+    // guards are read first, and the domains they determine are what
+    // the signature is built with. There is no other source.
+    let (guards, _) = split_guards(function)?;
+    let mut bool_atoms: Vec<RustExpr> = Vec::new();
+    let mut guard_domains: Vec<(String, i64, i64)> = Vec::new();
+    if !guards.is_empty() {
+        let int_params = int_params_of(function);
+        let outcome = analyze_guards(&guards, &int_params)?;
+        bool_atoms = outcome.bool_atoms;
+        guard_domains = outcome.domains;
+    }
+    let mut signature = lower_signature(function, &enums, &guard_domains)?;
+    if let Some((first, rest)) = bool_atoms.split_first() {
+        let mut precondition = parse_expr(first, &signature)?;
+        for atom in rest {
+            let lowered = parse_expr(atom, &signature)?;
+            precondition = Expr::And(Box::new(precondition), Box::new(lowered));
         }
+        signature.precondition = Some(precondition);
     }
     let body = lower_body(function, &signature);
     Ok(ParsedImplementation { signature, body })
@@ -371,7 +378,10 @@ fn lower_signature(
 }
 
 fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
-    let [Stmt::Expr(expression, None)] = function.block.stmts.as_slice() else {
+    // Leading precondition guards are not part of the tail expression:
+    // on every input in the domain they hold by construction.
+    let (_, rest) = split_guards(function)?;
+    let [Stmt::Expr(expression, None)] = rest else {
         return Err(unsupported(
             "expected a single tail expression in the function body",
         ));
@@ -449,6 +459,7 @@ fn parse_signature(
         name: signature.ident.to_string(),
         params,
         param_types,
+        precondition: None,
     })
 }
 
@@ -469,7 +480,8 @@ fn int_type_range(name: &str) -> Option<(i64, i64)> {
 
 /// Maps a source type to its descriptor, for the types the allowlist
 /// accepts today: `bool`, `Option<bool>`, an enum declared in the same
-/// file, and an integer type with a declared domain for this parameter.
+/// file, and an integer type whose domain a precondition guard
+/// in the function body determines for this parameter.
 fn parse_type(
     ty: &Type,
     param: &str,
@@ -524,12 +536,12 @@ fn parse_type(
     if let Some((type_min, type_max)) = int_type_range(&name) {
         let Some(&(_, min, max)) = domains.iter().find(|(declared, _, _)| declared == param) else {
             return Err(unsupported(format!(
-                "integer parameter `{param}` has no declared domain"
+                "could not determine the domain of integer parameter `{param}`: no precondition guard bounds it"
             )));
         };
         if min > max || min < type_min || max > type_max {
             return Err(unsupported(format!(
-                "declared domain {min}..={max} for parameter `{param}` is outside the range of {name}"
+                "precondition domain {min}..={max} for parameter `{param}` is outside the range of {name}"
             )));
         }
         return Ok(Ty::Int { name, min, max });
@@ -664,6 +676,356 @@ fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i64> {
             int_literal(&unary.expr, ty)?.checked_neg()
         }
         _ => None,
+    }
+}
+
+/// An integer parameter of the target function, identified from the
+/// signature at the syntax level, before any domain is known.
+struct IntParam {
+    name: String,
+    type_min: i64,
+    type_max: i64,
+}
+
+/// Finds the target signature's integer parameters at the syntax level.
+fn int_params_of(function: &ItemFn) -> Vec<IntParam> {
+    let mut params = Vec::new();
+    for arg in &function.sig.inputs {
+        let FnArg::Typed(arg) = arg else { continue };
+        let Pat::Ident(pattern) = arg.pat.as_ref() else {
+            continue;
+        };
+        let Type::Path(path) = arg.ty.as_ref() else {
+            continue;
+        };
+        if path.qself.is_some() || path.path.segments.len() != 1 {
+            continue;
+        }
+        let Some(segment) = path.path.segments.last() else {
+            continue;
+        };
+        if !matches!(segment.arguments, syn::PathArguments::None) {
+            continue;
+        }
+        let type_name = segment.ident.to_string();
+        let Some((type_min, type_max)) = int_type_range(&type_name) else {
+            continue;
+        };
+        params.push(IntParam {
+            name: pattern.ident.to_string(),
+            type_min,
+            type_max,
+        });
+    }
+    params
+}
+
+/// Splits a body into its leading precondition guards and the remaining
+/// statements. A guard is an `assert!` or `debug_assert!` statement;
+/// its condition is the macro's first argument (a message may follow).
+fn split_guards(function: &ItemFn) -> Result<(Vec<RustExpr>, &[Stmt]), FrontendError> {
+    let mut guards = Vec::new();
+    let mut rest = function.block.stmts.as_slice();
+    while let Some((stmt, tail)) = rest.split_first() {
+        let Stmt::Macro(statement) = stmt else { break };
+        if !statement.attrs.is_empty() {
+            break;
+        }
+        let mac = &statement.mac;
+        if !(mac.path.is_ident("assert") || mac.path.is_ident("debug_assert")) {
+            break;
+        }
+        let args = Punctuated::<RustExpr, Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+            .map_err(|_| {
+                unsupported("could not read a precondition assert in the function body")
+            })?;
+        let Some(condition) = args.into_iter().next() else {
+            return Err(unsupported(
+                "empty precondition assert in the function body",
+            ));
+        };
+        guards.push(condition);
+        rest = tail;
+    }
+    Ok((guards, rest))
+}
+
+/// Bounds for one integer parameter, accumulated in `i128` so the
+/// `bound + 1` adjustments for strict comparisons cannot overflow.
+#[derive(Default)]
+struct Bounds {
+    min: Option<i128>,
+    max: Option<i128>,
+    mentioned: bool,
+}
+
+/// What guard analysis extracted: completed integer domains, and the
+/// remaining condition atoms to lower as the Boolean precondition.
+struct GuardOutcome {
+    domains: Vec<(String, i64, i64)>,
+    bool_atoms: Vec<RustExpr>,
+}
+
+/// Reads precondition guards into integer domains plus Boolean atoms.
+///
+/// Integer atoms (comparisons and range containment against literals)
+/// may only appear inside `&&` conjunctions. An atom that mentions an
+/// integer parameter without matching that grammar is an error: the
+/// precondition cannot be read honestly, so nothing is guessed.
+fn analyze_guards(
+    guards: &[RustExpr],
+    int_params: &[IntParam],
+) -> Result<GuardOutcome, FrontendError> {
+    let mut bounds: Vec<Bounds> = int_params.iter().map(|_| Bounds::default()).collect();
+    let mut bool_atoms = Vec::new();
+    for guard in guards {
+        let mut atoms = Vec::new();
+        split_conjunction(guard, &mut atoms);
+        for atom in atoms {
+            if !int_atom(&atom, int_params, &mut bounds)? {
+                bool_atoms.push(atom);
+            }
+        }
+    }
+    let mut domains = Vec::new();
+    for (param, collected) in int_params.iter().zip(&bounds) {
+        if !collected.mentioned {
+            continue;
+        }
+        let (Some(min), Some(max)) = (collected.min, collected.max) else {
+            return Err(unsupported(format!(
+                "could not determine the domain of `{}` from its precondition: only one side is bounded",
+                param.name
+            )));
+        };
+        let min = min.max(i128::from(param.type_min));
+        let max = max.min(i128::from(param.type_max));
+        if min > max {
+            return Err(unsupported(format!(
+                "the precondition of `{}` admits no values",
+                param.name
+            )));
+        }
+        // Both sides were clamped into the type's own range, which
+        // fits in i64 by construction of the supported integer types.
+        let (Ok(min), Ok(max)) = (i64::try_from(min), i64::try_from(max)) else {
+            return Err(unsupported(format!(
+                "the precondition domain of `{}` does not fit in i64",
+                param.name
+            )));
+        };
+        domains.push((param.name.clone(), min, max));
+    }
+    Ok(GuardOutcome {
+        domains,
+        bool_atoms,
+    })
+}
+
+/// Splits a guard condition into its top-level `&&` conjuncts.
+fn split_conjunction(expr: &RustExpr, atoms: &mut Vec<RustExpr>) {
+    match expr {
+        RustExpr::Paren(paren) => split_conjunction(&paren.expr, atoms),
+        RustExpr::Group(group) => split_conjunction(&group.expr, atoms),
+        RustExpr::Binary(binary) if matches!(binary.op, BinOp::And(_)) => {
+            split_conjunction(&binary.left, atoms);
+            split_conjunction(&binary.right, atoms);
+        }
+        _ => atoms.push(expr.clone()),
+    }
+}
+
+/// Consumes one atom as an integer bound, returning whether it was
+/// one. `!=` against a literal is not a bound; it stays a Boolean atom
+/// (a point predicate the precondition filter evaluates per row).
+fn int_atom(
+    atom: &RustExpr,
+    int_params: &[IntParam],
+    bounds: &mut [Bounds],
+) -> Result<bool, FrontendError> {
+    if let RustExpr::MethodCall(call) = atom {
+        if call.method == "contains" && call.args.len() == 1 {
+            if let Some((lo, hi)) = range_bounds(&call.receiver) {
+                if let Some(index) = call
+                    .args
+                    .first()
+                    .and_then(|arg| param_index(arg, int_params))
+                {
+                    let Some(entry) = bounds.get_mut(index) else {
+                        return Ok(false);
+                    };
+                    entry.mentioned = true;
+                    if let Some(lo) = lo {
+                        entry.min = Some(entry.min.map_or(lo, |held| held.max(lo)));
+                    }
+                    if let Some(hi) = hi {
+                        entry.max = Some(entry.max.map_or(hi, |held| held.min(hi)));
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let RustExpr::Binary(binary) = atom {
+        if matches!(
+            binary.op,
+            BinOp::Ge(_) | BinOp::Gt(_) | BinOp::Le(_) | BinOp::Lt(_) | BinOp::Eq(_)
+        ) {
+            if let (Some(index), Some(value)) = (
+                param_index(&binary.left, int_params),
+                guard_literal(&binary.right),
+            ) {
+                if let Some(entry) = bounds.get_mut(index) {
+                    apply_comparison(entry, &binary.op, value, false);
+                }
+                return Ok(true);
+            }
+            if let (Some(value), Some(index)) = (
+                guard_literal(&binary.left),
+                param_index(&binary.right, int_params),
+            ) {
+                if let Some(entry) = bounds.get_mut(index) {
+                    apply_comparison(entry, &binary.op, value, true);
+                }
+                return Ok(true);
+            }
+        }
+        if matches!(binary.op, BinOp::Ne(_)) {
+            // A point exclusion, not a bound: leave it to the Boolean
+            // precondition, which is evaluated per domain row.
+            return Ok(false);
+        }
+    }
+    if let Some(param) = int_params
+        .iter()
+        .find(|param| mentions_ident(atom, &param.name))
+    {
+        return Err(unsupported(format!(
+            "could not read the precondition for parameter `{}`: only comparisons and range containment can bound an integer parameter",
+            param.name
+        )));
+    }
+    Ok(false)
+}
+
+/// Applies one comparison to a parameter's bounds. `flipped` records
+/// that the literal was written on the left of the operator.
+fn apply_comparison(entry: &mut Bounds, op: &BinOp, value: i128, flipped: bool) {
+    entry.mentioned = true;
+    let (min, max) = match (op, flipped) {
+        (BinOp::Ge(_), false) | (BinOp::Le(_), true) => (Some(value), None),
+        (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => (Some(value.saturating_add(1)), None),
+        (BinOp::Le(_), false) | (BinOp::Ge(_), true) => (None, Some(value)),
+        (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => (None, Some(value.saturating_sub(1))),
+        (BinOp::Eq(_), _) => (Some(value), Some(value)),
+        _ => (None, None),
+    };
+    if let Some(min) = min {
+        entry.min = Some(entry.min.map_or(min, |held| held.max(min)));
+    }
+    if let Some(max) = max {
+        entry.max = Some(entry.max.map_or(max, |held| held.min(max)));
+    }
+}
+
+/// Reads the bounds of a range expression with integer literal ends.
+/// A missing end leaves that side open.
+fn range_bounds(expr: &RustExpr) -> Option<(Option<i128>, Option<i128>)> {
+    let expr = match expr {
+        RustExpr::Paren(paren) => &paren.expr,
+        other => other,
+    };
+    let RustExpr::Range(range) = expr else {
+        return None;
+    };
+    let lo = match &range.start {
+        None => None,
+        Some(start) => Some(guard_literal(start)?),
+    };
+    let hi = match (&range.end, range.limits) {
+        (None, _) => None,
+        (Some(end), syn::RangeLimits::Closed(_)) => Some(guard_literal(end)?),
+        (Some(end), syn::RangeLimits::HalfOpen(_)) => Some(guard_literal(end)?.saturating_sub(1)),
+    };
+    Some((lo, hi))
+}
+
+/// Resolves an expression that is just an integer parameter's name,
+/// optionally behind a reference or parentheses, to its index.
+fn param_index(expr: &RustExpr, int_params: &[IntParam]) -> Option<usize> {
+    let expr = match expr {
+        RustExpr::Reference(reference) => &reference.expr,
+        RustExpr::Paren(paren) => &paren.expr,
+        other => other,
+    };
+    let RustExpr::Path(path) = expr else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let name = path.path.segments.last()?.ident.to_string();
+    int_params.iter().position(|param| param.name == name)
+}
+
+/// Reads an integer literal in a guard, optionally negated. A suffix
+/// naming any supported integer type is accepted.
+fn guard_literal(expr: &RustExpr) -> Option<i128> {
+    match expr {
+        RustExpr::Lit(lit) if lit.attrs.is_empty() => {
+            let Lit::Int(value) = &lit.lit else {
+                return None;
+            };
+            let suffix = value.suffix();
+            if !suffix.is_empty() && int_type_range(suffix).is_none() {
+                return None;
+            }
+            value.base10_parse().ok()
+        }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
+            guard_literal(&unary.expr).and_then(i128::checked_neg)
+        }
+        RustExpr::Paren(paren) => guard_literal(&paren.expr),
+        _ => None,
+    }
+}
+
+/// Whether an expression mentions the given identifier anywhere in
+/// the shapes a guard atom can take.
+fn mentions_ident(expr: &RustExpr, name: &str) -> bool {
+    match expr {
+        RustExpr::Path(path) => path
+            .path
+            .segments
+            .iter()
+            .any(|segment| segment.ident == name),
+        RustExpr::Binary(binary) => {
+            mentions_ident(&binary.left, name) || mentions_ident(&binary.right, name)
+        }
+        RustExpr::Unary(unary) => mentions_ident(&unary.expr, name),
+        RustExpr::Paren(paren) => mentions_ident(&paren.expr, name),
+        RustExpr::Group(group) => mentions_ident(&group.expr, name),
+        RustExpr::Reference(reference) => mentions_ident(&reference.expr, name),
+        RustExpr::MethodCall(call) => {
+            mentions_ident(&call.receiver, name)
+                || call.args.iter().any(|arg| mentions_ident(arg, name))
+        }
+        RustExpr::Call(call) => {
+            mentions_ident(&call.func, name)
+                || call.args.iter().any(|arg| mentions_ident(arg, name))
+        }
+        RustExpr::Range(range) => {
+            range
+                .start
+                .as_deref()
+                .is_some_and(|end| mentions_ident(end, name))
+                || range
+                    .end
+                    .as_deref()
+                    .is_some_and(|end| mentions_ident(end, name))
+        }
+        _ => false,
     }
 }
 
@@ -817,21 +1179,17 @@ fn parse_assertion(assertion: &Macro, target: &Signature) -> Result<TestCase, Fr
             }),
             Ty::Enum { name, .. } => enum_literal(argument, ty)
                 .ok_or_else(|| unsupported(format!("expected a variant of enum `{name}`"))),
-            Ty::Int { min, max, .. } => {
+            Ty::Int { .. } => {
+                // Revised D8: an out-of-domain test input does not
+                // reject the whole run here. The analyzer partitions
+                // tests by the precondition domain and reports these
+                // under soundness instead.
                 let value = int_literal(argument, ty).ok_or_else(|| {
                     unsupported(format!(
                         "expected an integer literal for parameter `{param}`"
                     ))
                 })?;
-                // A test outside the declared domain rejects the whole
-                // run: silently dropping it would falsify soundness.
-                if (*min..=*max).contains(&value) {
-                    Ok(Value::Int(value))
-                } else {
-                    Err(unsupported(format!(
-                        "test input {value} for parameter `{param}` is outside its declared domain {min}..={max}"
-                    )))
-                }
+                Ok(Value::Int(value))
             }
         })
         .collect::<Result<_, _>>()?;

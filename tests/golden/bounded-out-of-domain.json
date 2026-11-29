@@ -1,11 +1,54 @@
 {
-  "status": "Unsupported",
-  "reason": "tests/fixtures/bounded-out-of-domain/tests.rs: Unsupported: test input 4 for parameter `n` is outside its declared domain 0..=3",
+  "soundness": {
+    "status": "Violated",
+    "reason": "Some tests assert behavior outside the function's precondition domain; the function makes no promise there.",
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": [],
+      "outside_domain": [
+        [
+          4
+        ]
+      ]
+    }
+  },
+  "sufficiency": {
+    "status": "Violated",
+    "reason": null,
+    "evidence": {
+      "ambiguous": {
+        "witnesses": [
+          "true",
+          "(n == 0)"
+        ],
+        "inputs": [
+          1
+        ],
+        "outputs": [
+          true,
+          false
+        ],
+        "expected_value_guidance": "You decide the expected value because there is no specification."
+      }
+    }
+  },
+  "implementation_conformance": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
+  },
   "metadata": {
     "function_name": "is_zero",
     "signature": "fn is_zero(n: i32) -> bool",
     "parameters": [
       "n"
+    ],
+    "domains": [
+      {
+        "parameter": "n",
+        "min": 0,
+        "max": 3
+      }
     ],
     "candidate_class": {
       "grammar": "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses",
@@ -14,14 +57,14 @@
     },
     "input_domain_size": 4,
     "max_candidates": 100000,
-    "generated_count": 0,
-    "truncated": null,
-    "verified": [],
-    "not_verified": [
+    "generated_count": 3034,
+    "truncated": false,
+    "verified": [
       "Test Soundness",
       "Test Sufficiency",
       "Implementation–Test Conformance"
     ],
-    "guarantee_scope": "Candidate guarantees are relative to C_k and to the declared integer domains. Sufficiency means the tests determine a unique behavior over the declared input domain within C_k; behavior outside a declared domain is unconstrained, and a predicate that holds on a whole declared domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+    "not_verified": [],
+    "guarantee_scope": "Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
   }
 }

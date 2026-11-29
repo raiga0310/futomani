@@ -2,8 +2,9 @@
 
 contract-lens diagnoses tests for a small Rust function using its signature
 and a bounded class of candidate expressions. Parameters may be `bool`,
-`Option<bool>`, an enum declared in the same file, or an integer type with
-a declared domain; the return type is `bool`. The absence of a specification
+`Option<bool>`, an enum declared in the same file, or an integer type whose
+domain is stated by a precondition guard in the function body; the return
+type is `bool`. The absence of a specification
 is intentional. Tests are the only statement of intended behavior, and the
 tool measures what those tests require and distinguish. The implementation
 body is evaluated separately against the tests.
@@ -71,14 +72,15 @@ file. Its three tests cover the whole domain, so sufficiency is
 cargo run -- analyze \
   --implementation examples/bounded/implementation.rs \
   --tests examples/bounded/tests.rs \
-  --function is_zero --domain n=0..=3
+  --function is_zero
 ```
 
-The `is_zero` example takes an `i32` parameter whose domain is declared
-with `--domain`. Its four tests cover the declared domain, so sufficiency
-is **Satisfied** with the representative `(n == 0)`. A test naming a value
-outside the declared domain makes the whole run **Unsupported** rather
-than being silently dropped.
+The `is_zero` example takes an `i32` parameter whose domain is stated by a
+precondition guard in its body, `assert!((0..=3).contains(&n))`. Its four
+tests cover that domain, so sufficiency is **Satisfied** with the
+representative `(n == 0)`. A test naming a value outside the domain is
+reported as a soundness violation rather than being silently dropped, and
+the remaining checks proceed on the in-domain tests.
 
 `--max-nodes` defaults to 7. `--max-candidates` defaults to 100,000 and caps
 the number of expressions visited before truth-table deduplication.
@@ -103,11 +105,17 @@ literal, and the equality itself). Signatures whose parameters are all
 
 The frontend accepts plain functions with one to four named parameters of
 type `bool`, `Option<bool>`, an enum declared in the implementation file,
-or an integer type (`i8`–`i64`, `isize`, `u8`–`u32`) with a domain declared
-as `--domain NAME=MIN..=MAX`, and a `bool` return type, with at most 64
-input assignments in total. An enum declaration must be plain: no
-attributes, visibility, generics, or discriminants, and one to eight unit
-variants. A declared domain must fit inside the integer type's own range.
+or an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), and a `bool` return
+type, with at most 64 input assignments in total. An enum declaration must
+be plain: no attributes, visibility, generics, or discriminants, and one
+to eight unit variants. An integer parameter's domain is read from the
+function's own precondition: the `assert!` and `debug_assert!` statements
+at the head of the body, whose conditions may bound parameters with
+comparisons and range containment joined by `&&`. The domain is the set of
+inputs satisfying the precondition, intersected with each type's own
+range. An integer parameter no guard bounds, or a guard whose shape the
+frontend cannot read, makes the run **Unsupported** with the reason
+stated; nothing is inferred from the tests instead.
 Conformance evaluates a single tail expression in that grammar, plus `==`
 and `!=` between a non-Boolean parameter and a literal of its domain.
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,

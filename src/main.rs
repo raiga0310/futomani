@@ -42,10 +42,6 @@ struct AnalyzeArgs {
     max_nodes: usize,
     #[arg(long, default_value_t = 100_000)]
     max_candidates: usize,
-    /// Declare an integer parameter's domain as NAME=MIN..=MAX.
-    /// Repeat for each integer parameter.
-    #[arg(long)]
-    domain: Vec<String>,
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
     /// Control ANSI styling for text reports.
@@ -89,36 +85,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// Parses one `--domain NAME=MIN..=MAX` declaration.
-fn parse_domain(declaration: &str) -> Result<(String, i64, i64), Box<dyn Error>> {
-    let invalid = || format!("invalid --domain `{declaration}`; expected NAME=MIN..=MAX");
-    let (name, range) = declaration.split_once('=').ok_or_else(invalid)?;
-    let (min, max) = range.split_once("..=").ok_or_else(invalid)?;
-    if name.is_empty() {
-        return Err(invalid().into());
-    }
-    Ok((
-        name.to_owned(),
-        min.parse().map_err(|_| invalid())?,
-        max.parse().map_err(|_| invalid())?,
-    ))
-}
-
 fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     let read = |path: &PathBuf| {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
     };
     let implementation_source = read(&args.implementation)?;
     let tests_source = read(&args.tests)?;
-    let mut domains: Vec<(String, i64, i64)> = Vec::new();
-    for declaration in &args.domain {
-        let domain = parse_domain(declaration)?;
-        if domains.iter().any(|(name, _, _)| *name == domain.0) {
-            return Err(format!("duplicate --domain for `{}`", domain.0).into());
-        }
-        domains.push(domain);
-    }
-    let implementation = parse_implementation(&implementation_source, &args.function, &domains);
+    let implementation = parse_implementation(&implementation_source, &args.function);
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
 

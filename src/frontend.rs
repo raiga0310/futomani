@@ -10,7 +10,7 @@ use syn::{
 };
 
 use crate::contract::{TestCase, TestSuite};
-use crate::ir::{Expr, Function, Signature};
+use crate::ir::{Expr, Function, Signature, Ty};
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured
 /// overflowing the stack in syn at roughly 550–600 nested parentheses.
@@ -347,9 +347,13 @@ fn parse_signature(signature: &syn::Signature) -> Result<Signature, FrontendErro
         }
         params.push(name);
     }
+    // Every parameter passed the `is_bool` check above, so the Phase 0
+    // allowlist contributes only `Ty::Bool` descriptors.
+    let param_types = vec![Ty::Bool; params.len()];
     Ok(Signature {
         name: signature.ident.to_string(),
         params,
+        param_types,
     })
 }
 

@@ -2,11 +2,33 @@
 
 use serde::Serialize;
 
+/// A type that can appear in a supported signature.
+///
+/// Phase 0 of the type expansion only carries `Bool`; the frontend's
+/// allowlist decides which variants a signature may actually use, and
+/// it rejects everything else before a descriptor is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ty {
+    /// The Boolean type, the only type supported today.
+    Bool,
+}
+
+impl Ty {
+    /// Returns the Rust source name of this type, as written in a signature.
+    #[must_use]
+    pub fn rust_source(&self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+        }
+    }
+}
+
 /// A parsed Boolean signature with one to four distinct named parameters.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Signature {
     pub(crate) name: String,
     pub(crate) params: Vec<String>,
+    pub(crate) param_types: Vec<Ty>,
 }
 
 impl Signature {
@@ -22,13 +44,20 @@ impl Signature {
         &self.params
     }
 
+    /// Returns parameter types in declaration order, parallel to [`Signature::params`].
+    #[must_use]
+    pub fn param_types(&self) -> &[Ty] {
+        &self.param_types
+    }
+
     /// Renders a Rust function header for use in diagnostic witnesses.
     #[must_use]
     pub fn rust_source(&self) -> String {
         let params = self
             .params()
             .iter()
-            .map(|name| format!("{name}: bool"))
+            .zip(self.param_types())
+            .map(|(name, ty)| format!("{name}: {}", ty.rust_source()))
             .collect::<Vec<_>>()
             .join(", ");
         format!("fn {}({params}) -> bool", self.name())

@@ -91,41 +91,58 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     };
     let implementation_source = read(&args.implementation)?;
     let tests_source = read(&args.tests)?;
-    let implementation = parse_implementation(&implementation_source, &args.function);
+    let mut implementation = parse_implementation(&implementation_source, &args.function);
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
 
-    let (signature, reason) = match &implementation {
+    let (signature, reason) = match &mut implementation {
         Ok(implementation) => {
-            let signature = &implementation.signature;
-            match parse_tests(&tests_source, signature) {
+            match parse_tests(&tests_source, &implementation.signature) {
                 Ok(tests) => {
-                    // The all-Boolean generator is frozen; signatures
-                    // with a typed parameter use the typed generator.
-                    let space = if signature
-                        .param_types()
-                        .iter()
-                        .all(|ty| matches!(ty, Ty::Bool))
-                    {
-                        generate(signature.arity(), args.max_nodes, args.max_candidates)
-                    } else {
-                        generate_typed(signature.param_types(), args.max_nodes, args.max_candidates)
-                    };
-                    let body = implementation.body.as_ref().map_err(ToString::to_string);
-                    let analysis = analyze(
-                        signature,
-                        body.as_ref().map_err(String::as_str).copied(),
-                        &tests,
-                        &space,
-                    );
-                    match args.format {
-                        Format::Text => report::write_styled_text(&mut out, &analysis, style)?,
-                        Format::Json => report::write_json(&mut out, &analysis)?,
+                    // Test literals complete any inferred domains
+                    // before candidates are generated over them.
+                    match implementation.finalize_domains(&tests) {
+                        Ok(()) => {
+                            let signature = &implementation.signature;
+                            // The all-Boolean generator is frozen;
+                            // signatures with a typed parameter use
+                            // the typed generator.
+                            let space = if signature
+                                .param_types()
+                                .iter()
+                                .all(|ty| matches!(ty, Ty::Bool))
+                            {
+                                generate(signature.arity(), args.max_nodes, args.max_candidates)
+                            } else {
+                                generate_typed(
+                                    signature.param_types(),
+                                    args.max_nodes,
+                                    args.max_candidates,
+                                )
+                            };
+                            let body = implementation.body.as_ref().map_err(ToString::to_string);
+                            let analysis = analyze(
+                                signature,
+                                body.as_ref().map_err(String::as_str).copied(),
+                                &tests,
+                                &space,
+                            );
+                            match args.format {
+                                Format::Text => {
+                                    report::write_styled_text(&mut out, &analysis, style)?;
+                                }
+                                Format::Json => report::write_json(&mut out, &analysis)?,
+                            }
+                            return Ok(());
+                        }
+                        Err(error) => (
+                            Some(&implementation.signature),
+                            format!("{}: {error}", args.tests.display()),
+                        ),
                     }
-                    return Ok(());
                 }
                 Err(error) => (
-                    Some(signature),
+                    Some(&implementation.signature),
                     format!("{}: {error}", args.tests.display()),
                 ),
             }

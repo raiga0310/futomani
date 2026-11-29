@@ -5,7 +5,7 @@ Maximum nodes: 7
 Arity and input domain: unavailable
 Exploration: skipped (candidate cap: 100000)
 
-Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: could not determine the domain of integer parameter `a`: no precondition guard bounds it
+Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool, Option<bool>, declared enum, or integer parameter
 
 Verified: none
 Not verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance

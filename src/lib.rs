@@ -2,7 +2,9 @@
 //!
 //! Parameters may be `bool`, `Option<bool>`, an enum declared in the
 //! same file, or an integer type whose domain is stated by a
-//! precondition guard in the function body; the return type is `bool`.
+//! precondition guard in the function body or inferred from the
+//! literals the tests and the body compare against it; the return
+//! type is `bool`.
 //! Soundness asks whether a candidate in `C_k` passes the tests. Sufficiency asks whether the
 //! passing candidates determine one behavior over the input domain within `C_k`. The conformance
 //! check evaluates the implementation on the test inputs. Tests are the only source of expected

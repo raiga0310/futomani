@@ -1,0 +1,68 @@
+{
+  "soundness": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "duplicate_count": 0,
+      "contradictions": []
+    }
+  },
+  "sufficiency": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "unique": {
+        "body": "((age == 13) || (age == 19))",
+        "truth_table": [
+          false,
+          false,
+          true,
+          true,
+          false
+        ]
+      }
+    }
+  },
+  "implementation_conformance": {
+    "status": "Unsupported",
+    "reason": "Unsupported: only && and || are supported binary operators",
+    "evidence": null
+  },
+  "metadata": {
+    "function_name": "is_teen",
+    "signature": "fn is_teen(age: u32) -> bool",
+    "parameters": [
+      "age"
+    ],
+    "inferred_domains": [
+      {
+        "parameter": "age",
+        "points": [
+          10,
+          11,
+          13,
+          19,
+          20
+        ],
+        "representative": 11
+      }
+    ],
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 1
+    },
+    "input_domain_size": 5,
+    "max_candidates": 100000,
+    "generated_count": 3233,
+    "truncated": false,
+    "verified": [
+      "Test Soundness",
+      "Test Sufficiency"
+    ],
+    "not_verified": [
+      "Implementation–Test Conformance"
+    ],
+    "guarantee_scope": "Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred point sets. An inferred point set holds the literals the tests and the body compare against the parameter, plus one representative value; within C_k a value equal to no literal is indistinguishable from the representative, so sufficiency over an inferred set speaks about those points, not about a span the code never stated. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

@@ -66,7 +66,6 @@ fn rejects_unsupported_functions() {
     for source in [
         "fn f(a: bool) -> bool { a + a }",
         "fn f(a: bool) -> bool { let b = a; b }",
-        "fn f(a: u32) -> bool { true }",
         "fn f(a: bool) -> bool { g(a) }",
         "fn f(a: bool) -> bool { a.clone() }",
         "fn f(a: bool) -> bool { loop {} }",

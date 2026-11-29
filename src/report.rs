@@ -396,6 +396,33 @@ fn write_analysis_header(
             style.metadata("Precondition domains:", format_args!(" {domains}"))
         )?;
     }
+    if !meta.inferred_domains.is_empty() {
+        let domains = meta
+            .inferred_domains
+            .iter()
+            .map(|domain| {
+                let points = domain
+                    .points
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match domain.representative {
+                    Some(rep) => format!(
+                        "{} in {{{points}}} (representative {rep} stands for every value equal to no literal)",
+                        domain.parameter
+                    ),
+                    None => format!("{} in {{{points}}}", domain.parameter),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "{}",
+            style.metadata("Inferred domains:", format_args!(" {domains}"))
+        )?;
+    }
     writeln!(
         out,
         "{}",

@@ -97,6 +97,11 @@ const SCENARIOS: &[Scenario] = &[
         function: "is_zero",
         extra_args: &[],
     },
+    Scenario {
+        name: "inferred-basic",
+        function: "is_teen",
+        extra_args: &[],
+    },
 ];
 
 fn manifest_dir() -> &'static Path {

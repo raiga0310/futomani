@@ -9,7 +9,7 @@
 
 use contract_lens::{
     candidate::{generate, generate_typed},
-    ir::Ty,
+    ir::{IntDomain, Ty},
     semantics::{assignments, behavior},
 };
 
@@ -87,8 +87,7 @@ fn bounded_integer_space_covers_all_sixteen_behaviors() {
     let space = generate_typed(
         &[Ty::Int {
             name: "i32".to_owned(),
-            min: 0,
-            max: 3,
+            domain: IntDomain::Stated { min: 0, max: 3 },
         }],
         7,
         100_000,

@@ -5,16 +5,17 @@ use contract_lens::{
     candidate::{generate, generate_typed},
     contract::DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated},
     frontend::{FrontendError, parse_implementation, parse_tests},
-    ir::Value,
+    ir::{IntDomain, Ty, Value},
 };
 
 const ELIGIBLE: &str = include_str!("../examples/eligible/implementation.rs");
 const ELIGIBLE_TESTS: &str = include_str!("../examples/eligible/tests.rs");
 
 fn inspect(source: &str, target: &str, tests: &str, nodes: usize, cap: usize) -> Analysis {
-    let implementation = parse_implementation(source, target).unwrap();
+    let mut implementation = parse_implementation(source, target).unwrap();
+    let tests = parse_tests(tests, &implementation.signature).unwrap();
+    implementation.finalize_domains(&tests).unwrap();
     let signature = &implementation.signature;
-    let tests = parse_tests(tests, signature).unwrap();
     let space = generate(signature.arity(), nodes, cap);
     let body = implementation.body.as_ref().map_err(ToString::to_string);
     analyze(
@@ -351,9 +352,10 @@ fn enum_tests_must_name_a_declared_variant() {
 }
 
 fn inspect_bounded(source: &str, target: &str, tests: &str) -> Analysis {
-    let implementation = parse_implementation(source, target).unwrap();
+    let mut implementation = parse_implementation(source, target).unwrap();
+    let tests = parse_tests(tests, &implementation.signature).unwrap();
+    implementation.finalize_domains(&tests).unwrap();
     let signature = &implementation.signature;
-    let tests = parse_tests(tests, signature).unwrap();
     let space = generate_typed(signature.param_types(), 7, 100_000);
     let body = implementation.body.as_ref().map_err(ToString::to_string);
     analyze(
@@ -414,9 +416,20 @@ fn bounded_negative_domain_and_body_literal() {
 }
 
 #[test]
-fn integer_parameter_without_a_domain_is_unsupported() {
-    let result = parse_implementation("fn f(n: i32) -> bool { true }", "f");
-    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+fn integer_parameter_without_a_guard_gets_an_inferred_domain() {
+    // No guard and no literals anywhere: the inferred points are the
+    // type's two extremes, with no representative.
+    let implementation = parse_implementation("fn f(n: i32) -> bool { true }", "f").unwrap();
+    assert!(matches!(
+        &implementation.signature.param_types()[0],
+        Ty::Int {
+            domain: IntDomain::Inferred {
+                points,
+                representative: None
+            },
+            ..
+        } if *points == [i64::from(i32::MIN), i64::from(i32::MAX)]
+    ));
 }
 
 #[test]
@@ -434,9 +447,8 @@ fn guard_bounds_are_intersected_with_the_integer_type() {
     .unwrap();
     assert!(matches!(
         implementation.signature.param_types()[0],
-        contract_lens::ir::Ty::Int {
-            min: 100,
-            max: 127,
+        Ty::Int {
+            domain: IntDomain::Stated { min: 100, max: 127 },
             ..
         }
     ));
@@ -496,7 +508,10 @@ fn guard_alone_determines_the_integer_domain() {
     .unwrap();
     assert!(matches!(
         implementation.signature.param_types()[0],
-        contract_lens::ir::Ty::Int { min: 0, max: 3, .. }
+        Ty::Int {
+            domain: IntDomain::Stated { min: 0, max: 3 },
+            ..
+        }
     ));
     let signature = &implementation.signature;
     let tests = parse_tests(
@@ -535,7 +550,10 @@ fn comparison_guards_determine_the_integer_domain() {
     .unwrap();
     assert!(matches!(
         implementation.signature.param_types()[0],
-        contract_lens::ir::Ty::Int { min: 0, max: 3, .. }
+        Ty::Int {
+            domain: IntDomain::Stated { min: 0, max: 3 },
+            ..
+        }
     ));
 }
 
@@ -576,4 +594,159 @@ fn bool_precondition_filters_the_domain() {
         panic!("expected a unique representative");
     };
     assert_eq!(example.truth_table, [true, true, true]);
+}
+
+#[test]
+fn inferred_domain_before_finalize_uses_body_literals_only() {
+    // The body's comparisons contribute 13 and 20; the representative
+    // is the smallest interior gap, 14. Test literals join only when
+    // finalize_domains runs.
+    let implementation = parse_implementation(
+        "fn is_teen(age: u32) -> bool { age > 13 && age < 20 }",
+        "is_teen",
+    )
+    .unwrap();
+    assert!(matches!(
+        &implementation.signature.param_types()[0],
+        Ty::Int {
+            domain: IntDomain::Inferred {
+                points,
+                representative: Some(14)
+            },
+            ..
+        } if *points == [13, 14, 20]
+    ));
+}
+
+#[test]
+fn inferred_domain_merges_body_and_test_literals() {
+    let result = inspect_bounded(
+        "fn is_teen(age: u32) -> bool { age > 13 && age < 20 }",
+        "is_teen",
+        "#[test] fn cases() {
+            assert_eq!(is_teen(10), false);
+            assert_eq!(is_teen(13), true);
+            assert_eq!(is_teen(19), true);
+            assert_eq!(is_teen(20), false);
+        }",
+    );
+    assert_eq!(result.metadata.domains.len(), 0);
+    assert_eq!(result.metadata.inferred_domains.len(), 1);
+    let inferred = &result.metadata.inferred_domains[0];
+    assert_eq!(inferred.parameter, "age");
+    assert_eq!(inferred.points, [10, 11, 13, 19, 20]);
+    assert_eq!(inferred.representative, Some(11));
+    assert_eq!(result.metadata.input_domain_size, 5);
+    assert_eq!(result.soundness.status, Satisfied);
+    // Within C_7 the only passing behavior is the two-point one; the
+    // behavior that also accepts 11 needs eight nodes.
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
+        panic!("expected a unique representative");
+    };
+    assert_eq!(example.body, "((age == 13) || (age == 19))");
+    assert_eq!(example.truth_table, [false, false, true, true, false]);
+    // The body itself uses ordering comparisons, which conformance
+    // cannot lower; inference still used their literals.
+    assert_eq!(result.implementation_conformance.status, Unsupported);
+}
+
+#[test]
+fn representative_point_distinguishes_once_the_grammar_can_express_it() {
+    // At eight nodes the negated pair !(age == 10 || age == 20)
+    // becomes expressible, and it disagrees with the two-point
+    // behavior exactly at the representative point.
+    let mut implementation = parse_implementation(
+        "fn is_teen(age: u32) -> bool { age > 13 && age < 20 }",
+        "is_teen",
+    )
+    .unwrap();
+    let tests = parse_tests(
+        "#[test] fn cases() {
+            assert_eq!(is_teen(10), false);
+            assert_eq!(is_teen(13), true);
+            assert_eq!(is_teen(19), true);
+            assert_eq!(is_teen(20), false);
+        }",
+        &implementation.signature,
+    )
+    .unwrap();
+    implementation.finalize_domains(&tests).unwrap();
+    let signature = &implementation.signature;
+    let space = generate_typed(signature.param_types(), 8, 100_000);
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    let result = analyze(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &space,
+    );
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(ambiguity)) = result.sufficiency.evidence else {
+        panic!("expected two witnesses");
+    };
+    assert_eq!(ambiguity.inputs, [Value::Int(11)]);
+    assert_eq!(ambiguity.outputs, [false, true]);
+}
+
+#[test]
+fn inferred_domain_from_test_literals_only() {
+    // The body compares nothing; the tests' 5 and 9 are the whole
+    // literal set, and 6 is the representative between them.
+    let result = inspect_bounded(
+        "fn f(n: i32) -> bool { true }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(5), true);
+            assert_eq!(f(9), true);
+        }",
+    );
+    let inferred = &result.metadata.inferred_domains[0];
+    assert_eq!(inferred.points, [5, 6, 9]);
+    assert_eq!(inferred.representative, Some(6));
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(ambiguity)) = result.sufficiency.evidence else {
+        panic!("expected two witnesses");
+    };
+    assert_eq!(ambiguity.inputs, [Value::Int(6)]);
+}
+
+#[test]
+fn representative_falls_below_a_consecutive_literal_span() {
+    let result = inspect_bounded(
+        "fn f(n: i32) -> bool { n == 5 || n == 6 }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(5), true);
+            assert_eq!(f(6), true);
+        }",
+    );
+    let inferred = &result.metadata.inferred_domains[0];
+    assert_eq!(inferred.points, [4, 5, 6]);
+    assert_eq!(inferred.representative, Some(4));
+}
+
+#[test]
+fn stated_and_inferred_domains_coexist() {
+    let result = inspect_bounded(
+        "fn f(a: i32, b: i32) -> bool {
+            assert!((0..=3).contains(&a));
+            b == 7
+        }",
+        "f",
+        "#[test] fn cases() {
+            assert_eq!(f(0, 7), true);
+            assert_eq!(f(1, 8), false);
+        }",
+    );
+    assert_eq!(result.metadata.domains.len(), 1);
+    assert_eq!(result.metadata.domains[0].parameter, "a");
+    assert_eq!(result.metadata.inferred_domains.len(), 1);
+    let inferred = &result.metadata.inferred_domains[0];
+    assert_eq!(inferred.parameter, "b");
+    assert_eq!(inferred.points, [6, 7, 8]);
+    assert_eq!(inferred.representative, Some(6));
+    assert_eq!(result.metadata.input_domain_size, 12);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }

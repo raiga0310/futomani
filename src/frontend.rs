@@ -10,7 +10,7 @@ use syn::{
 };
 
 use crate::contract::{TestCase, TestSuite};
-use crate::ir::{Expr, Function, Signature, Ty, Value};
+use crate::ir::{Expr, Function, IntDomain, Signature, Ty, Value};
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured
 /// overflowing the stack in syn at roughly 550–600 nested parentheses.
@@ -234,6 +234,65 @@ pub struct ParsedImplementation {
     pub signature: Signature,
     /// Lowered expression or the reason the body is unsupported.
     pub body: Result<Expr, FrontendError>,
+    /// Integer literals the body compares against each parameter,
+    /// by parameter position: the seed material for inferred
+    /// domains, kept so `finalize_domains` can rebuild each point
+    /// set from the true literal union instead of from a
+    /// provisional set that may hold placeholder extremes.
+    pub(crate) body_literals: Vec<Vec<i64>>,
+}
+
+impl ParsedImplementation {
+    /// Completes the inferred integer domains with the literals the
+    /// tests use, re-picking each representative over the full
+    /// literal set. Domains stated by precondition guards are left
+    /// alone. Call this after [`parse_tests`] and before generating
+    /// candidates; without it, an inferred domain rests on the
+    /// body's literals only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrontendError::Unsupported`] when the completed
+    /// domains grow the input domain past the maximum of 64
+    /// assignments.
+    pub fn finalize_domains(&mut self, tests: &[TestCase]) -> Result<(), FrontendError> {
+        for (index, ty) in self.signature.param_types.iter_mut().enumerate() {
+            let Ty::Int {
+                name,
+                domain:
+                    IntDomain::Inferred {
+                        points,
+                        representative,
+                    },
+            } = ty
+            else {
+                continue;
+            };
+            let Some((type_min, type_max)) = int_type_range(name) else {
+                continue;
+            };
+            let mut literals: Vec<i64> = self.body_literals.get(index).cloned().unwrap_or_default();
+            for test in tests {
+                if let Some(Value::Int(value)) = test.inputs.get(index) {
+                    literals.push(*value);
+                }
+            }
+            let (completed, rep) = inferred_points(&literals, type_min, type_max);
+            *points = completed;
+            *representative = rep;
+        }
+        let domain_size = self
+            .signature
+            .param_types
+            .iter()
+            .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()));
+        if domain_size.is_none_or(|size| size > 64) {
+            return Err(unsupported(
+                "input domain exceeds the maximum of 64 assignments",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Extract the uniquely named target signature and attempt to lower its body.
@@ -270,7 +329,7 @@ pub fn parse_implementation(
         bool_atoms = outcome.bool_atoms;
         guard_domains = outcome.domains;
     }
-    let mut signature = lower_signature(function, &enums, &guard_domains)?;
+    let (mut signature, body_literals) = lower_signature(function, &enums, &guard_domains)?;
     if let Some((first, rest)) = bool_atoms.split_first() {
         let mut precondition = parse_expr(first, &signature)?;
         for atom in rest {
@@ -280,7 +339,11 @@ pub fn parse_implementation(
         signature.precondition = Some(precondition);
     }
     let body = lower_body(function, &signature);
-    Ok(ParsedImplementation { signature, body })
+    Ok(ParsedImplementation {
+        signature,
+        body,
+        body_literals,
+    })
 }
 
 fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
@@ -357,7 +420,7 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
-    let signature = lower_signature(function, &[], &[])?;
+    let (signature, _) = lower_signature(function, &[], &[])?;
     let body = lower_body(function, &signature)?;
     Ok(Function { signature, body })
 }
@@ -366,7 +429,7 @@ fn lower_signature(
     function: &ItemFn,
     enums: &[Ty],
     domains: &[(String, i64, i64)],
-) -> Result<Signature, FrontendError> {
+) -> Result<(Signature, Vec<Vec<i64>>), FrontendError> {
     check_function_declaration(function)?;
     if !function.attrs.is_empty() {
         return Err(unsupported(
@@ -374,7 +437,22 @@ fn lower_signature(
         ));
     }
 
-    parse_signature(&function.sig, enums, domains)
+    let literals: Vec<Vec<i64>> = function
+        .sig
+        .inputs
+        .iter()
+        .map(|arg| match arg {
+            FnArg::Typed(arg) => match arg.pat.as_ref() {
+                Pat::Ident(pattern) => {
+                    body_comparison_literals(function, &pattern.ident.to_string())
+                }
+                _ => Vec::new(),
+            },
+            FnArg::Receiver(_) => Vec::new(),
+        })
+        .collect();
+    let signature = parse_signature(&function.sig, enums, domains, &literals)?;
+    Ok((signature, literals))
 }
 
 fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
@@ -411,6 +489,7 @@ fn parse_signature(
     signature: &syn::Signature,
     enums: &[Ty],
     domains: &[(String, i64, i64)],
+    literals: &[Vec<i64>],
 ) -> Result<Signature, FrontendError> {
     if !(1..=4).contains(&signature.inputs.len()) {
         return Err(unsupported("expected one to four parameters"));
@@ -420,7 +499,7 @@ fn parse_signature(
     }
     let mut params = Vec::with_capacity(signature.inputs.len());
     let mut param_types = Vec::with_capacity(signature.inputs.len());
-    for arg in &signature.inputs {
+    for (index, arg) in signature.inputs.iter().enumerate() {
         let FnArg::Typed(arg) = arg else {
             return Err(unsupported("receiver parameters are unsupported"));
         };
@@ -443,7 +522,8 @@ fn parse_signature(
                 "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
             ));
         }
-        let ty = parse_type(&arg.ty, &name, enums, domains)?;
+        let param_literals: &[i64] = literals.get(index).map_or(&[], |values| values.as_slice());
+        let ty = parse_type(&arg.ty, &name, enums, domains, param_literals)?;
         params.push(name);
         param_types.push(ty);
     }
@@ -487,6 +567,7 @@ fn parse_type(
     param: &str,
     enums: &[Ty],
     domains: &[(String, i64, i64)],
+    literals: &[i64],
 ) -> Result<Ty, FrontendError> {
     if is_bool(ty) {
         return Ok(Ty::Bool);
@@ -534,17 +615,28 @@ fn parse_type(
         return Ok(ty.clone());
     }
     if let Some((type_min, type_max)) = int_type_range(&name) {
-        let Some(&(_, min, max)) = domains.iter().find(|(declared, _, _)| declared == param) else {
-            return Err(unsupported(format!(
-                "could not determine the domain of integer parameter `{param}`: no precondition guard bounds it"
-            )));
-        };
-        if min > max || min < type_min || max > type_max {
-            return Err(unsupported(format!(
-                "precondition domain {min}..={max} for parameter `{param}` is outside the range of {name}"
-            )));
+        if let Some(&(_, min, max)) = domains.iter().find(|(declared, _, _)| declared == param) {
+            if min > max || min < type_min || max > type_max {
+                return Err(unsupported(format!(
+                    "precondition domain {min}..={max} for parameter `{param}` is outside the range of {name}"
+                )));
+            }
+            return Ok(Ty::Int {
+                name,
+                domain: IntDomain::Stated { min, max },
+            });
         }
-        return Ok(Ty::Int { name, min, max });
+        // No guard states a domain for this parameter: infer a point
+        // set from the literals the body compares against it. The
+        // tests' literals join in finalize_domains.
+        let (points, representative) = inferred_points(literals, type_min, type_max);
+        return Ok(Ty::Int {
+            name,
+            domain: IntDomain::Inferred {
+                points,
+                representative,
+            },
+        });
     }
     Err(unsupported(
         "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
@@ -649,8 +741,11 @@ fn literal_value(expr: &RustExpr, ty: &Ty) -> Option<Value> {
         Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
         Ty::Option(_) => option_literal(expr),
         Ty::Enum { .. } => enum_literal(expr, ty),
-        Ty::Int { min, max, .. } => int_literal(expr, ty)
-            .filter(|value| (*min..=*max).contains(value))
+        Ty::Int { domain, .. } => int_literal(expr, ty)
+            .filter(|value| match domain {
+                IntDomain::Stated { min, max } => (*min..=*max).contains(value),
+                IntDomain::Inferred { points, .. } => points.contains(value),
+            })
             .map(Value::Int),
     }
 }
@@ -1026,6 +1121,219 @@ fn mentions_ident(expr: &RustExpr, name: &str) -> bool {
                     .is_some_and(|end| mentions_ident(end, name))
         }
         _ => false,
+    }
+}
+
+/// Collects the integer literals the function body compares against
+/// the named parameter, in ascending order without duplicates.
+///
+/// The scan is syntactic and deliberately wider than the body grammar
+/// used for conformance: ordering comparisons and range containment
+/// count, wherever in the body they appear, because a literal the
+/// programmer compared against the parameter marks a boundary of the
+/// behavior whether or not the body itself can be lowered.
+fn body_comparison_literals(function: &ItemFn, param: &str) -> Vec<i64> {
+    let mut literals = Vec::new();
+    for stmt in &function.block.stmts {
+        collect_stmt_literals(stmt, param, &mut literals);
+    }
+    literals.sort_unstable();
+    literals.dedup();
+    literals
+}
+
+/// Collects comparison literals from one statement.
+fn collect_stmt_literals(stmt: &Stmt, param: &str, literals: &mut Vec<i64>) {
+    match stmt {
+        Stmt::Expr(expr, _) => collect_expr_literals(expr, param, literals),
+        Stmt::Local(local) => {
+            if let Some(init) = &local.init {
+                collect_expr_literals(&init.expr, param, literals);
+                if let Some((_, diverge)) = &init.diverge {
+                    collect_expr_literals(diverge, param, literals);
+                }
+            }
+        }
+        Stmt::Macro(statement) => {
+            // Only assert macros are read; their condition is the
+            // first macro argument, as in the guard split.
+            let mac = &statement.mac;
+            if mac.path.is_ident("assert") || mac.path.is_ident("debug_assert") {
+                if let Ok(args) =
+                    Punctuated::<RustExpr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+                {
+                    if let Some(condition) = args.into_iter().next() {
+                        collect_expr_literals(&condition, param, literals);
+                    }
+                }
+            }
+        }
+        Stmt::Item(_) => {}
+    }
+}
+
+/// Collects comparison literals from one expression.
+fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i64>) {
+    match expr {
+        RustExpr::Binary(binary) => {
+            if matches!(
+                binary.op,
+                BinOp::Eq(_)
+                    | BinOp::Ne(_)
+                    | BinOp::Gt(_)
+                    | BinOp::Ge(_)
+                    | BinOp::Lt(_)
+                    | BinOp::Le(_)
+            ) {
+                for (side, other) in [(&binary.left, &binary.right), (&binary.right, &binary.left)]
+                {
+                    if is_param_expr(side, param) {
+                        if let Some(value) =
+                            guard_literal(other).and_then(|value| i64::try_from(value).ok())
+                        {
+                            literals.push(value);
+                        }
+                    }
+                }
+            }
+            collect_expr_literals(&binary.left, param, literals);
+            collect_expr_literals(&binary.right, param, literals);
+        }
+        RustExpr::MethodCall(call) => {
+            if call.method == "contains"
+                && call
+                    .args
+                    .first()
+                    .is_some_and(|arg| is_param_expr(arg, param))
+            {
+                if let Some((lo, hi)) = range_bounds(&call.receiver) {
+                    for bound in [lo, hi].into_iter().flatten() {
+                        if let Ok(value) = i64::try_from(bound) {
+                            literals.push(value);
+                        }
+                    }
+                }
+            }
+            collect_expr_literals(&call.receiver, param, literals);
+            for arg in &call.args {
+                collect_expr_literals(arg, param, literals);
+            }
+        }
+        RustExpr::Paren(paren) => collect_expr_literals(&paren.expr, param, literals),
+        RustExpr::Group(group) => collect_expr_literals(&group.expr, param, literals),
+        RustExpr::Unary(unary) => collect_expr_literals(&unary.expr, param, literals),
+        RustExpr::Reference(reference) => {
+            collect_expr_literals(&reference.expr, param, literals);
+        }
+        RustExpr::Call(call) => {
+            collect_expr_literals(&call.func, param, literals);
+            for arg in &call.args {
+                collect_expr_literals(arg, param, literals);
+            }
+        }
+        RustExpr::Block(block) => {
+            for stmt in &block.block.stmts {
+                collect_stmt_literals(stmt, param, literals);
+            }
+        }
+        RustExpr::If(if_expr) => {
+            collect_expr_literals(&if_expr.cond, param, literals);
+            for stmt in &if_expr.then_branch.stmts {
+                collect_stmt_literals(stmt, param, literals);
+            }
+            if let Some((_, else_branch)) = &if_expr.else_branch {
+                collect_expr_literals(else_branch, param, literals);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether an expression is just the named parameter, optionally
+/// behind a reference or parentheses.
+fn is_param_expr(expr: &RustExpr, param: &str) -> bool {
+    let expr = match expr {
+        RustExpr::Reference(reference) => &reference.expr,
+        RustExpr::Paren(paren) => &paren.expr,
+        other => other,
+    };
+    let RustExpr::Path(path) = expr else {
+        return false;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 1 {
+        return false;
+    }
+    path.path
+        .segments
+        .last()
+        .is_some_and(|segment| same_name(&segment.ident.to_string(), param))
+}
+
+/// Builds an inferred point set from collected literals: the
+/// literals inside the type's own range, plus one representative
+/// value standing for every value equal to no literal. With no
+/// literals at all, the points are the type's two extremes and
+/// there is no representative.
+fn inferred_points(literals: &[i64], type_min: i64, type_max: i64) -> (Vec<i64>, Option<i64>) {
+    let mut points: Vec<i64> = literals
+        .iter()
+        .copied()
+        .filter(|value| (type_min..=type_max).contains(value))
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    if points.is_empty() {
+        let mut extremes = vec![type_min];
+        if type_max != type_min {
+            extremes.push(type_max);
+        }
+        return (extremes, None);
+    }
+    let representative = pick_representative(&points, type_min, type_max);
+    if let Some(rep) = representative {
+        let position = points.partition_point(|point| *point < rep);
+        points.insert(position, rep);
+    }
+    (points, representative)
+}
+
+/// Picks the representative for a non-empty, sorted literal set:
+/// the smallest gap inside the literal span first (a suggested test
+/// there reads naturally), then the value just below the span, then
+/// just above it, then the first value of the type the literals do
+/// not already cover.
+fn pick_representative(literals: &[i64], type_min: i64, type_max: i64) -> Option<i64> {
+    for pair in literals.windows(2) {
+        let (Some(&lower), Some(&upper)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if matches!(lower.checked_add(1), Some(next) if next < upper) {
+            return lower.checked_add(1);
+        }
+    }
+    let (Some(&first), Some(&last)) = (literals.first(), literals.last()) else {
+        return None;
+    };
+    if let Some(below) = first.checked_sub(1).filter(|value| *value >= type_min) {
+        return Some(below);
+    }
+    if let Some(above) = last.checked_add(1).filter(|value| *value <= type_max) {
+        return Some(above);
+    }
+    // The literals crowd one end of the type: probe from the other.
+    // At most one probe per literal can collide, so this terminates.
+    let mut candidate = i128::from(type_min);
+    loop {
+        let Ok(value) = i64::try_from(candidate) else {
+            return None;
+        };
+        if value > type_max {
+            return None;
+        }
+        if !literals.contains(&value) {
+            return Some(value);
+        }
+        candidate = candidate.checked_add(1)?;
     }
 }
 

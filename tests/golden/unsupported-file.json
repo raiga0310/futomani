@@ -1,6 +1,6 @@
 {
   "status": "Unsupported",
-  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: could not determine the domain of integer parameter `a`: no precondition guard bounds it",
+  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
   "metadata": {
     "function_name": "f",
     "signature": null,

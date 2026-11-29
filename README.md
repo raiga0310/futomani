@@ -3,8 +3,8 @@
 contract-lens diagnoses tests for a small Rust function using its signature
 and a bounded class of candidate expressions. Parameters may be `bool`,
 `Option<bool>`, an enum declared in the same file, or an integer type whose
-domain is stated by a precondition guard in the function body; the return
-type is `bool`. The absence of a specification
+domain is stated by a precondition guard in the function body or inferred
+from the literals in play; the return type is `bool`. The absence of a specification
 is intentional. Tests are the only statement of intended behavior, and the
 tool measures what those tests require and distinguish. The implementation
 body is evaluated separately against the tests.
@@ -113,9 +113,17 @@ function's own precondition: the `assert!` and `debug_assert!` statements
 at the head of the body, whose conditions may bound parameters with
 comparisons and range containment joined by `&&`. The domain is the set of
 inputs satisfying the precondition, intersected with each type's own
-range. An integer parameter no guard bounds, or a guard whose shape the
-frontend cannot read, makes the run **Unsupported** with the reason
-stated; nothing is inferred from the tests instead.
+range. A guard whose shape the frontend cannot read makes the run
+**Unsupported** with the reason stated. An integer parameter no guard
+bounds gets an inferred domain instead: the point set of literals the
+tests and the body compare against the parameter, plus one
+representative value standing for every value equal to no literal.
+Within the candidate grammar those other values are indistinguishable
+from the representative, so the set is complete for soundness and
+sufficiency, but the report marks the domain as inferred and scopes
+its guarantees to the point set rather than to a span the code never
+stated. Stating the domain with a guard remains available whenever
+the stronger, span-wide guarantee is wanted.
 Conformance evaluates a single tail expression in that grammar, plus `==`
 and `!=` between a non-Boolean parameter and a literal of its domain.
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,

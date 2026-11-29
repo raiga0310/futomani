@@ -21,15 +21,40 @@ pub enum Ty {
         /// Unit variant names in declaration order.
         variants: Vec<String>,
     },
-    /// An integer type restricted to the domain its precondition
-    /// guard states.
+    /// An integer type restricted to a domain.
     Int {
         /// The Rust integer type name, such as `i32`.
         name: String,
-        /// Smallest value in the domain.
+        /// The domain's values and where they came from.
+        domain: IntDomain,
+    },
+}
+
+/// The domain of an integer parameter: which values the analysis
+/// ranges over, and where they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntDomain {
+    /// A span stated by a precondition guard in the function body.
+    Stated {
+        /// Smallest value in the span.
         min: i64,
-        /// Largest value in the domain.
+        /// Largest value in the span.
         max: i64,
+    },
+    /// A point set inferred from the literals the body compares
+    /// against the parameter and the literals the tests use, plus
+    /// one representative value. Within the candidate grammar a
+    /// value equal to no literal is indistinguishable from the
+    /// representative, so the set is complete for soundness and
+    /// sufficiency while claiming nothing about a span.
+    Inferred {
+        /// The points in ascending order, representative included.
+        points: Vec<i64>,
+        /// The point standing for every value equal to no literal,
+        /// or `None` when the literal set left none to stand for
+        /// (including the no-literals case, whose points are the
+        /// type's two extremes).
+        representative: Option<i64>,
     },
 }
 
@@ -55,13 +80,20 @@ impl Ty {
             Self::Bool => 2,
             Self::Option(inner) => inner.domain_len().saturating_add(1),
             Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
-            Self::Int { min, max, .. } => {
+            Self::Int {
+                domain: IntDomain::Stated { min, max },
+                ..
+            } => {
                 // The full i64 range has 2^64 values, one more than
                 // u64 can hold; saturate there. Callers only compare
                 // against the 64-assignment cap.
                 let span = i128::from(*max) - i128::from(*min) + 1;
                 u64::try_from(span).unwrap_or(u64::MAX)
             }
+            Self::Int {
+                domain: IntDomain::Inferred { points, .. },
+                ..
+            } => u64::try_from(points.len()).unwrap_or(u64::MAX),
         }
     }
 
@@ -91,7 +123,14 @@ impl Ty {
                 .iter()
                 .map(|variant| Value::Variant(format!("{name}::{variant}")))
                 .collect(),
-            Self::Int { min, max, .. } => (*min..=*max).map(Value::Int).collect(),
+            Self::Int {
+                domain: IntDomain::Stated { min, max },
+                ..
+            } => (*min..=*max).map(Value::Int).collect(),
+            Self::Int {
+                domain: IntDomain::Inferred { points, .. },
+                ..
+            } => points.iter().copied().map(Value::Int).collect(),
         }
     }
 }

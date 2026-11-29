@@ -21,6 +21,15 @@ pub enum Ty {
         /// Unit variant names in declaration order.
         variants: Vec<String>,
     },
+    /// An integer type restricted to a declared domain.
+    Int {
+        /// The Rust integer type name, such as `i32`.
+        name: String,
+        /// Smallest value in the declared domain.
+        min: i64,
+        /// Largest value in the declared domain.
+        max: i64,
+    },
 }
 
 impl Ty {
@@ -30,7 +39,28 @@ impl Ty {
         match self {
             Self::Bool => "bool".to_owned(),
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
-            Self::Enum { name, .. } => name.clone(),
+            Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
+        }
+    }
+
+    /// Counts this type's values without enumerating them.
+    #[must_use]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "The span is computed in i128 over i64 bounds, so it cannot overflow: the widest possible span is 2^64."
+    )]
+    pub fn domain_len(&self) -> u64 {
+        match self {
+            Self::Bool => 2,
+            Self::Option(inner) => inner.domain_len().saturating_add(1),
+            Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
+            Self::Int { min, max, .. } => {
+                // The full i64 range has 2^64 values, one more than
+                // u64 can hold; saturate there. Callers only compare
+                // against the 64-assignment cap.
+                let span = i128::from(*max) - i128::from(*min) + 1;
+                u64::try_from(span).unwrap_or(u64::MAX)
+            }
         }
     }
 
@@ -60,6 +90,7 @@ impl Ty {
                 .iter()
                 .map(|variant| Value::Variant(format!("{name}::{variant}")))
                 .collect(),
+            Self::Int { min, max, .. } => (*min..=*max).map(Value::Int).collect(),
         }
     }
 }
@@ -78,6 +109,8 @@ pub enum Value {
     /// name is part of the value, so variants of different enums never
     /// compare equal.
     Variant(String),
+    /// An integer argument within its parameter's declared domain.
+    Int(i64),
 }
 
 impl Value {
@@ -89,6 +122,7 @@ impl Value {
             Self::Option(None) => "None".to_owned(),
             Self::Option(Some(value)) => format!("Some({value})"),
             Self::Variant(path) => path.clone(),
+            Self::Int(value) => value.to_string(),
         }
     }
 }
@@ -99,6 +133,7 @@ impl Serialize for Value {
         // unchanged; other values use their Rust rendering as a string.
         match self {
             Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Int(value) => serializer.serialize_i64(*value),
             Self::Option(_) | Self::Variant(_) => serializer.serialize_str(&self.render()),
         }
     }

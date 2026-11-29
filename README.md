@@ -2,8 +2,8 @@
 
 contract-lens diagnoses tests for a small Rust function using its signature
 and a bounded class of candidate expressions. Parameters may be `bool`,
-`Option<bool>`, or an enum declared in the same file; the return type is
-`bool`. The absence of a specification
+`Option<bool>`, an enum declared in the same file, or an integer type with
+a declared domain; the return type is `bool`. The absence of a specification
 is intentional. Tests are the only statement of intended behavior, and the
 tool measures what those tests require and distinguish. The implementation
 body is evaluated separately against the tests.
@@ -67,6 +67,19 @@ The `is_red` example takes a `Color` enum declared in the implementation
 file. Its three tests cover the whole domain, so sufficiency is
 **Satisfied** with the representative `(c == Color::Red)`.
 
+```sh
+cargo run -- analyze \
+  --implementation examples/bounded/implementation.rs \
+  --tests examples/bounded/tests.rs \
+  --function is_zero --domain n=0..=3
+```
+
+The `is_zero` example takes an `i32` parameter whose domain is declared
+with `--domain`. Its four tests cover the declared domain, so sufficiency
+is **Satisfied** with the representative `(n == 0)`. A test naming a value
+outside the declared domain makes the whole run **Unsupported** rather
+than being silently dropped.
+
 `--max-nodes` defaults to 7. `--max-candidates` defaults to 100,000 and caps
 the number of expressions visited before truth-table deduplication.
 
@@ -89,13 +102,16 @@ literal, and the equality itself). Signatures whose parameters are all
 `bool` use exactly the original candidate class.
 
 The frontend accepts plain functions with one to four named parameters of
-type `bool`, `Option<bool>`, or an enum declared in the implementation file
-and a `bool` return type, with at most 64 input assignments in total. An
-enum declaration must be plain: no attributes, visibility, generics, or
-discriminants, and one to eight unit variants. Conformance evaluates a
-single tail expression in that grammar, plus `==` and `!=` between a
-non-Boolean parameter and a literal. Tests use literal inputs (`true`,
-`false`, `None`, `Some(bool)`, `Enum::Variant`) and Boolean outputs in
+type `bool`, `Option<bool>`, an enum declared in the implementation file,
+or an integer type (`i8`–`i64`, `isize`, `u8`–`u32`) with a domain declared
+as `--domain NAME=MIN..=MAX`, and a `bool` return type, with at most 64
+input assignments in total. An enum declaration must be plain: no
+attributes, visibility, generics, or discriminants, and one to eight unit
+variants. A declared domain must fit inside the integer type's own range.
+Conformance evaluates a single tail expression in that grammar, plus `==`
+and `!=` between a non-Boolean parameter and a literal of its domain.
+Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,
+`Enum::Variant`, integer literals) and Boolean outputs in
 `assert_eq!(target(...), expected)` inside `#[test]` functions. The tool
 interprets those expressions directly from source.
 

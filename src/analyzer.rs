@@ -94,6 +94,18 @@ pub struct CandidateClass {
     pub arity: usize,
 }
 
+/// An integer parameter's declared domain, echoed so reports state
+/// the range every guarantee is relative to.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct DeclaredDomain {
+    /// Name of the integer parameter.
+    pub parameter: String,
+    /// Smallest value in the declared domain.
+    pub min: i64,
+    /// Largest value in the declared domain.
+    pub max: i64,
+}
+
 /// Target and exploration details needed to interpret the diagnostic guarantees.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Metadata {
@@ -103,6 +115,11 @@ pub struct Metadata {
     pub signature: String,
     /// Parameter names in signature order.
     pub parameters: Vec<String>,
+    /// Declared domains of integer parameters, in signature order.
+    /// Empty for signatures without integer parameters, and omitted
+    /// from JSON in that case so earlier reports are unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<DeclaredDomain>,
     /// Grammar, node bound, and arity used during enumeration.
     pub candidate_class: CandidateClass,
     /// Number of input assignments in the target domain.
@@ -157,6 +174,7 @@ pub(crate) const GRAMMAR_TYPED: &str =
     "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses";
 pub(crate) const GUARANTEE_SCOPE: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_TYPED: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+pub(crate) const GUARANTEE_SCOPE_INT: &str = "Candidate guarantees are relative to C_k and to the declared integer domains. Sufficiency means the tests determine a unique behavior over the declared input domain within C_k; behavior outside a declared domain is unconstrained, and a predicate that holds on a whole declared domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const CHECK_NAMES: [&str; 3] = [
     "Test Soundness",
     "Test Sufficiency",
@@ -175,10 +193,28 @@ impl Metadata {
             .param_types()
             .iter()
             .all(|ty| matches!(ty, Ty::Bool));
+        let has_int = signature
+            .param_types()
+            .iter()
+            .any(|ty| matches!(ty, Ty::Int { .. }));
+        let domains = signature
+            .params()
+            .iter()
+            .zip(signature.param_types())
+            .filter_map(|(param, ty)| match ty {
+                Ty::Int { min, max, .. } => Some(DeclaredDomain {
+                    parameter: param.clone(),
+                    min: *min,
+                    max: *max,
+                }),
+                _ => None,
+            })
+            .collect();
         Self {
             function_name: signature.name().to_owned(),
             signature: signature.rust_source(),
             parameters: signature.params().to_vec(),
+            domains,
             candidate_class: CandidateClass {
                 grammar: if all_bool { GRAMMAR } else { GRAMMAR_TYPED },
                 max_nodes: space.max_nodes,
@@ -190,7 +226,9 @@ impl Metadata {
             truncated: space.truncated(),
             verified: Vec::new(),
             not_verified: Vec::new(),
-            guarantee_scope: if all_bool {
+            guarantee_scope: if has_int {
+                GUARANTEE_SCOPE_INT
+            } else if all_bool {
                 GUARANTEE_SCOPE
             } else {
                 GUARANTEE_SCOPE_TYPED

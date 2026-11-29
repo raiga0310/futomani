@@ -1,7 +1,8 @@
 //! Diagnoses tests against a Rust function signature and its implementation.
 //!
-//! Parameters may be `bool`, `Option<bool>`, or an enum declared in the
-//! same file; the return type is `bool`.
+//! Parameters may be `bool`, `Option<bool>`, an enum declared in the
+//! same file, or an integer type with a declared domain; the return
+//! type is `bool`.
 //! Soundness asks whether a candidate in `C_k` passes the tests. Sufficiency asks whether the
 //! passing candidates determine one behavior over the input domain within `C_k`. The conformance
 //! check evaluates the implementation on the test inputs. Tests are the only source of expected

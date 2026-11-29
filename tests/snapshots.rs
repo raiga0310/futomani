@@ -87,6 +87,16 @@ const SCENARIOS: &[Scenario] = &[
         function: "ready",
         extra_args: &[],
     },
+    Scenario {
+        name: "bounded-basic",
+        function: "is_zero",
+        extra_args: &["--domain", "n=0..=3"],
+    },
+    Scenario {
+        name: "bounded-out-of-domain",
+        function: "is_zero",
+        extra_args: &["--domain", "n=0..=3"],
+    },
 ];
 
 fn manifest_dir() -> &'static Path {

@@ -78,3 +78,23 @@ fn enum_parameter_space_matches_the_option_shape() {
     assert_eq!(space.candidates().len(), 8);
     assert_eq!(space.domain_size(), 3);
 }
+
+#[test]
+fn bounded_integer_space_covers_all_sixteen_behaviors() {
+    // A four-value domain has sixteen possible behaviors; point
+    // predicates reach all of them within seven nodes (a three-row
+    // behavior is the negation of a one-row predicate).
+    let space = generate_typed(
+        &[Ty::Int {
+            name: "i32".to_owned(),
+            min: 0,
+            max: 3,
+        }],
+        7,
+        100_000,
+    );
+    assert!(!space.truncated());
+    assert_eq!(space.generated_count(), 3_034);
+    assert_eq!(space.candidates().len(), 16);
+    assert_eq!(space.domain_size(), 4);
+}

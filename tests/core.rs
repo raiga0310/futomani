@@ -18,10 +18,10 @@ fn limits_implementation_nesting_before_parsing() {
     };
 
     assert!(matches!(
-        parse_implementation(&nested(300), "f"),
+        parse_implementation(&nested(300), "f", &[]),
         Err(FrontendError::Unsupported(reason)) if reason == "nesting depth exceeds the maximum of 256"
     ));
-    let implementation = parse_implementation(&nested(32), "f").unwrap();
+    let implementation = parse_implementation(&nested(32), "f", &[]).unwrap();
     assert_eq!(implementation.body.unwrap(), Expr::Lit(true));
 }
 
@@ -41,7 +41,7 @@ fn ignores_delimiters_in_comments_and_literals() {
         fn f(_a: bool) -> bool {{ true }}
         "###
     );
-    let implementation = parse_implementation(&source, "f").unwrap();
+    let implementation = parse_implementation(&source, "f", &[]).unwrap();
     assert_eq!(implementation.body.unwrap(), Expr::Lit(true));
 }
 

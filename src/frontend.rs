@@ -246,6 +246,7 @@ pub struct ParsedImplementation {
 pub fn parse_implementation(
     source: &str,
     target: &str,
+    domains: &[(String, i64, i64)],
 ) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
     let enums = file_enums(&file)?;
@@ -258,7 +259,19 @@ pub fn parse_implementation(
             "expected exactly one definition of `{target}`"
         )));
     };
-    let signature = lower_signature(function, &enums)?;
+    let signature = lower_signature(function, &enums, domains)?;
+    for (name, _, _) in domains {
+        let consumed = signature
+            .params()
+            .iter()
+            .zip(signature.param_types())
+            .any(|(param, ty)| param == name && matches!(ty, Ty::Int { .. }));
+        if !consumed {
+            return Err(unsupported(format!(
+                "domain declared for `{name}`, which is not an integer parameter of `{target}`"
+            )));
+        }
+    }
     let body = lower_body(function, &signature);
     Ok(ParsedImplementation { signature, body })
 }
@@ -337,12 +350,16 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
-    let signature = lower_signature(function, &[])?;
+    let signature = lower_signature(function, &[], &[])?;
     let body = lower_body(function, &signature)?;
     Ok(Function { signature, body })
 }
 
-fn lower_signature(function: &ItemFn, enums: &[Ty]) -> Result<Signature, FrontendError> {
+fn lower_signature(
+    function: &ItemFn,
+    enums: &[Ty],
+    domains: &[(String, i64, i64)],
+) -> Result<Signature, FrontendError> {
     check_function_declaration(function)?;
     if !function.attrs.is_empty() {
         return Err(unsupported(
@@ -350,7 +367,7 @@ fn lower_signature(function: &ItemFn, enums: &[Ty]) -> Result<Signature, Fronten
         ));
     }
 
-    parse_signature(&function.sig, enums)
+    parse_signature(&function.sig, enums, domains)
 }
 
 fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
@@ -380,7 +397,11 @@ fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
     Ok(())
 }
 
-fn parse_signature(signature: &syn::Signature, enums: &[Ty]) -> Result<Signature, FrontendError> {
+fn parse_signature(
+    signature: &syn::Signature,
+    enums: &[Ty],
+    domains: &[(String, i64, i64)],
+) -> Result<Signature, FrontendError> {
     if !(1..=4).contains(&signature.inputs.len()) {
         return Err(unsupported("expected one to four parameters"));
     }
@@ -393,17 +414,6 @@ fn parse_signature(signature: &syn::Signature, enums: &[Ty]) -> Result<Signature
         let FnArg::Typed(arg) = arg else {
             return Err(unsupported("receiver parameters are unsupported"));
         };
-        let Some(ty) = parse_type(&arg.ty, enums) else {
-            return Err(unsupported(
-                "expected an unannotated bool, Option<bool>, or declared enum parameter",
-            ));
-        };
-        if !arg.attrs.is_empty() {
-            return Err(unsupported(
-                "expected an unannotated bool, Option<bool>, or declared enum parameter",
-            ));
-        }
-        param_types.push(ty);
         let Pat::Ident(pattern) = arg.pat.as_ref() else {
             return Err(unsupported("expected a parameter name"));
         };
@@ -418,11 +428,18 @@ fn parse_signature(signature: &syn::Signature, enums: &[Ty]) -> Result<Signature
         if params.iter().any(|param: &String| same_name(param, &name)) {
             return Err(unsupported(format!("duplicate parameter name `{name}`")));
         }
+        if !arg.attrs.is_empty() {
+            return Err(unsupported(
+                "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
+            ));
+        }
+        let ty = parse_type(&arg.ty, &name, enums, domains)?;
         params.push(name);
+        param_types.push(ty);
     }
     let domain_size = param_types
         .iter()
-        .try_fold(1_usize, |size, ty| size.checked_mul(ty.values().len()));
+        .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()));
     if domain_size.is_none_or(|size| size > 64) {
         return Err(unsupported(
             "input domain exceeds the maximum of 64 assignments",
@@ -435,40 +452,91 @@ fn parse_signature(signature: &syn::Signature, enums: &[Ty]) -> Result<Signature
     })
 }
 
+/// The value range of a supported integer type name, if it is one.
+/// `u64` and `usize` are excluded: their values can exceed `i64`.
+fn int_type_range(name: &str) -> Option<(i64, i64)> {
+    Some(match name {
+        "i8" => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        "i16" => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        "i32" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        "i64" | "isize" => (i64::MIN, i64::MAX),
+        "u8" => (0, i64::from(u8::MAX)),
+        "u16" => (0, i64::from(u16::MAX)),
+        "u32" => (0, i64::from(u32::MAX)),
+        _ => return None,
+    })
+}
+
 /// Maps a source type to its descriptor, for the types the allowlist
-/// accepts today: `bool`, `Option<bool>`, and an enum declared in the
-/// same file.
-fn parse_type(ty: &Type, enums: &[Ty]) -> Option<Ty> {
+/// accepts today: `bool`, `Option<bool>`, an enum declared in the same
+/// file, and an integer type with a declared domain for this parameter.
+fn parse_type(
+    ty: &Type,
+    param: &str,
+    enums: &[Ty],
+    domains: &[(String, i64, i64)],
+) -> Result<Ty, FrontendError> {
     if is_bool(ty) {
-        return Some(Ty::Bool);
+        return Ok(Ty::Bool);
     }
     let Type::Path(path) = ty else {
-        return None;
+        return Err(unsupported(
+            "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
+        ));
     };
-    if path.qself.is_some() {
-        return None;
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Err(unsupported(
+            "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
+        ));
     }
-    let segment = path.path.segments.last()?;
-    if segment.ident == "Option" && path.path.segments.len() == 1 {
+    let Some(segment) = path.path.segments.last() else {
+        return Err(unsupported(
+            "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
+        ));
+    };
+    if segment.ident == "Option" {
         let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-            return None;
+            return Err(unsupported("expected Option<bool> with one type argument"));
         };
         if arguments.args.len() != 1 {
-            return None;
+            return Err(unsupported("expected Option<bool> with one type argument"));
         }
         let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
-            return None;
+            return Err(unsupported("expected Option<bool> with one type argument"));
         };
-        return is_bool(inner).then(|| Ty::Option(Box::new(Ty::Bool)));
+        if !is_bool(inner) {
+            return Err(unsupported("expected Option<bool>"));
+        }
+        return Ok(Ty::Option(Box::new(Ty::Bool)));
     }
-    if path.path.segments.len() == 1 && matches!(segment.arguments, syn::PathArguments::None) {
-        let name = segment.ident.to_string();
-        return enums
-            .iter()
-            .find(|ty| matches!(ty, Ty::Enum { name: other, .. } if *other == name))
-            .cloned();
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return Err(unsupported(
+            "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
+        ));
     }
-    None
+    let name = segment.ident.to_string();
+    if let Some(ty) = enums
+        .iter()
+        .find(|ty| matches!(ty, Ty::Enum { name: other, .. } if *other == name))
+    {
+        return Ok(ty.clone());
+    }
+    if let Some((type_min, type_max)) = int_type_range(&name) {
+        let Some(&(_, min, max)) = domains.iter().find(|(declared, _, _)| declared == param) else {
+            return Err(unsupported(format!(
+                "integer parameter `{param}` has no declared domain"
+            )));
+        };
+        if min > max || min < type_min || max > type_max {
+            return Err(unsupported(format!(
+                "declared domain {min}..={max} for parameter `{param}` is outside the range of {name}"
+            )));
+        }
+        return Ok(Ty::Int { name, min, max });
+    }
+    Err(unsupported(
+        "expected an unannotated bool, Option<bool>, declared enum, or integer parameter",
+    ))
 }
 
 fn is_bool(ty: &Type) -> bool {
@@ -569,6 +637,33 @@ fn literal_value(expr: &RustExpr, ty: &Ty) -> Option<Value> {
         Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
         Ty::Option(_) => option_literal(expr),
         Ty::Enum { .. } => enum_literal(expr, ty),
+        Ty::Int { min, max, .. } => int_literal(expr, ty)
+            .filter(|value| (*min..=*max).contains(value))
+            .map(Value::Int),
+    }
+}
+
+/// Reads an integer literal, optionally negated, with no suffix or a
+/// suffix naming the parameter's integer type.
+fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i64> {
+    let Ty::Int { name, .. } = ty else {
+        return None;
+    };
+    match expr {
+        RustExpr::Lit(lit) if lit.attrs.is_empty() => {
+            let Lit::Int(value) = &lit.lit else {
+                return None;
+            };
+            let suffix = value.suffix();
+            if !suffix.is_empty() && suffix != name {
+                return None;
+            }
+            value.base10_parse().ok()
+        }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
+            int_literal(&unary.expr, ty)?.checked_neg()
+        }
+        _ => None,
     }
 }
 
@@ -713,14 +808,31 @@ fn parse_assertion(assertion: &Macro, target: &Signature) -> Result<TestCase, Fr
     let inputs = call
         .args
         .iter()
+        .zip(target.params())
         .zip(target.param_types())
-        .map(|(argument, ty)| match ty {
+        .map(|((argument, param), ty)| match ty {
             Ty::Bool => bool_literal(argument).map(Value::Bool),
             Ty::Option(_) => option_literal(argument).ok_or_else(|| {
                 unsupported("expected None or Some(bool) for an Option<bool> argument")
             }),
             Ty::Enum { name, .. } => enum_literal(argument, ty)
                 .ok_or_else(|| unsupported(format!("expected a variant of enum `{name}`"))),
+            Ty::Int { min, max, .. } => {
+                let value = int_literal(argument, ty).ok_or_else(|| {
+                    unsupported(format!(
+                        "expected an integer literal for parameter `{param}`"
+                    ))
+                })?;
+                // A test outside the declared domain rejects the whole
+                // run: silently dropping it would falsify soundness.
+                if (*min..=*max).contains(&value) {
+                    Ok(Value::Int(value))
+                } else {
+                    Err(unsupported(format!(
+                        "test input {value} for parameter `{param}` is outside its declared domain {min}..={max}"
+                    )))
+                }
+            }
         })
         .collect::<Result<_, _>>()?;
     Ok(TestCase {

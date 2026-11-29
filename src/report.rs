@@ -8,8 +8,8 @@ use std::{
 use serde::Serialize;
 
 use crate::analyzer::{
-    Analysis, CHECK_NAMES, Check, GRAMMAR, GRAMMAR_TYPED, GUARANTEE_SCOPE, GUARANTEE_SCOPE_TYPED,
-    Metadata, SufficiencyEvidence,
+    Analysis, CHECK_NAMES, Check, GRAMMAR, GRAMMAR_TYPED, GUARANTEE_SCOPE, GUARANTEE_SCOPE_INT,
+    GUARANTEE_SCOPE_TYPED, Metadata, SufficiencyEvidence,
 };
 use crate::contract::DiagnosticStatus;
 use crate::ir::{Signature, Ty, Value};
@@ -106,6 +106,12 @@ impl<'a> UnsupportedReport<'a> {
                 .iter()
                 .any(|ty| !matches!(ty, Ty::Bool))
         });
+        let has_int = signature.is_some_and(|signature| {
+            signature
+                .param_types()
+                .iter()
+                .any(|ty| matches!(ty, Ty::Int { .. }))
+        });
         Self {
             status: DiagnosticStatus::Unsupported,
             reason,
@@ -119,10 +125,12 @@ impl<'a> UnsupportedReport<'a> {
                     arity,
                 },
                 input_domain_size: signature.map(|signature| {
+                    // A parsed signature's total domain is at most 64,
+                    // so every factor fits in usize.
                     signature
                         .param_types()
                         .iter()
-                        .map(|ty| ty.values().len())
+                        .map(|ty| usize::try_from(ty.domain_len()).unwrap_or(usize::MAX))
                         .product()
                 }),
                 max_candidates,
@@ -130,7 +138,9 @@ impl<'a> UnsupportedReport<'a> {
                 truncated: None,
                 verified: [],
                 not_verified: CHECK_NAMES,
-                guarantee_scope: if typed {
+                guarantee_scope: if has_int {
+                    GUARANTEE_SCOPE_INT
+                } else if typed {
                     GUARANTEE_SCOPE_TYPED
                 } else {
                     GUARANTEE_SCOPE
@@ -365,6 +375,19 @@ fn write_analysis_header(
             format_args!(" all {} {assignments}", meta.input_domain_size)
         )
     )?;
+    if !meta.domains.is_empty() {
+        let domains = meta
+            .domains
+            .iter()
+            .map(|domain| format!("{} in {}..={}", domain.parameter, domain.min, domain.max))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "{}",
+            style.metadata("Declared domains:", format_args!(" {domains}"))
+        )?;
+    }
     writeln!(
         out,
         "{}",

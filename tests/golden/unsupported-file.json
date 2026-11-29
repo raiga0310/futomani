@@ -1,6 +1,6 @@
 {
   "status": "Unsupported",
-  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool, Option<bool>, or declared enum parameter",
+  "reason": "tests/fixtures/unsupported-file/implementation.rs: Unsupported: integer parameter `a` has no declared domain",
   "metadata": {
     "function_name": "f",
     "signature": null,

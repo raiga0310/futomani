@@ -1,0 +1,27 @@
+{
+  "status": "Unsupported",
+  "reason": "tests/fixtures/bounded-out-of-domain/tests.rs: Unsupported: test input 4 for parameter `n` is outside its declared domain 0..=3",
+  "metadata": {
+    "function_name": "is_zero",
+    "signature": "fn is_zero(n: i32) -> bool",
+    "parameters": [
+      "n"
+    ],
+    "candidate_class": {
+      "grammar": "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses",
+      "max_nodes": 7,
+      "arity": 1
+    },
+    "input_domain_size": 4,
+    "max_candidates": 100000,
+    "generated_count": 0,
+    "truncated": null,
+    "verified": [],
+    "not_verified": [
+      "Test Soundness",
+      "Test Sufficiency",
+      "Implementation–Test Conformance"
+    ],
+    "guarantee_scope": "Candidate guarantees are relative to C_k and to the declared integer domains. Sufficiency means the tests determine a unique behavior over the declared input domain within C_k; behavior outside a declared domain is unconstrained, and a predicate that holds on a whole declared domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+  }
+}

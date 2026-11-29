@@ -45,15 +45,28 @@ fn contradictory_tests_take_precedence_over_truncation() {
         0,
     );
     assert!(result.metadata.truncated);
-    assert_eq!(result.soundness.status, Inconsistent);
-    assert_eq!(result.soundness.evidence.duplicate_count, 1);
-    let [conflict] = result.soundness.evidence.contradictions.as_slice() else {
+    assert_eq!(result.consistency.status, Inconsistent);
+    assert_eq!(result.consistency.evidence.duplicate_count, 1);
+    let [conflict] = result.consistency.evidence.contradictions.as_slice() else {
         panic!("expected exactly one contradiction");
     };
     assert_eq!(conflict.inputs, [Value::Bool(true)]);
     assert_eq!(
         conflict.expected_values,
         [Value::Bool(false), Value::Bool(true)]
+    );
+    // Realisability is not run on an inconsistent suite: it stays
+    // Unknown and says so, instead of reporting the tests as
+    // unrealisable.
+    assert_eq!(result.realisability.status, Unknown);
+    assert!(
+        result
+            .realisability
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Not checked")),
+        "{:?}",
+        result.realisability.reason
     );
     assert_eq!(result.sufficiency.status, Unknown);
     assert_eq!(result.implementation_conformance.status, Violated);
@@ -69,8 +82,11 @@ fn xor_is_unrealisable_at_five_nodes() {
         100_000,
     );
     assert!(!result.metadata.truncated);
-    assert_eq!(result.soundness.status, Violated);
-    assert!(result.soundness.reason.unwrap().contains("outside C_k"));
+    // The tests are consistent; what fails is realisability, which
+    // is a statement about the candidate class, not the suite.
+    assert_eq!(result.consistency.status, Satisfied);
+    assert_eq!(result.realisability.status, Violated);
+    assert!(result.realisability.reason.unwrap().contains("outside C_k"));
     assert_eq!(result.sufficiency.status, Unknown);
     assert!(
         result
@@ -96,9 +112,9 @@ fn exhaustive_tests_determine_one_table_and_duplicates_are_ignored() {
         3,
         100,
     );
-    assert_eq!(result.soundness.status, Satisfied);
-    assert_eq!(result.soundness.evidence.duplicate_count, 1);
-    assert_eq!(result.soundness.evidence.contradictions, []);
+    assert_eq!(result.consistency.status, Satisfied);
+    assert_eq!(result.consistency.evidence.duplicate_count, 1);
+    assert_eq!(result.consistency.evidence.contradictions, []);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
         panic!("expected a representative truth table");
@@ -111,7 +127,7 @@ fn exhaustive_tests_determine_one_table_and_duplicates_are_ignored() {
 #[test]
 fn insufficient_tests_have_two_witnesses_and_a_distinguishing_input() {
     let result = inspect(ELIGIBLE, "eligible", ELIGIBLE_TESTS, 7, 100_000);
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Violated);
     let Some(SufficiencyEvidence::Ambiguous(example)) = result.sufficiency.evidence else {
         panic!("expected two distinguishing witnesses");
@@ -149,7 +165,7 @@ fn unsupported_body_leaves_candidate_checks_available() {
         1,
         100,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Violated);
     assert_eq!(result.implementation_conformance.status, Unsupported);
     assert!(
@@ -163,7 +179,11 @@ fn unsupported_body_leaves_candidate_checks_available() {
 
 #[test]
 fn truncated_search_retains_witnesses_but_cannot_prove_uniqueness() {
-    for (cap, soundness, sufficiency) in [
+    // Consistency never depends on the exploration: the suite is
+    // consistent at every cap. What truncation limits is
+    // realisability — at cap 0 nothing was visited, so it stays
+    // Unknown rather than claiming the tests are unrealisable.
+    for (cap, realisability, sufficiency) in [
         (0, Unknown, Unknown),
         (2, Satisfied, Unknown),
         (3, Satisfied, Violated),
@@ -176,7 +196,8 @@ fn truncated_search_retains_witnesses_but_cannot_prove_uniqueness() {
             cap,
         );
         assert!(result.metadata.truncated);
-        assert_eq!(result.soundness.status, soundness);
+        assert_eq!(result.consistency.status, Satisfied);
+        assert_eq!(result.realisability.status, realisability);
         assert_eq!(result.sufficiency.status, sufficiency);
         assert_eq!(result.implementation_conformance.status, Satisfied);
     }
@@ -214,7 +235,7 @@ fn option_exhaustive_tests_determine_a_unique_behavior() {
         100_000,
     );
     assert_eq!(result.metadata.input_domain_size, 3);
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
         panic!("expected a unique representative");
@@ -233,7 +254,7 @@ fn option_insufficient_tests_have_a_distinguishing_input() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Violated);
     let Some(SufficiencyEvidence::Ambiguous(example)) = result.sufficiency.evidence else {
         panic!("expected two distinguishing witnesses");
@@ -259,21 +280,109 @@ fn option_match_body_leaves_candidate_checks_available() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Unsupported);
 }
 
 #[test]
-fn option_domain_above_the_cap_is_unsupported() {
-    // Four Option<bool> parameters have 3^4 = 81 assignments.
-    let result = parse_implementation(
+fn domain_above_the_row_cap_skips_only_the_candidate_checks() {
+    // Four Option<bool> parameters have 3^4 = 81 assignments, past
+    // the 64-row candidate cap. The signature still parses, the
+    // space reports over-cap instead of enumerating, consistency
+    // is still judged, and conformance still runs; only
+    // realisability and sufficiency are Unsupported.
+    let mut implementation = parse_implementation(
         "fn f(a: Option<bool>, b: Option<bool>, c: Option<bool>, d: Option<bool>) -> bool {
             true
         }",
         "f",
+    )
+    .unwrap();
+    let parsed = parse_tests(
+        "#[test] fn cases() {
+            assert_eq!(f(None, None, None, None), true);
+            assert_eq!(f(Some(true), None, None, None), true);
+        }",
+        &implementation.signature,
+    )
+    .unwrap();
+    let tests = parsed.cases;
+    implementation.finalize_domains(&tests).unwrap();
+    let signature = &implementation.signature;
+    let space = generate_typed(signature.param_types(), 7, 100_000);
+    assert!(space.over_cap());
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    let result = analyze(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &parsed.skipped,
+        &space,
     );
-    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+    assert_eq!(result.metadata.input_domain_size, 81);
+    assert_eq!(result.consistency.status, Satisfied);
+    assert_eq!(result.realisability.status, Unsupported);
+    assert_eq!(result.sufficiency.status, Unsupported);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn contradictions_are_reported_above_the_row_cap() {
+    // Consistency is computed from the tests alone, without the
+    // candidate rows, so a contradiction is found even when the
+    // domain is far past the cap (the gcd field-test case lost
+    // even this when the whole run was rejected).
+    let mut implementation = parse_implementation(
+        "fn f(a: Option<bool>, b: Option<bool>, c: Option<bool>, d: Option<bool>) -> bool {
+            true
+        }",
+        "f",
+    )
+    .unwrap();
+    let parsed = parse_tests(
+        "#[test] fn cases() {
+            assert_eq!(f(None, None, None, None), true);
+            assert_eq!(f(None, None, None, None), false);
+        }",
+        &implementation.signature,
+    )
+    .unwrap();
+    let tests = parsed.cases;
+    implementation.finalize_domains(&tests).unwrap();
+    let signature = &implementation.signature;
+    let space = generate_typed(signature.param_types(), 7, 100_000);
+    assert!(space.over_cap());
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    let result = analyze(
+        signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        &tests,
+        &parsed.skipped,
+        &space,
+    );
+    assert_eq!(result.consistency.status, Inconsistent);
+    assert_eq!(result.realisability.status, Unknown);
+    assert_eq!(result.sufficiency.status, Unknown);
+}
+
+#[test]
+fn valued_domain_above_the_row_cap_reports_consistency() {
+    // Ten consecutive literals per parameter give each an inferred
+    // partition of twelve rows (the literals, and one
+    // representative outside each end); the product is 144.
+    use std::fmt::Write as _;
+    let mut tests = String::from("#[test] fn cases() {\n");
+    for value in 0..10 {
+        writeln!(tests, "    assert_eq!(pick({value}, {value}), {value});").unwrap();
+    }
+    tests.push('}');
+    let result = inspect_valued("fn pick(a: i32, b: i32) -> i32 { a }", "pick", &tests);
+    assert_eq!(result.metadata.input_domain_size, 144);
+    assert_eq!(result.consistency.status, Satisfied);
+    assert_eq!(result.realisability.status, Unsupported);
+    assert_eq!(result.sufficiency.status, Unsupported);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 const ENUM_IMPL: &str = "enum Color { Red, Green, Blue }
@@ -295,7 +404,7 @@ fn enum_exhaustive_tests_determine_a_unique_behavior() {
     );
     assert_eq!(result.metadata.signature, "fn is_red(c: Color) -> bool");
     assert_eq!(result.metadata.input_domain_size, 3);
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
         panic!("expected a unique representative");
@@ -322,7 +431,7 @@ fn enum_match_body_leaves_candidate_checks_available() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Unsupported);
 }
@@ -401,7 +510,7 @@ fn bounded_exhaustive_tests_determine_a_unique_behavior() {
     assert_eq!(result.metadata.domains[0].parameter, "n");
     assert_eq!(result.metadata.domains[0].min, 0);
     assert_eq!(result.metadata.domains[0].max, 3);
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
         panic!("expected a unique representative");
@@ -432,18 +541,15 @@ fn bounded_negative_domain_and_body_literal() {
 
 #[test]
 fn integer_parameter_without_a_guard_gets_an_inferred_domain() {
-    // No guard and no literals anywhere: the inferred points are the
-    // type's two extremes, with no representative.
+    // No guard and no literals anywhere: the partition has no cut
+    // points, and its rows are the type's two extremes.
     let implementation = parse_implementation("fn f(n: i32) -> bool { true }", "f").unwrap();
     assert!(matches!(
         &implementation.signature.param_types()[0],
         Ty::Int {
-            domain: IntDomain::Inferred {
-                points,
-                representative: None
-            },
+            domain: IntDomain::Inferred { cuts, rows },
             ..
-        } if *points == [i64::from(i32::MIN), i64::from(i32::MAX)]
+        } if cuts.is_empty() && *rows == [i64::from(i32::MIN), i64::from(i32::MAX)]
     ));
 }
 
@@ -463,10 +569,21 @@ fn guard_bounds_are_intersected_with_the_integer_type() {
     assert!(matches!(
         implementation.signature.param_types()[0],
         Ty::Int {
-            domain: IntDomain::Stated { min: 100, max: 127 },
+            domain: IntDomain::Stated {
+                min: 100,
+                max: 127,
+                ..
+            },
             ..
         }
     ));
+    // The stated span is partitioned, not enumerated: the cut
+    // points are the clamped bounds, and one representative
+    // samples the interior interval between them.
+    assert_eq!(
+        implementation.signature.param_types()[0].values(),
+        [Value::Int(100), Value::Int(101), Value::Int(127)]
+    );
 }
 
 #[test]
@@ -482,8 +599,8 @@ fn guard_referencing_an_unknown_name_is_unsupported() {
 }
 
 #[test]
-fn test_outside_the_domain_is_a_soundness_violation_not_a_rejection() {
-    // Revised D8: the run proceeds; soundness reports the test as
+fn test_outside_the_domain_is_a_consistency_violation_not_a_rejection() {
+    // Revised D8: the run proceeds; consistency reports the test as
     // asserting behavior outside the domain, and the other checks run
     // on the in-domain tests.
     let result = inspect_bounded(
@@ -500,11 +617,13 @@ fn test_outside_the_domain_is_a_soundness_violation_not_a_rejection() {
             assert_eq!(is_zero(4), false);
         }",
     );
-    assert_eq!(result.soundness.status, Violated);
+    assert_eq!(result.consistency.status, Violated);
     assert_eq!(
-        result.soundness.evidence.outside_domain,
+        result.consistency.evidence.outside_domain,
         vec![vec![Value::Int(4)]]
     );
+    // The in-domain tests are still realisable and sufficient.
+    assert_eq!(result.realisability.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
@@ -524,7 +643,7 @@ fn guard_alone_determines_the_integer_domain() {
     assert!(matches!(
         implementation.signature.param_types()[0],
         Ty::Int {
-            domain: IntDomain::Stated { min: 0, max: 3 },
+            domain: IntDomain::Stated { min: 0, max: 3, .. },
             ..
         }
     ));
@@ -549,8 +668,13 @@ fn guard_alone_determines_the_integer_domain() {
         &parsed.skipped,
         &space,
     );
-    assert_eq!(result.metadata.input_domain_size, 4);
-    assert_eq!(result.soundness.status, Satisfied);
+    // Without finalization the cut points are the guard's bounds
+    // and the body's 0: the rows are 0, the representative 1 of
+    // the interior interval (0, 3), and 3. The test at 2 is inside
+    // the stated span, so consistency accepts it; it becomes a
+    // row only when finalization adds the test literals as cuts.
+    assert_eq!(result.metadata.input_domain_size, 3);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
@@ -568,7 +692,7 @@ fn comparison_guards_determine_the_integer_domain() {
     assert!(matches!(
         implementation.signature.param_types()[0],
         Ty::Int {
-            domain: IntDomain::Stated { min: 0, max: 3 },
+            domain: IntDomain::Stated { min: 0, max: 3, .. },
             ..
         }
     ));
@@ -577,9 +701,12 @@ fn comparison_guards_determine_the_integer_domain() {
 #[test]
 fn half_bounded_guard_composes_with_inference() {
     // A one-sided guard no longer rejects the run: the guard stays
-    // as a precondition condition (filtering the representative
-    // point -1 out of the domain) and the parameter takes an
-    // inferred point set from the literals in play.
+    // as a precondition condition and the parameter takes an
+    // inferred partition from the literals in play. The literal 0
+    // is the only cut point; -1 and 1 represent the intervals on
+    // either side of it. The precondition filters -1 out of the
+    // checked domain, but 1 stays — and the single test at 0 does
+    // not pin the behavior there, so sufficiency fails on it.
     let result = inspect_bounded(
         "fn f(n: i32) -> bool {
             assert!(n >= 0);
@@ -594,11 +721,15 @@ fn cases() {
 ",
     );
     assert_eq!(result.metadata.inferred_domains.len(), 1);
-    assert_eq!(result.metadata.inferred_domains[0].points, [-1, 0]);
-    assert_eq!(result.metadata.inferred_domains[0].representative, Some(-1));
-    assert_eq!(result.metadata.input_domain_size, 1);
-    assert_eq!(result.soundness.status, Satisfied);
-    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.metadata.inferred_domains[0].points, [-1, 0, 1]);
+    assert_eq!(result.metadata.inferred_domains[0].cut_points, [0]);
+    assert_eq!(result.metadata.input_domain_size, 2);
+    assert_eq!(result.consistency.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(ambiguity)) = result.sufficiency.evidence else {
+        panic!("expected two witnesses");
+    };
+    assert_eq!(ambiguity.inputs, [Value::Int(1)]);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
@@ -621,7 +752,7 @@ fn bool_precondition_filters_the_domain() {
         100_000,
     );
     assert_eq!(result.metadata.input_domain_size, 3);
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
         panic!("expected a unique representative");
@@ -631,8 +762,9 @@ fn bool_precondition_filters_the_domain() {
 
 #[test]
 fn inferred_domain_before_finalize_uses_body_literals_only() {
-    // The body's comparisons contribute 13 and 20; the representative
-    // is the smallest interior gap, 14. Test literals join only when
+    // The body's comparisons contribute the cut points 13 and 20;
+    // the rows add a representative for each non-empty interval
+    // they split the u32 range into. Test literals join only when
     // finalize_domains runs.
     let implementation = parse_implementation(
         "fn is_teen(age: u32) -> bool { age > 13 && age < 20 }",
@@ -642,12 +774,9 @@ fn inferred_domain_before_finalize_uses_body_literals_only() {
     assert!(matches!(
         &implementation.signature.param_types()[0],
         Ty::Int {
-            domain: IntDomain::Inferred {
-                points,
-                representative: Some(14)
-            },
+            domain: IntDomain::Inferred { cuts, rows },
             ..
-        } if *points == [13, 14, 20]
+        } if *cuts == [13, 20] && *rows == [12, 13, 14, 20, 21]
     ));
 }
 
@@ -667,67 +796,66 @@ fn inferred_domain_merges_body_and_test_literals() {
     assert_eq!(result.metadata.inferred_domains.len(), 1);
     let inferred = &result.metadata.inferred_domains[0];
     assert_eq!(inferred.parameter, "age");
-    assert_eq!(inferred.points, [10, 11, 13, 19, 20]);
-    assert_eq!(inferred.representative, Some(11));
-    assert_eq!(result.metadata.input_domain_size, 5);
-    assert_eq!(result.soundness.status, Satisfied);
-    // Within C_7 the only passing behavior is the two-point one; the
-    // behavior that also accepts 11 needs eight nodes.
-    assert_eq!(result.sufficiency.status, Satisfied);
-    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
-        panic!("expected a unique representative");
+    // The cut points are the literals from the body and the tests;
+    // the rows add one representative per non-empty interval.
+    assert_eq!(inferred.cut_points, [10, 13, 19, 20]);
+    assert_eq!(inferred.points, [9, 10, 11, 13, 14, 19, 20, 21]);
+    assert_eq!(result.metadata.input_domain_size, 8);
+    assert_eq!(result.consistency.status, Satisfied);
+    // With ordering predicates in the grammar, range behaviors
+    // are realisable in C_7 — and the first passing one disagrees
+    // with the two-point behavior on the interval representative
+    // 11, so the tests no longer determine one behavior.
+    assert_eq!(result.realisability.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Violated);
+    let Some(SufficiencyEvidence::Ambiguous(ambiguity)) = result.sufficiency.evidence else {
+        panic!("expected two witnesses");
     };
-    assert_eq!(example.body, "((age == 13) || (age == 19))");
-    assert_eq!(example.truth_table, [false, false, true, true, false]);
+    assert_eq!(
+        ambiguity.witnesses,
+        [
+            "((age > 10) && (age <= 19))",
+            "((age == 13) || (age == 19))",
+        ]
+    );
+    assert_eq!(ambiguity.inputs, [Value::Int(11)]);
+    assert_eq!(ambiguity.outputs, [Value::Bool(true), Value::Bool(false)]);
     // The body itself uses ordering comparisons, which conformance
     // cannot lower; inference still used their literals.
     assert_eq!(result.implementation_conformance.status, Unsupported);
 }
 
 #[test]
-fn representative_point_distinguishes_once_the_grammar_can_express_it() {
-    // At eight nodes the negated pair !(age == 10 || age == 20)
-    // becomes expressible, and it disagrees with the two-point
-    // behavior exactly at the representative point.
-    let mut implementation = parse_implementation(
+fn interval_representative_distinguishes_behaviors_at_seven_nodes() {
+    // The representative 11 samples the interval (10, 13). The
+    // range behavior (age > 10) && (age <= 19) and the two-point
+    // behavior agree on every tested value but disagree at 11,
+    // and both are in C_7 now that ordering predicates are atoms —
+    // under point predicates alone, no distinguishing behavior
+    // existed at seven nodes.
+    let result = inspect_bounded(
         "fn is_teen(age: u32) -> bool { age > 13 && age < 20 }",
         "is_teen",
-    )
-    .unwrap();
-    let parsed = parse_tests(
         "#[test] fn cases() {
             assert_eq!(is_teen(10), false);
             assert_eq!(is_teen(13), true);
             assert_eq!(is_teen(19), true);
             assert_eq!(is_teen(20), false);
         }",
-        &implementation.signature,
-    )
-    .unwrap();
-    let tests = parsed.cases;
-    implementation.finalize_domains(&tests).unwrap();
-    let signature = &implementation.signature;
-    let space = generate_typed(signature.param_types(), 8, 100_000);
-    let body = implementation.body.as_ref().map_err(ToString::to_string);
-    let result = analyze(
-        signature,
-        body.as_ref().map_err(String::as_str).copied(),
-        &tests,
-        &parsed.skipped,
-        &space,
     );
     assert_eq!(result.sufficiency.status, Violated);
     let Some(SufficiencyEvidence::Ambiguous(ambiguity)) = result.sufficiency.evidence else {
         panic!("expected two witnesses");
     };
     assert_eq!(ambiguity.inputs, [Value::Int(11)]);
-    assert_eq!(ambiguity.outputs, [Value::Bool(false), Value::Bool(true)]);
+    assert_eq!(ambiguity.outputs, [Value::Bool(true), Value::Bool(false)]);
 }
 
 #[test]
 fn inferred_domain_from_test_literals_only() {
     // The body compares nothing; the tests' 5 and 9 are the whole
-    // literal set, and 6 is the representative between them.
+    // cut-point set. The rows add the representatives of the
+    // intervals below, between, and above them.
     let result = inspect_bounded(
         "fn f(n: i32) -> bool { true }",
         "f",
@@ -737,17 +865,21 @@ fn inferred_domain_from_test_literals_only() {
         }",
     );
     let inferred = &result.metadata.inferred_domains[0];
-    assert_eq!(inferred.points, [5, 6, 9]);
-    assert_eq!(inferred.representative, Some(6));
+    assert_eq!(inferred.cut_points, [5, 9]);
+    assert_eq!(inferred.points, [4, 5, 6, 9, 10]);
     assert_eq!(result.sufficiency.status, Violated);
     let Some(SufficiencyEvidence::Ambiguous(ambiguity)) = result.sufficiency.evidence else {
         panic!("expected two witnesses");
     };
-    assert_eq!(ambiguity.inputs, [Value::Int(6)]);
+    // The constant-true behavior and (n >= 5) agree on both tests
+    // and first disagree at the representative below the span.
+    assert_eq!(ambiguity.inputs, [Value::Int(4)]);
 }
 
 #[test]
-fn representative_falls_below_a_consecutive_literal_span() {
+fn consecutive_literals_sample_both_outer_intervals() {
+    // Consecutive cut points have no interval between them, but
+    // the intervals outside the span still get representatives.
     let result = inspect_bounded(
         "fn f(n: i32) -> bool { n == 5 || n == 6 }",
         "f",
@@ -757,8 +889,8 @@ fn representative_falls_below_a_consecutive_literal_span() {
         }",
     );
     let inferred = &result.metadata.inferred_domains[0];
-    assert_eq!(inferred.points, [4, 5, 6]);
-    assert_eq!(inferred.representative, Some(4));
+    assert_eq!(inferred.cut_points, [5, 6]);
+    assert_eq!(inferred.points, [4, 5, 6, 7]);
 }
 
 #[test]
@@ -779,10 +911,12 @@ fn stated_and_inferred_domains_coexist() {
     assert_eq!(result.metadata.inferred_domains.len(), 1);
     let inferred = &result.metadata.inferred_domains[0];
     assert_eq!(inferred.parameter, "b");
-    assert_eq!(inferred.points, [6, 7, 8]);
-    assert_eq!(inferred.representative, Some(6));
-    assert_eq!(result.metadata.input_domain_size, 12);
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(inferred.cut_points, [7, 8]);
+    assert_eq!(inferred.points, [6, 7, 8, 9]);
+    // a's stated span is cut at every tested value (rows 0..=3);
+    // b's partition has four rows.
+    assert_eq!(result.metadata.input_domain_size, 16);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
@@ -828,7 +962,7 @@ fn cases() {
 ",
     );
     assert_eq!(result.metadata.signature, "fn classify(n: i32) -> i32");
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::UniqueValued(example)) = &result.sufficiency.evidence else {
         panic!(
@@ -864,7 +998,7 @@ fn cases() {
 }
 ",
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::UniqueValued(example)) = &result.sufficiency.evidence else {
         panic!(
@@ -901,7 +1035,7 @@ fn cases() {
 }
 ",
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::UniqueValued(example)) = &result.sufficiency.evidence else {
         panic!(
@@ -932,7 +1066,7 @@ fn cases() {
 }
 ",
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     // The passthrough and an if that agrees on both tested rows
     // differ at Some(false), which no test pins down.
     assert_eq!(result.sufficiency.status, Violated);
@@ -965,7 +1099,10 @@ fn cases() {
 }
 ",
     );
-    assert_eq!(result.soundness.status, Violated);
+    // Consistent tests, but no candidate in C_7 realises them:
+    // that is realisability's verdict, not consistency's.
+    assert_eq!(result.consistency.status, Satisfied);
+    assert_eq!(result.realisability.status, Violated);
     assert_eq!(result.sufficiency.status, Unknown);
     assert_eq!(result.implementation_conformance.status, Satisfied);
 }
@@ -987,7 +1124,7 @@ fn cases() {
 }
 ",
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Violated);
     let failure = result
@@ -1020,7 +1157,7 @@ fn cases() {
 }
 ",
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     assert_eq!(result.implementation_conformance.status, Unsupported);
 }
@@ -1038,7 +1175,7 @@ fn negative_cases_eliminate_candidates() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Violated);
     let Some(SufficiencyEvidence::Ambiguous(example)) = result.sufficiency.evidence else {
         panic!("expected distinguishing witnesses");
@@ -1059,7 +1196,7 @@ fn positive_and_negative_cases_together_can_pin_a_behavior() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
     let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
         panic!("expected a unique representative");
@@ -1080,8 +1217,8 @@ fn requiring_and_excluding_one_value_is_inconsistent() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Inconsistent);
-    let [conflict] = result.soundness.evidence.contradictions.as_slice() else {
+    assert_eq!(result.consistency.status, Inconsistent);
+    let [conflict] = result.consistency.evidence.contradictions.as_slice() else {
         panic!("expected exactly one contradiction");
     };
     assert_eq!(conflict.inputs, [Value::Bool(true)]);
@@ -1126,16 +1263,17 @@ fn an_unreadable_suite_does_not_earn_empty_suite_verdicts() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Unknown);
+    assert_eq!(result.consistency.status, Unknown);
     assert!(
         result
-            .soundness
+            .consistency
             .reason
             .as_deref()
             .is_some_and(|reason| reason.contains("No readable tests")),
         "{:?}",
-        result.soundness.reason
+        result.consistency.reason
     );
+    assert_eq!(result.realisability.status, Unknown);
     assert_eq!(result.sufficiency.status, Unknown);
     assert_eq!(result.metadata.skipped_tests.len(), 2);
     assert_eq!(
@@ -1163,7 +1301,7 @@ fn a_partially_readable_suite_reports_its_skips_and_proceeds() {
         7,
         100_000,
     );
-    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.metadata.skipped_tests.len(), 1);
     assert_eq!(
         result.metadata.skipped_tests[0].reason,

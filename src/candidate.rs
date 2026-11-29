@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::ir::{Expr, Ty, Value, ValueExpr};
+use crate::ir::{CmpOp, Expr, Ty, Value, ValueExpr};
 use crate::semantics::{assignments, inputs};
 
 /// Visited portion of the bounded expression class at a fixed arity.
@@ -15,6 +15,7 @@ pub struct CandidateSpace {
     candidates: Vec<Expr>,
     truncated: bool,
     generated_count: usize,
+    over_cap: bool,
 }
 
 impl CandidateSpace {
@@ -28,6 +29,15 @@ impl CandidateSpace {
     #[must_use]
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Returns whether exploration was skipped entirely because
+    /// the domain has more rows than the candidate checks range
+    /// over. The space then holds no candidates and visited
+    /// nothing; the domain size still reports the row count.
+    #[must_use]
+    pub fn over_cap(&self) -> bool {
+        self.over_cap
     }
 
     /// Counts visited expressions before truth-table deduplication.
@@ -99,6 +109,7 @@ pub fn generate(arity: usize, max_nodes: usize, max_candidates: usize) -> Candid
         candidates: Vec::new(),
         truncated: false,
         generated_count: 0,
+        over_cap: false,
     };
     let mut entries = Vec::<Entry>::new();
     let mut offsets = vec![0];
@@ -161,6 +172,7 @@ enum TypedNode {
     Lit(bool),
     Var(usize),
     Pred(usize, Value),
+    Cmp(usize, CmpOp, i64),
     Not(usize),
     And(usize, usize),
     Or(usize, usize),
@@ -181,6 +193,7 @@ fn typed_to_expr(node: &TypedNode, entries: &[TypedEntry]) -> Expr {
         TypedNode::Lit(value) => Expr::Lit(*value),
         TypedNode::Var(index) => Expr::Var(*index),
         TypedNode::Pred(index, value) => Expr::Is(*index, value.clone()),
+        TypedNode::Cmp(index, op, value) => Expr::Cmp(*index, *op, *value),
         TypedNode::Not(index) => Expr::Not(child(*index)),
         TypedNode::And(left, right) => Expr::And(child(*left), child(*right)),
         TypedNode::Or(left, right) => Expr::Or(child(*left), child(*right)),
@@ -196,6 +209,15 @@ fn typed_row_table(rows: &[Vec<Value>], index: usize, expected: &Value) -> u64 {
     })
 }
 
+fn typed_cmp_table(rows: &[Vec<Value>], index: usize, op: CmpOp, expected: i64) -> u64 {
+    rows.iter().enumerate().fold(0, |table, (row, input)| {
+        let Some(Value::Int(value)) = input.get(index) else {
+            panic!("variable index {index} must hold an integer value");
+        };
+        table | (u64::from(op.apply(*value, expected)) << row)
+    })
+}
+
 #[expect(
     clippy::indexing_slicing,
     reason = "Operand indices reference completed layers, whose entries are all initialized, as in generate."
@@ -206,6 +228,7 @@ fn typed_table(node: &TypedNode, entries: &[TypedEntry], rows: &[Vec<Value>], ma
         TypedNode::Lit(true) => mask,
         TypedNode::Var(index) => typed_row_table(rows, *index, &Value::Bool(true)),
         TypedNode::Pred(index, value) => typed_row_table(rows, *index, value),
+        TypedNode::Cmp(index, op, value) => typed_cmp_table(rows, *index, *op, *value),
         TypedNode::Not(index) => !entries[*index].table & mask,
         TypedNode::And(left, right) => entries[*left].table & entries[*right].table,
         TypedNode::Or(left, right) => entries[*left].table | entries[*right].table,
@@ -224,41 +247,75 @@ fn typed_leaves(types: &[Ty]) -> Vec<TypedNode> {
         .collect()
 }
 
+/// The size-three atoms of the typed grammar, in parameter order.
+/// Each predicate constant contributes a point predicate; an
+/// integer constant (always one of the parameter domain's cut
+/// points) also contributes the four ordering predicates against
+/// it, in `<`, `<=`, `>`, `>=` order. Representatives of the
+/// intervals between cut points never appear here: an ordering or
+/// equality predicate against a representative would not be
+/// constant on the interval it samples.
 fn typed_predicates(types: &[Ty]) -> Vec<TypedNode> {
     types
         .iter()
         .enumerate()
         .flat_map(|(index, ty)| {
-            if ty.supports_point_predicates() {
-                ty.values()
-                    .into_iter()
-                    .map(|value| TypedNode::Pred(index, value))
-                    .collect()
-            } else {
-                Vec::new()
+            if !ty.supports_point_predicates() {
+                return Vec::new();
             }
+            ty.predicate_constants()
+                .into_iter()
+                .flat_map(|value| {
+                    let mut atoms = vec![TypedNode::Pred(index, value.clone())];
+                    if let Value::Int(cut) = value {
+                        atoms.extend(
+                            [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge]
+                                .into_iter()
+                                .map(|op| TypedNode::Cmp(index, op, cut)),
+                        );
+                    }
+                    atoms
+                })
+                .collect()
         })
         .collect()
 }
 
+/// The number of domain rows for the given parameter types, or
+/// `None` when the product overflows. Callers compare it against
+/// the 64-row cap before enumerating anything: the product itself
+/// is computed from row counts, so an over-cap domain is detected
+/// without building its assignments.
+fn row_product(types: &[Ty]) -> Option<u64> {
+    types
+        .iter()
+        .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()))
+}
+
 /// Enumerate bounded Boolean expressions over typed parameters, for
 /// signatures that are not all-Boolean. The domain is the cartesian
-/// product of the parameter types' values (at most 64 rows), and each
-/// expression's behavior is a bitset over those rows.
+/// product of the parameter types' rows, and each expression's
+/// behavior is a bitset over those rows.
 ///
 /// Size-one leaves are the Boolean literals and the Boolean parameters.
-/// A point predicate `param == literal` counts as three nodes and is
-/// visited at size three, before negations and binary expressions of
-/// that size. Otherwise the visiting order mirrors [`generate`]: by
-/// increasing node count, negations in operand order, then binary
+/// A predicate counts as three nodes and is visited at size three,
+/// before negations and binary expressions of that size: a point
+/// predicate `param == constant` for each predicate constant, and —
+/// for an integer parameter — the four ordering predicates against
+/// each cut point. Otherwise the visiting order mirrors [`generate`]:
+/// by increasing node count, negations in operand order, then binary
 /// expressions by increasing left operand size, left operand order,
 /// and right operand order, visiting AND before OR for each pair. The
 /// limit counts expressions before behavior deduplication.
 ///
+/// A domain with more than 64 rows is not enumerated at all: the
+/// returned space is marked [`CandidateSpace::over_cap`] and holds
+/// no candidates, so the candidate checks report Unsupported while
+/// the row-independent checks still run.
+///
 /// # Panics
 ///
-/// Panics if the parameter count is outside 1 through 4 or the domain
-/// has more than 64 rows. The frontend rejects both beforehand.
+/// Panics if the parameter count is outside 1 through 4.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together, as in generate. Operand sizes reference completed layers, whose ranges contain only initialized entries."
@@ -273,12 +330,20 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
         "parameter count must be 1 through 4, got {}",
         types.len()
     );
+    let product = row_product(types);
+    if product.is_none_or(|rows| rows > 64) {
+        return CandidateSpace {
+            arity: types.len(),
+            max_nodes,
+            max_candidates,
+            domain_size: usize::try_from(product.unwrap_or(u64::MAX)).unwrap_or(usize::MAX),
+            candidates: Vec::new(),
+            truncated: false,
+            generated_count: 0,
+            over_cap: true,
+        };
+    }
     let rows = assignments(types);
-    assert!(
-        rows.len() <= 64,
-        "domain must have at most 64 rows, got {}",
-        rows.len()
-    );
     let mask = if rows.len() == 64 {
         u64::MAX
     } else {
@@ -292,6 +357,7 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
         candidates: Vec::new(),
         truncated: false,
         generated_count: 0,
+        over_cap: false,
     };
     let leaves = typed_leaves(types);
     let predicates = typed_predicates(types);
@@ -382,6 +448,7 @@ pub struct ValuedCandidateSpace {
     candidates: Vec<ValueExpr>,
     truncated: bool,
     generated_count: usize,
+    over_cap: bool,
 }
 
 impl ValuedCandidateSpace {
@@ -396,6 +463,14 @@ impl ValuedCandidateSpace {
     #[must_use]
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Returns whether exploration was skipped entirely because
+    /// the domain has more rows than the candidate checks range
+    /// over, as in [`CandidateSpace::over_cap`].
+    #[must_use]
+    pub fn over_cap(&self) -> bool {
+        self.over_cap
     }
 
     /// Counts visited expressions before output deduplication.
@@ -446,11 +521,13 @@ struct ValuedEntry {
 /// and branches in their own enumeration order. The limit counts
 /// expressions before output deduplication.
 ///
+/// A domain with more than 64 rows is not enumerated at all, as in
+/// [`generate_typed`]: the returned space is marked
+/// [`ValuedCandidateSpace::over_cap`] and holds no candidates.
+///
 /// # Panics
 ///
-/// Panics if the parameter count is outside 1 through 4 or the
-/// domain has more than 64 rows. The frontend rejects both
-/// beforehand.
+/// Panics if the parameter count is outside 1 through 4.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together, as in generate_typed. Branch sizes reference completed layers, whose ranges contain only initialized entries."
@@ -471,12 +548,20 @@ pub fn generate_valued(
         "parameter count must be 1 through 4, got {}",
         types.len()
     );
+    let product = row_product(types);
+    if product.is_none_or(|rows| rows > 64) {
+        return ValuedCandidateSpace {
+            arity: types.len(),
+            max_nodes,
+            max_candidates,
+            domain_size: usize::try_from(product.unwrap_or(u64::MAX)).unwrap_or(usize::MAX),
+            candidates: Vec::new(),
+            truncated: false,
+            generated_count: 0,
+            over_cap: true,
+        };
+    }
     let rows = assignments(types);
-    assert!(
-        rows.len() <= 64,
-        "domain must have at most 64 rows, got {}",
-        rows.len()
-    );
     let (conditions, pool_truncated) = condition_pool(types, &rows, max_nodes, max_candidates);
 
     let mut space = ValuedCandidateSpace {
@@ -487,6 +572,7 @@ pub fn generate_valued(
         candidates: Vec::new(),
         truncated: pool_truncated,
         generated_count: 0,
+        over_cap: false,
     };
     let mut entries = Vec::<ValuedEntry>::new();
     let mut offsets = vec![0];

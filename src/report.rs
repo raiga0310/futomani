@@ -8,8 +8,8 @@ use std::{
 use serde::Serialize;
 
 use crate::analyzer::{
-    Analysis, CHECK_NAMES, Check, GRAMMAR, GRAMMAR_TYPED, GUARANTEE_SCOPE, GUARANTEE_SCOPE_INT,
-    GUARANTEE_SCOPE_TYPED, Metadata, SufficiencyEvidence,
+    Analysis, CHECK_NAMES, Check, GUARANTEE_SCOPE, GUARANTEE_SCOPE_INT, GUARANTEE_SCOPE_TYPED,
+    Grammar, Metadata, SufficiencyEvidence,
 };
 use crate::contract::{DiagnosticStatus, summarize_skipped};
 use crate::ir::{Signature, Ty, Value};
@@ -79,13 +79,13 @@ struct UnsupportedMetadata<'a> {
     generated_count: usize,
     truncated: Option<bool>,
     verified: [&'static str; 0],
-    not_verified: [&'static str; 3],
+    not_verified: [&'static str; 4],
     guarantee_scope: &'static str,
 }
 
 #[derive(Debug, Serialize)]
 struct RequestedClass {
-    grammar: &'static str,
+    grammar: Grammar,
     max_nodes: usize,
     arity: Option<usize>,
 }
@@ -112,7 +112,13 @@ impl<'a> UnsupportedReport<'a> {
                 signature: signature.map(Signature::rust_source),
                 parameters: signature.map(|signature| signature.params().to_vec()),
                 candidate_class: RequestedClass {
-                    grammar: if typed { GRAMMAR_TYPED } else { GRAMMAR },
+                    grammar: if has_int {
+                        Grammar::OrderingPredicates
+                    } else if typed {
+                        Grammar::PointPredicates
+                    } else {
+                        Grammar::Boolean
+                    },
                     max_nodes,
                     arity,
                 },
@@ -170,7 +176,7 @@ impl<'a> UnsupportedReport<'a> {
             "{}",
             style.metadata(
                 "Requested candidate class C_k:",
-                format_args!(" {}", class.grammar)
+                format_args!(" {}", class.grammar.describe())
             )
         )?;
         writeln!(
@@ -179,9 +185,7 @@ impl<'a> UnsupportedReport<'a> {
             style.metadata("Maximum nodes:", format_args!(" {}", class.max_nodes))
         )?;
         if let (Some(arity), Some(size)) = (class.arity, meta.input_domain_size) {
-            // The grammar string doubles as the typed marker: reports
-            // for typed signatures use the typed grammar wording.
-            let assignments = if class.grammar == GRAMMAR {
+            let assignments = if class.grammar == Grammar::Boolean {
                 "Boolean assignments"
             } else {
                 "domain assignments"
@@ -249,7 +253,7 @@ fn write_sufficiency_evidence(
     match evidence {
         Some(SufficiencyEvidence::Unique(example)) => {
             writeln!(out, "  {} {}", style.label("Representative:"), example.body)?;
-            let table_label = if meta.candidate_class.grammar == GRAMMAR {
+            let table_label = if meta.candidate_class.grammar == Grammar::Boolean {
                 "Truth table (false-first input order):"
             } else {
                 "Truth table (domain order):"
@@ -306,9 +310,9 @@ pub fn write_styled_text(
     let meta = &analysis.metadata;
     write_analysis_header(out, meta, style)?;
 
-    let [soundness, sufficiency, conformance] = CHECK_NAMES;
-    write_check(out, 'A', soundness, &analysis.soundness, style)?;
-    let evidence = &analysis.soundness.evidence;
+    let [consistency, realisability, sufficiency, conformance] = CHECK_NAMES;
+    write_check(out, "A1", consistency, &analysis.consistency, style)?;
+    let evidence = &analysis.consistency.evidence;
     writeln!(
         out,
         "  {} {}",
@@ -342,12 +346,14 @@ pub fn write_styled_text(
         )?;
     }
 
-    write_check(out, 'B', sufficiency, &analysis.sufficiency, style)?;
+    write_check(out, "A2", realisability, &analysis.realisability, style)?;
+
+    write_check(out, "B", sufficiency, &analysis.sufficiency, style)?;
     write_sufficiency_evidence(out, meta, analysis.sufficiency.evidence.as_ref(), style)?;
 
     write_check(
         out,
-        'C',
+        "C",
         conformance,
         &analysis.implementation_conformance,
         style,
@@ -394,7 +400,10 @@ fn write_analysis_header(
     writeln!(
         out,
         "{}",
-        style.metadata("Candidate class C_k:", format_args!(" {}", class.grammar))
+        style.metadata(
+            "Candidate class C_k:",
+            format_args!(" {}", class.grammar.describe())
+        )
     )?;
     writeln!(
         out,
@@ -402,7 +411,7 @@ fn write_analysis_header(
         style.metadata("Maximum nodes:", format_args!(" {}; ", class.max_nodes)),
         style.metadata("arity:", format_args!(" {}", class.arity))
     )?;
-    let assignments = if class.grammar == GRAMMAR {
+    let assignments = if class.grammar == Grammar::Boolean {
         "Boolean assignments"
     } else {
         "domain assignments"
@@ -428,33 +437,7 @@ fn write_analysis_header(
             style.metadata("Precondition domains:", format_args!(" {domains}"))
         )?;
     }
-    if !meta.inferred_domains.is_empty() {
-        let domains = meta
-            .inferred_domains
-            .iter()
-            .map(|domain| {
-                let points = domain
-                    .points
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                match domain.representative {
-                    Some(rep) => format!(
-                        "{} in {{{points}}} (representative {rep} stands for every value equal to no literal)",
-                        domain.parameter
-                    ),
-                    None => format!("{} in {{{points}}}", domain.parameter),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        writeln!(
-            out,
-            "{}",
-            style.metadata("Inferred domains:", format_args!(" {domains}"))
-        )?;
-    }
+    write_inferred_domains(out, meta, style)?;
     writeln!(
         out,
         "{}",
@@ -487,9 +470,53 @@ fn write_analysis_header(
     )
 }
 
+/// The "Inferred domains:" header line: each inferred partition
+/// as its rows, with the cut points named when there are any.
+fn write_inferred_domains(
+    out: &mut impl Write,
+    meta: &Metadata,
+    style: TextStyle,
+) -> io::Result<()> {
+    if meta.inferred_domains.is_empty() {
+        return Ok(());
+    }
+    let domains = meta
+        .inferred_domains
+        .iter()
+        .map(|domain| {
+            let points = domain
+                .points
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if domain.cut_points.is_empty() {
+                format!("{} in {{{points}}}", domain.parameter)
+            } else {
+                let cuts = domain
+                    .cut_points
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{} in {{{points}}} (cut points {cuts} split the domain; the remaining values each sample one interval)",
+                    domain.parameter
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        out,
+        "{}",
+        style.metadata("Inferred domains:", format_args!(" {domains}"))
+    )
+}
+
 fn write_check(
     out: &mut impl Write,
-    letter: char,
+    letter: &str,
     name: &str,
     check: &Check<impl Sized>,
     style: TextStyle,

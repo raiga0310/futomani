@@ -1,11 +1,16 @@
 {
-  "soundness": {
+  "consistency": {
     "status": "Unknown",
     "reason": "No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
     "evidence": {
       "duplicate_count": 0,
       "contradictions": []
     }
+  },
+  "realisability": {
+    "status": "Unknown",
+    "reason": "No readable tests: realisability is not checked until at least one test can be read.",
+    "evidence": null
   },
   "sufficiency": {
     "status": "Unknown",
@@ -45,7 +50,8 @@
       "Implementation–Test Conformance"
     ],
     "not_verified": [
-      "Test Soundness",
+      "Test Consistency",
+      "Test Realisability",
       "Test Sufficiency"
     ],
     "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."

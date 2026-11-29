@@ -1,11 +1,16 @@
 {
-  "soundness": {
+  "consistency": {
     "status": "Satisfied",
     "reason": null,
     "evidence": {
       "duplicate_count": 0,
       "contradictions": []
     }
+  },
+  "realisability": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
   },
   "sufficiency": {
     "status": "Satisfied",
@@ -41,7 +46,8 @@
     "generated_count": 8427,
     "truncated": false,
     "verified": [
-      "Test Soundness",
+      "Test Consistency",
+      "Test Realisability",
       "Test Sufficiency"
     ],
     "not_verified": [

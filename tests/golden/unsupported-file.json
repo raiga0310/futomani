@@ -16,7 +16,8 @@
     "truncated": null,
     "verified": [],
     "not_verified": [
-      "Test Soundness",
+      "Test Consistency",
+      "Test Realisability",
       "Test Sufficiency",
       "Implementation–Test Conformance"
     ],

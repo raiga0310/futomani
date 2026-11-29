@@ -1,22 +1,28 @@
 Target: is_teen
 Signature: fn is_teen(age: u32) -> bool
-Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
+Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, parameter ordering predicates, !, &&, ||, and parentheses
 Maximum nodes: 7; arity: 1
-Input domain: all 5 domain assignments
-Inferred domains: age in {10, 11, 13, 19, 20} (representative 11 stands for every value equal to no literal)
-Exploration: 3233 expressions visited (cap: 100000, truncated: false)
+Input domain: all 8 domain assignments
+Inferred domains: age in {9, 10, 11, 13, 14, 19, 20, 21} (cut points 10, 13, 19, 20 split the domain; the remaining values each sample one interval)
+Exploration: 6698 expressions visited (cap: 100000, truncated: false)
 Guarantee scope: C_k at the stated node bound
 
-A. Test Soundness: Satisfied
+A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 0
 
-B. Test Sufficiency: Satisfied
-  Representative: ((age == 13) || (age == 19))
-  Truth table (domain order): [false, false, true, true, false]
+A2. Test Realisability: Satisfied
+
+B. Test Sufficiency: Violated
+  Witness: ((age > 10) && (age <= 19)) → true
+  Witness: ((age == 13) || (age == 19)) → false
+  Distinguishing input: (11)
+  Suggested additional test:
+  assert_eq!(is_teen(11), /* expected: your call */);
+  You decide the expected value because there is no specification.
 
 C. Implementation–Test Conformance: Unsupported
   Unsupported: only && and || are supported binary operators
 
-Verified: Test Soundness, Test Sufficiency
+Verified: Test Consistency, Test Realisability, Test Sufficiency
 Not verified: Implementation–Test Conformance
-Guarantee scope: Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred point sets. An inferred point set holds the literals the tests and the body compare against the parameter, plus one representative value; within C_k a value equal to no literal is indistinguishable from the representative, so sufficiency over an inferred set speaks about those points, not about a span the code never stated. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Guarantee scope: Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred domains. An inferred domain is split by its cut points, the literals the tests and the body compare against the parameter, and the analysis ranges over the cut points and one representative of each interval between them. Every candidate predicate is constant on an interval, so within C_k a representative speaks for its whole interval; the code stated no span, so nothing is claimed about the function itself between cut points. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

@@ -1,16 +1,18 @@
 Target: is_zero
 Signature: fn is_zero(n: i32) -> bool
-Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
+Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, parameter ordering predicates, !, &&, ||, and parentheses
 Maximum nodes: 7; arity: 1
-Input domain: all 4 domain assignments
+Input domain: all 3 domain assignments
 Precondition domains: n in 0..=3
-Exploration: 3034 expressions visited (cap: 100000, truncated: false)
+Exploration: 4288 expressions visited (cap: 100000, truncated: false)
 Guarantee scope: C_k at the stated node bound
 
-A. Test Soundness: Violated
+A1. Test Consistency: Violated
   Some tests assert behavior outside the function's precondition domain; the function makes no promise there.
   Duplicate test cases ignored: 0
   Outside the precondition domain: (4)
+
+A2. Test Realisability: Satisfied
 
 B. Test Sufficiency: Violated
   Witness: true → true
@@ -22,6 +24,6 @@ B. Test Sufficiency: Violated
 
 C. Implementation–Test Conformance: Satisfied
 
-Verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
+Verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
 Not verified: none
 Guarantee scope: Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

@@ -9,7 +9,7 @@
 
 use contract_lens::{
     candidate::{generate, generate_typed, generate_valued},
-    ir::{IntDomain, Ty, Value},
+    ir::{Expr, IntDomain, Ty, Value},
     semantics::{assignments, behavior},
 };
 
@@ -81,19 +81,23 @@ fn enum_parameter_space_matches_the_option_shape() {
 
 #[test]
 fn bounded_integer_space_covers_all_sixteen_behaviors() {
-    // A four-value domain has sixteen possible behaviors; point
+    // A four-row domain has sixteen possible behaviors; point
     // predicates reach all of them within seven nodes (a three-row
-    // behavior is the negation of a one-row predicate).
+    // behavior is the negation of a one-row predicate). The span
+    // 0..=3 is cut at every value, so the rows are the span itself.
     let space = generate_typed(
         &[Ty::Int {
             name: "i32".to_owned(),
-            domain: IntDomain::Stated { min: 0, max: 3 },
+            domain: IntDomain::stated(0, 3, &[0, 1, 2, 3]),
         }],
         7,
         100_000,
     );
     assert!(!space.truncated());
-    assert_eq!(space.generated_count(), 3_034);
+    // Five atoms per cut point (==, <, <=, >, >=) over four cut
+    // points: twenty atoms, against four before interval
+    // semantics.
+    assert_eq!(space.generated_count(), 6_698);
     assert_eq!(space.candidates().len(), 16);
     assert_eq!(space.domain_size(), 4);
 }
@@ -106,14 +110,11 @@ fn bounded_integer_space_covers_all_sixteen_behaviors() {
 fn valued_exploration_completes_with_pinned_counts() {
     let int_param = Ty::Int {
         name: "i32".to_string(),
-        domain: IntDomain::Stated { min: 0, max: 3 },
+        domain: IntDomain::stated(0, 3, &[0, 1, 2, 3]),
     };
     let int_return = Ty::Int {
         name: "i32".to_string(),
-        domain: IntDomain::Inferred {
-            points: Vec::new(),
-            representative: None,
-        },
+        domain: IntDomain::inferred(i64::from(i32::MIN), i64::from(i32::MAX), &[]),
     };
     let space = generate_valued(
         &[int_param],
@@ -123,8 +124,8 @@ fn valued_exploration_completes_with_pinned_counts() {
         100_000,
     );
     assert!(!space.truncated());
-    assert_eq!(space.generated_count(), 309);
-    assert_eq!(space.candidates().len(), 21);
+    assert_eq!(space.generated_count(), 327);
+    assert_eq!(space.candidates().len(), 23);
     assert_eq!(space.domain_size(), 4);
 
     let option = Ty::Option(Box::new(Ty::Bool));
@@ -140,4 +141,84 @@ fn valued_exploration_completes_with_pinned_counts() {
     assert_eq!(space.generated_count(), 1_355);
     assert_eq!(space.candidates().len(), 83);
     assert_eq!(space.domain_size(), 9);
+}
+
+/// The `is_teen` partition: cut points 10, 13, 19, 20 over the
+/// u32 range give eight rows. With ordering predicates among the
+/// atoms, the closed-range behavior `13 <= age <= 19` is a
+/// candidate of `C_7` — it needed point predicates alone before,
+/// which cannot express it at any size that stays readable.
+#[test]
+fn interval_space_reaches_the_closed_range() {
+    let age = Ty::Int {
+        name: "u32".to_owned(),
+        domain: IntDomain::inferred(0, 4_294_967_295, &[10, 13, 19, 20]),
+    };
+    let space = generate_typed(std::slice::from_ref(&age), 7, 100_000);
+    assert!(!space.truncated());
+    assert!(!space.over_cap());
+    assert_eq!(space.domain_size(), 8);
+    assert_eq!(space.generated_count(), 6_698);
+    assert_eq!(space.candidates().len(), 83);
+    let rows = assignments(&[age]);
+    let closed_range = [false, false, false, true, true, true, false, false];
+    assert!(
+        space
+            .candidates()
+            .iter()
+            .any(|candidate| behavior(candidate, &rows) == closed_range),
+        "the closed range must be realisable in C_7"
+    );
+}
+
+/// Predicate constants are cut points only: no candidate may
+/// compare a parameter against a value that merely represents an
+/// interval, because such a predicate is not constant on the
+/// interval it would claim to speak for.
+#[test]
+fn representatives_never_become_predicate_constants() {
+    fn constants(expr: &Expr, found: &mut Vec<i64>) {
+        match expr {
+            Expr::Is(_, Value::Int(value)) | Expr::Cmp(_, _, value) => found.push(*value),
+            Expr::Is(_, _) | Expr::Lit(_) | Expr::Var(_) => {}
+            Expr::Not(child) => constants(child, found),
+            Expr::And(left, right) | Expr::Or(left, right) => {
+                constants(left, found);
+                constants(right, found);
+            }
+        }
+    }
+
+    let age = Ty::Int {
+        name: "u32".to_owned(),
+        domain: IntDomain::inferred(0, 4_294_967_295, &[10, 13, 19, 20]),
+    };
+    let space = generate_typed(&[age], 7, 100_000);
+    for candidate in space.candidates() {
+        let mut found = Vec::new();
+        constants(candidate, &mut found);
+        assert!(
+            found.iter().all(|value| [10, 13, 19, 20].contains(value)),
+            "candidate {candidate:?} compares against a non-cut value"
+        );
+    }
+}
+
+/// Two integer parameters with eight cut points each have
+/// 17 rows apiece — 289 assignments, past the 64-row cap. The
+/// space is not enumerated at all: it reports over-cap with no
+/// candidates, so the row-independent checks can still run.
+#[test]
+fn interval_rows_above_the_cap_are_not_enumerated() {
+    let cuts: Vec<i64> = (1..=8).map(|step| step * 10).collect();
+    let param = |name: &str| Ty::Int {
+        name: name.to_owned(),
+        domain: IntDomain::inferred(0, 100, &cuts),
+    };
+    let space = generate_typed(&[param("i32"), param("i32")], 7, 100_000);
+    assert!(space.over_cap());
+    assert!(!space.truncated());
+    assert_eq!(space.generated_count(), 0);
+    assert!(space.candidates().is_empty(), "{:?}", space.candidates());
+    assert_eq!(space.domain_size(), 289);
 }

@@ -6,14 +6,16 @@ Input domain: all 4 Boolean assignments
 Exploration: 40 expressions visited (cap: 40, truncated: true)
 Guarantee scope: C_k at the stated node bound
 
-A. Test Soundness: Satisfied
+A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 0
+
+A2. Test Realisability: Satisfied
 
 B. Test Sufficiency: Unknown
   The candidate exploration limit was reached before enumeration finished.
 
 C. Implementation–Test Conformance: Satisfied
 
-Verified: Test Soundness, Implementation–Test Conformance
+Verified: Test Consistency, Test Realisability, Implementation–Test Conformance
 Not verified: Test Sufficiency
 Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

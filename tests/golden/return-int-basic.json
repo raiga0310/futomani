@@ -1,11 +1,16 @@
 {
-  "soundness": {
+  "consistency": {
     "status": "Satisfied",
     "reason": null,
     "evidence": {
       "duplicate_count": 0,
       "contradictions": []
     }
+  },
+  "realisability": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
   },
   "sufficiency": {
     "status": "Satisfied",
@@ -40,7 +45,7 @@
       }
     ],
     "candidate_class": {
-      "grammar": "Return-type constants and parameters, and if expressions whose conditions are Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses",
+      "grammar": "Return-type constants and parameters, and if expressions whose conditions are Boolean literals, parameters, parameter == literal predicates, parameter ordering predicates, !, &&, ||, and parentheses",
       "max_nodes": 7,
       "arity": 1
     },
@@ -49,7 +54,8 @@
     "generated_count": 291,
     "truncated": false,
     "verified": [
-      "Test Soundness",
+      "Test Consistency",
+      "Test Realisability",
       "Test Sufficiency",
       "Implementation–Test Conformance"
     ],

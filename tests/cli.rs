@@ -52,7 +52,8 @@ fn eligible_text_is_deterministic_and_proposes_only_an_input() {
     let first = success(eligible("text"));
     assert_eq!(first, success(eligible("text")));
     let text = String::from_utf8(first).unwrap();
-    assert!(text.contains("A. Test Soundness: Satisfied"));
+    assert!(text.contains("A1. Test Consistency: Satisfied"));
+    assert!(text.contains("A2. Test Realisability: Satisfied"));
     assert!(text.contains("B. Test Sufficiency: Violated"));
     assert!(text.contains("C. Implementation–Test Conformance: Satisfied"));
     assert!(text.contains("Witness: is_adult → true"));
@@ -64,7 +65,8 @@ fn eligible_text_is_deterministic_and_proposes_only_an_input() {
 #[test]
 fn eligible_json_reports_check_statuses_scope_and_witnesses() {
     let report: Value = serde_json::from_slice(&success(eligible("json"))).unwrap();
-    assert_eq!(report["soundness"]["status"], "Satisfied");
+    assert_eq!(report["consistency"]["status"], "Satisfied");
+    assert_eq!(report["realisability"]["status"], "Satisfied");
     assert_eq!(report["sufficiency"]["status"], "Violated");
     assert_eq!(report["implementation_conformance"]["status"], "Satisfied");
     let evidence = &report["sufficiency"]["evidence"]["ambiguous"];
@@ -120,7 +122,8 @@ fn unsupported_body_and_unparseable_inputs_have_different_reports() {
         .unwrap();
     fs::remove_dir(&temp).unwrap();
 
-    assert_eq!(partial["soundness"]["status"], "Satisfied");
+    assert_eq!(partial["consistency"]["status"], "Satisfied");
+    assert_eq!(partial["realisability"]["status"], "Satisfied");
     assert_eq!(partial["sufficiency"]["status"], "Violated");
     assert_eq!(
         partial["implementation_conformance"]["status"],

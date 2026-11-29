@@ -7,9 +7,12 @@ Exploration: 8427 expressions visited (cap: 100000, truncated: false)
 Skipped tests: 2 (1 macro-generated, 1 non-literal arguments)
 Guarantee scope: C_k at the stated node bound
 
-A. Test Soundness: Unknown
+A1. Test Consistency: Unknown
   No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
   Duplicate test cases ignored: 0
+
+A2. Test Realisability: Unknown
+  No readable tests: realisability is not checked until at least one test can be read.
 
 B. Test Sufficiency: Unknown
   No readable tests: sufficiency is not meaningful until at least one test can be read.
@@ -17,5 +20,5 @@ B. Test Sufficiency: Unknown
 C. Implementation–Test Conformance: Satisfied
 
 Verified: Implementation–Test Conformance
-Not verified: Test Soundness, Test Sufficiency
+Not verified: Test Consistency, Test Realisability, Test Sufficiency
 Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

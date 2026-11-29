@@ -1,5 +1,5 @@
 {
-  "soundness": {
+  "consistency": {
     "status": "Inconsistent",
     "reason": "Tests require conflicting outputs.",
     "evidence": {
@@ -18,6 +18,11 @@
         }
       ]
     }
+  },
+  "realisability": {
+    "status": "Unknown",
+    "reason": "Not checked: the tests are inconsistent, so whether a candidate in C_k realises them is not meaningful.",
+    "evidence": null
   },
   "sufficiency": {
     "status": "Unknown",
@@ -52,10 +57,11 @@
     "generated_count": 8427,
     "truncated": false,
     "verified": [
-      "Test Soundness",
+      "Test Consistency",
       "Implementation–Test Conformance"
     ],
     "not_verified": [
+      "Test Realisability",
       "Test Sufficiency"
     ],
     "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."

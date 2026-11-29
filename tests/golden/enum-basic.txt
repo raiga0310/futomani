@@ -6,8 +6,10 @@ Input domain: all 3 domain assignments
 Exploration: 2839 expressions visited (cap: 100000, truncated: false)
 Guarantee scope: C_k at the stated node bound
 
-A. Test Soundness: Satisfied
+A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 0
+
+A2. Test Realisability: Satisfied
 
 B. Test Sufficiency: Satisfied
   Representative: (c == Color::Red)
@@ -15,6 +17,6 @@ B. Test Sufficiency: Satisfied
 
 C. Implementation–Test Conformance: Satisfied
 
-Verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
+Verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
 Not verified: none
 Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

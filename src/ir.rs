@@ -30,44 +30,159 @@ pub enum Ty {
     },
 }
 
-/// The domain of an integer parameter: which values the analysis
+/// The domain of an integer parameter: the values the analysis
 /// ranges over, and where they came from.
+///
+/// A domain is a partition of a range by *cut points* — the
+/// literals the tests, the body, and the guards compare against
+/// the parameter. The *rows* are the cut points plus one
+/// representative of each non-empty interval between them. Every
+/// predicate the candidate grammar builds is constant on an
+/// interval, so for a Boolean return a row speaks for its whole
+/// interval; for a valued return the rows are samples and claim
+/// nothing about the values between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntDomain {
     /// A span stated by a precondition guard in the function body.
+    /// Membership is the whole span; the rows partition it.
     Stated {
         /// Smallest value in the span.
         min: i64,
         /// Largest value in the span.
         max: i64,
+        /// Cut points inside the span, ascending, span ends
+        /// included.
+        cuts: Vec<i64>,
+        /// Row values in ascending order: the cut points and one
+        /// representative of each non-empty interval between them.
+        rows: Vec<i64>,
     },
-    /// A point set inferred from the literals the body compares
-    /// against the parameter and the literals the tests use, plus
-    /// one representative value. Within the candidate grammar a
-    /// value equal to no literal is indistinguishable from the
-    /// representative, so the set is complete for soundness and
-    /// sufficiency while claiming nothing about a span.
+    /// A domain inferred from the literals the body compares
+    /// against the parameter and the literals the tests use,
+    /// partitioned over the type's own range. Membership is the
+    /// row set: an inferred domain claims no span. With no
+    /// literals at all there are no cut points and the rows are
+    /// the type's two extremes.
     Inferred {
-        /// The points in ascending order, representative included.
-        points: Vec<i64>,
-        /// The point standing for every value equal to no literal,
-        /// or `None` when the literal set left none to stand for
-        /// (including the no-literals case, whose points are the
-        /// type's two extremes).
-        representative: Option<i64>,
+        /// Cut points (the literals) in ascending order.
+        cuts: Vec<i64>,
+        /// Row values in ascending order: the cut points and one
+        /// representative of each non-empty interval between them.
+        rows: Vec<i64>,
     },
 }
 
 impl IntDomain {
+    /// A domain stated by a precondition guard: the span
+    /// `min..=max`, partitioned by the given cut points. The span
+    /// ends always cut, and cut points outside the span are
+    /// dropped.
+    #[must_use]
+    pub fn stated(min: i64, max: i64, cuts: &[i64]) -> Self {
+        let mut all = cuts.to_vec();
+        all.push(min);
+        all.push(max);
+        let (cuts, rows) = partition(min, max, &all);
+        Self::Stated {
+            min,
+            max,
+            cuts,
+            rows,
+        }
+    }
+
+    /// A domain inferred from literals, partitioned over the
+    /// type's own range `type_min..=type_max`. Cut points outside
+    /// the range are dropped.
+    #[must_use]
+    pub fn inferred(type_min: i64, type_max: i64, cuts: &[i64]) -> Self {
+        let (cuts, rows) = partition(type_min, type_max, cuts);
+        Self::Inferred { cuts, rows }
+    }
+
+    /// The cut points that split this domain into intervals, in
+    /// ascending order.
+    #[must_use]
+    pub fn cuts(&self) -> &[i64] {
+        match self {
+            Self::Stated { cuts, .. } | Self::Inferred { cuts, .. } => cuts,
+        }
+    }
+
+    /// The row values the analysis ranges over, in ascending
+    /// order: the cut points and the interval representatives.
+    #[must_use]
+    pub fn rows(&self) -> &[i64] {
+        match self {
+            Self::Stated { rows, .. } | Self::Inferred { rows, .. } => rows,
+        }
+    }
+
     /// Whether a value belongs to this domain: inside the span for
-    /// a stated domain, one of the points for an inferred one.
+    /// a stated domain, one of the rows for an inferred one.
     #[must_use]
     pub fn contains(&self, value: i64) -> bool {
         match self {
-            Self::Stated { min, max } => (*min..=*max).contains(&value),
-            Self::Inferred { points, .. } => points.contains(&value),
+            Self::Stated { min, max, .. } => (*min..=*max).contains(&value),
+            Self::Inferred { rows, .. } => rows.binary_search(&value).is_ok(),
         }
     }
+}
+
+/// Splits `lower..=upper` at the given cut points and samples it:
+/// returns the cut points inside the range, ascending and
+/// deduplicated, and the row values — each cut point, plus the
+/// value adjacent to a cut on the inside of each non-empty open
+/// interval between consecutive cut points and of each outer
+/// interval. An interval with no value in it (such as `(c, c + 1)`,
+/// or the space beside a type extreme) gets no representative, and
+/// representatives are computed with checked arithmetic so they
+/// never wrap around a type edge. With no cut points at all, the
+/// rows are the range's two extremes.
+fn partition(lower: i64, upper: i64, cuts: &[i64]) -> (Vec<i64>, Vec<i64>) {
+    let mut cuts: Vec<i64> = cuts
+        .iter()
+        .copied()
+        .filter(|cut| (lower..=upper).contains(cut))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.is_empty() {
+        let mut rows = vec![lower];
+        if upper != lower {
+            rows.push(upper);
+        }
+        return (cuts, rows);
+    }
+    let mut rows = Vec::new();
+    let mut previous: Option<i64> = None;
+    for &cut in &cuts {
+        match previous {
+            // The outer interval `lower..cut`: its largest value
+            // stands for it, when it is non-empty.
+            None => {
+                if let Some(rep) = cut.checked_sub(1).filter(|rep| *rep >= lower) {
+                    rows.push(rep);
+                }
+            }
+            // The open interval `(previous, cut)`: its smallest
+            // value stands for it, when it is non-empty.
+            Some(before) => {
+                if let Some(rep) = before.checked_add(1).filter(|rep| *rep < cut) {
+                    rows.push(rep);
+                }
+            }
+        }
+        rows.push(cut);
+        previous = Some(cut);
+    }
+    // The outer interval above the largest cut point.
+    if let Some(&last) = cuts.last()
+        && let Some(rep) = last.checked_add(1).filter(|rep| *rep <= upper)
+    {
+        rows.push(rep);
+    }
+    (cuts, rows)
 }
 
 impl Ty {
@@ -96,37 +211,23 @@ impl Ty {
         }
     }
 
-    /// Counts this type's values without enumerating them.
+    /// Counts this type's rows without enumerating them. For an
+    /// integer this is the partition's row count, not the size of
+    /// any span the domain came from.
     #[must_use]
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "The span is computed in i128 over i64 bounds, so it cannot overflow: the widest possible span is 2^64."
-    )]
     pub fn domain_len(&self) -> u64 {
         match self {
             Self::Bool => 2,
             Self::Option(inner) => inner.domain_len().saturating_add(1),
             Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
-            Self::Int {
-                domain: IntDomain::Stated { min, max },
-                ..
-            } => {
-                // The full i64 range has 2^64 values, one more than
-                // u64 can hold; saturate there. Callers only compare
-                // against the 64-assignment cap.
-                let span = i128::from(*max) - i128::from(*min) + 1;
-                u64::try_from(span).unwrap_or(u64::MAX)
-            }
-            Self::Int {
-                domain: IntDomain::Inferred { points, .. },
-                ..
-            } => u64::try_from(points.len()).unwrap_or(u64::MAX),
+            Self::Int { domain, .. } => u64::try_from(domain.rows().len()).unwrap_or(u64::MAX),
         }
     }
 
-    /// Enumerates this type's values in domain order: `false` before
-    /// `true`, `None` before the `Some` values in inner order, and
-    /// enum variants in declaration order.
+    /// Enumerates this type's rows in domain order: `false` before
+    /// `true`, `None` before the `Some` values in inner order,
+    /// enum variants in declaration order, and an integer's
+    /// partition rows in ascending order.
     ///
     /// # Panics
     ///
@@ -150,14 +251,37 @@ impl Ty {
                 .iter()
                 .map(|variant| Value::Variant(format!("{name}::{variant}")))
                 .collect(),
-            Self::Int {
-                domain: IntDomain::Stated { min, max },
-                ..
-            } => (*min..=*max).map(Value::Int).collect(),
-            Self::Int {
-                domain: IntDomain::Inferred { points, .. },
-                ..
-            } => points.iter().copied().map(Value::Int).collect(),
+            Self::Int { domain, .. } => domain.rows().iter().copied().map(Value::Int).collect(),
+        }
+    }
+
+    /// The constants the candidate grammar may compare a parameter
+    /// of this type against in a point or ordering predicate. For
+    /// an integer these are the domain's cut points only: a row
+    /// that merely represents an interval is never a predicate
+    /// constant, because `param == representative` is not constant
+    /// on the interval the representative stands for. For the
+    /// finite types every value is a constant.
+    #[must_use]
+    pub fn predicate_constants(&self) -> Vec<Value> {
+        match self {
+            Self::Int { domain, .. } => domain.cuts().iter().copied().map(Value::Int).collect(),
+            _ => self.values(),
+        }
+    }
+
+    /// Whether a value belongs to this type's domain: for an
+    /// integer, membership in its [`IntDomain`]; for the finite
+    /// types, holding a value of the type at all.
+    #[must_use]
+    pub fn contains_value(&self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Bool, Value::Bool(_)) | (Self::Option(_), Value::Option(_)) => true,
+            (Self::Enum { name, variants }, Value::Variant(path)) => variants
+                .iter()
+                .any(|variant| *path == format!("{name}::{variant}")),
+            (Self::Int { domain, .. }, Value::Int(value)) => domain.contains(*value),
+            _ => false,
         }
     }
 
@@ -202,27 +326,23 @@ impl Ty {
     pub fn stated_domain(&self) -> Option<(i64, i64)> {
         match self {
             Self::Int {
-                domain: IntDomain::Stated { min, max },
+                domain: IntDomain::Stated { min, max, .. },
                 ..
             } => Some((*min, *max)),
             _ => None,
         }
     }
 
-    /// The inferred point set of an integer type, as the points
-    /// and the representative; `None` for other types and for
-    /// stated domains.
+    /// The inferred domain of an integer type, as its cut points
+    /// and its rows; `None` for other types and for stated
+    /// domains.
     #[must_use]
-    pub fn inferred_domain(&self) -> Option<(&[i64], Option<i64>)> {
+    pub fn inferred_domain(&self) -> Option<(&[i64], &[i64])> {
         match self {
             Self::Int {
-                domain:
-                    IntDomain::Inferred {
-                        points,
-                        representative,
-                    },
+                domain: IntDomain::Inferred { cuts, rows },
                 ..
-            } => Some((points, *representative)),
+            } => Some((cuts, rows)),
             _ => None,
         }
     }
@@ -572,5 +692,61 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
             render_value_expr(then_branch, params),
             render_value_expr(else_branch, params)
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_samples_each_non_empty_interval() {
+        // Cut points 10, 13, 19, 20 over the u32 range: the outer
+        // interval below 10 and the intervals (10, 13) and (13, 19)
+        // and (20, max] each contribute one representative, while
+        // (19, 20) is empty and contributes none.
+        let domain = IntDomain::inferred(0, 4_294_967_295, &[10, 13, 19, 20]);
+        assert_eq!(domain.cuts(), [10, 13, 19, 20]);
+        assert_eq!(domain.rows(), [9, 10, 11, 13, 14, 19, 20, 21]);
+    }
+
+    #[test]
+    fn partition_without_cut_points_keeps_the_extremes() {
+        let domain = IntDomain::inferred(-5, 7, &[]);
+        assert!(domain.cuts().is_empty(), "{domain:?}");
+        assert_eq!(domain.rows(), [-5, 7]);
+    }
+
+    #[test]
+    fn partition_never_wraps_at_type_edges() {
+        // The space left of i64::MIN and right of i64::MAX is
+        // empty, so neither extreme gains a representative beside
+        // it; (c, c + 1) is empty too.
+        let domain = IntDomain::inferred(i64::MIN, i64::MAX, &[i64::MIN, 0, i64::MAX]);
+        // The representative of (MIN, 0) hugs its lower cut:
+        // MIN + 1, written here as -MAX.
+        assert_eq!(domain.rows(), [i64::MIN, -i64::MAX, 0, 1, i64::MAX]);
+        let adjacent = IntDomain::inferred(0, 255, &[5, 6]);
+        assert_eq!(adjacent.rows(), [4, 5, 6, 7]);
+        let unsigned_edges = IntDomain::inferred(0, 255, &[0, 255]);
+        assert_eq!(unsigned_edges.rows(), [0, 1, 255]);
+    }
+
+    #[test]
+    fn stated_partition_clips_cuts_to_the_span_and_cuts_at_the_ends() {
+        let domain = IntDomain::stated(0, 3, &[-7, 0, 99]);
+        assert_eq!(domain.cuts(), [0, 3]);
+        assert_eq!(domain.rows(), [0, 1, 3]);
+        assert!(domain.contains(2));
+        assert!(!domain.contains(4));
+    }
+
+    #[test]
+    fn inferred_membership_is_the_row_set_not_a_span() {
+        let domain = IntDomain::inferred(0, 100, &[10, 20]);
+        assert!(domain.contains(10));
+        assert!(domain.contains(11));
+        assert!(!domain.contains(12));
+        assert!(!domain.contains(15));
     }
 }

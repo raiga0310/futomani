@@ -279,53 +279,52 @@ pub struct ParsedImplementation {
 }
 
 impl ParsedImplementation {
-    /// Completes the inferred integer domains with the literals the
-    /// tests use, re-picking each representative over the full
-    /// literal set. Domains stated by precondition guards are left
-    /// alone. Call this after [`parse_tests`] and before generating
-    /// candidates; without it, an inferred domain rests on the
-    /// body's literals only.
+    /// Completes the integer domains with the literals the tests
+    /// use: every test literal becomes a cut point of its
+    /// parameter's partition, so a test input inside the domain is
+    /// always one of the analysis rows. Inferred domains are
+    /// rebuilt from the union of the body's and the tests'
+    /// literals; stated domains keep their span and gain the
+    /// tests' literals inside it as cut points. Call this after
+    /// [`parse_tests`] and before generating candidates; without
+    /// it, a domain rests on the body's literals only.
+    ///
+    /// The completed domains may hold more rows than the candidate
+    /// checks range over. That is not an error: generation reports
+    /// it as an over-cap space and the candidate checks answer
+    /// Unsupported, while the row-independent checks still run.
     ///
     /// # Errors
     ///
-    /// Returns [`FrontendError::Unsupported`] when the completed
-    /// domains grow the input domain past the maximum of 64
-    /// assignments.
+    /// This step does not fail; the result type is kept for
+    /// symmetry with the other frontend entry points.
     pub fn finalize_domains(&mut self, tests: &[TestCase]) -> Result<(), FrontendError> {
         for (index, ty) in self.signature.param_types.iter_mut().enumerate() {
-            let Ty::Int {
-                name,
-                domain:
-                    IntDomain::Inferred {
-                        points,
-                        representative,
-                    },
-            } = ty
-            else {
+            let Ty::Int { name, domain } = ty else {
                 continue;
             };
-            let Some((type_min, type_max)) = int_type_range(name) else {
-                continue;
-            };
-            let mut literals: Vec<i64> = self.body_literals.get(index).cloned().unwrap_or_default();
-            for test in tests {
-                if let Some(Value::Int(value)) = test.inputs.get(index) {
-                    literals.push(*value);
+            let test_literals = tests
+                .iter()
+                .filter_map(|test| match test.inputs.get(index) {
+                    Some(Value::Int(value)) => Some(*value),
+                    _ => None,
+                });
+            match domain {
+                IntDomain::Stated { min, max, cuts, .. } => {
+                    let mut all: Vec<i64> = std::mem::take(cuts);
+                    all.extend(test_literals);
+                    *domain = IntDomain::stated(*min, *max, &all);
+                }
+                IntDomain::Inferred { .. } => {
+                    let Some((type_min, type_max)) = int_type_range(name) else {
+                        continue;
+                    };
+                    let mut literals: Vec<i64> =
+                        self.body_literals.get(index).cloned().unwrap_or_default();
+                    literals.extend(test_literals);
+                    *domain = IntDomain::inferred(type_min, type_max, &literals);
                 }
             }
-            let (completed, rep) = inferred_points(&literals, type_min, type_max);
-            *points = completed;
-            *representative = rep;
-        }
-        let domain_size = self
-            .signature
-            .param_types
-            .iter()
-            .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()));
-        if domain_size.is_none_or(|size| size > 64) {
-            return Err(unsupported(
-                "input domain exceeds the maximum of 64 assignments",
-            ));
         }
         Ok(())
     }
@@ -670,14 +669,9 @@ fn parse_signature(
         params.push(name);
         param_types.push(ty);
     }
-    let domain_size = param_types
-        .iter()
-        .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()));
-    if domain_size.is_none_or(|size| size > 64) {
-        return Err(unsupported(
-            "input domain exceeds the maximum of 64 assignments",
-        ));
-    }
+    // The domains' row product is deliberately not gated here: a
+    // product past the candidate cap still yields a signature, and
+    // the row-independent checks run on it.
     Ok(Signature {
         name: signature.ident.to_string(),
         params,
@@ -753,13 +747,10 @@ fn parse_return_type(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
     {
         return Ok(ty.clone());
     }
-    if int_type_range(&name).is_some() {
+    if let Some((type_min, type_max)) = int_type_range(&name) {
         return Ok(Ty::Int {
             name,
-            domain: IntDomain::Inferred {
-                points: Vec::new(),
-                representative: None,
-            },
+            domain: IntDomain::inferred(type_min, type_max, &[]),
         });
     }
     Err(unsupported(
@@ -830,21 +821,20 @@ fn parse_type(
                     "precondition domain {min}..={max} for parameter `{param}` is outside the range of {name}"
                 )));
             }
+            // The body's literals inside the span cut its
+            // partition; the tests' literals join in
+            // finalize_domains.
             return Ok(Ty::Int {
                 name,
-                domain: IntDomain::Stated { min, max },
+                domain: IntDomain::stated(min, max, literals),
             });
         }
-        // No guard states a domain for this parameter: infer a point
-        // set from the literals the body compares against it. The
-        // tests' literals join in finalize_domains.
-        let (points, representative) = inferred_points(literals, type_min, type_max);
+        // No guard states a domain for this parameter: infer the
+        // cut points from the literals the body compares against
+        // it. The tests' literals join in finalize_domains.
         return Ok(Ty::Int {
             name,
-            domain: IntDomain::Inferred {
-                points,
-                representative,
-            },
+            domain: IntDomain::inferred(type_min, type_max, literals),
         });
     }
     Err(unsupported(
@@ -1573,74 +1563,6 @@ fn is_param_expr(expr: &RustExpr, param: &str) -> bool {
         .segments
         .last()
         .is_some_and(|segment| same_name(&segment.ident.to_string(), param))
-}
-
-/// Builds an inferred point set from collected literals: the
-/// literals inside the type's own range, plus one representative
-/// value standing for every value equal to no literal. With no
-/// literals at all, the points are the type's two extremes and
-/// there is no representative.
-fn inferred_points(literals: &[i64], type_min: i64, type_max: i64) -> (Vec<i64>, Option<i64>) {
-    let mut points: Vec<i64> = literals
-        .iter()
-        .copied()
-        .filter(|value| (type_min..=type_max).contains(value))
-        .collect();
-    points.sort_unstable();
-    points.dedup();
-    if points.is_empty() {
-        let mut extremes = vec![type_min];
-        if type_max != type_min {
-            extremes.push(type_max);
-        }
-        return (extremes, None);
-    }
-    let representative = pick_representative(&points, type_min, type_max);
-    if let Some(rep) = representative {
-        let position = points.partition_point(|point| *point < rep);
-        points.insert(position, rep);
-    }
-    (points, representative)
-}
-
-/// Picks the representative for a non-empty, sorted literal set:
-/// the smallest gap inside the literal span first (a suggested test
-/// there reads naturally), then the value just below the span, then
-/// just above it, then the first value of the type the literals do
-/// not already cover.
-fn pick_representative(literals: &[i64], type_min: i64, type_max: i64) -> Option<i64> {
-    for pair in literals.windows(2) {
-        let (Some(&lower), Some(&upper)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
-        if matches!(lower.checked_add(1), Some(next) if next < upper) {
-            return lower.checked_add(1);
-        }
-    }
-    let (Some(&first), Some(&last)) = (literals.first(), literals.last()) else {
-        return None;
-    };
-    if let Some(below) = first.checked_sub(1).filter(|value| *value >= type_min) {
-        return Some(below);
-    }
-    if let Some(above) = last.checked_add(1).filter(|value| *value <= type_max) {
-        return Some(above);
-    }
-    // The literals crowd one end of the type: probe from the other.
-    // At most one probe per literal can collide, so this terminates.
-    let mut candidate = i128::from(type_min);
-    loop {
-        let Ok(value) = i64::try_from(candidate) else {
-            return None;
-        };
-        if value > type_max {
-            return None;
-        }
-        if !literals.contains(&value) {
-            return Some(value);
-        }
-        candidate = candidate.checked_add(1)?;
-    }
 }
 
 /// Reads an enum variant literal, written in full as `Enum::Variant`.

@@ -7,10 +7,11 @@
 //! type may be `bool`, `Option<bool>`, a declared enum, or an
 //! integer type; for an integer return, candidates draw their
 //! constants from the tests and the body.
-//! Soundness asks whether a candidate in `C_k` passes the tests. Sufficiency asks whether the
-//! passing candidates determine one behavior over the input domain within `C_k`. The conformance
-//! check evaluates the implementation on the test inputs. Tests are the only source of expected
-//! outputs.
+//! Consistency asks whether the tests contradict each other or assert behavior outside the
+//! function's precondition domain; realisability asks whether a candidate in `C_k` passes the
+//! tests. Sufficiency asks whether the passing candidates determine one behavior over the input
+//! domain within `C_k`. The conformance check evaluates the implementation on the test inputs.
+//! Tests are the only source of expected outputs.
 //!
 //! Test reading is partial. `assert_eq!` and `assert_ne!` with the call on
 //! either side, `assert!` around a call, `use` aliases, and single-assertion

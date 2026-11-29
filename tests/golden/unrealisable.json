@@ -1,11 +1,16 @@
 {
-  "soundness": {
-    "status": "Violated",
-    "reason": "The tests are mutually consistent, but no expression in C_k realises them. A function outside C_k may still realise them.",
+  "consistency": {
+    "status": "Satisfied",
+    "reason": null,
     "evidence": {
       "duplicate_count": 0,
       "contradictions": []
     }
+  },
+  "realisability": {
+    "status": "Violated",
+    "reason": "The tests are mutually consistent, but no expression in C_k realises them. A function outside C_k may still realise them.",
+    "evidence": null
   },
   "sufficiency": {
     "status": "Unknown",
@@ -34,7 +39,8 @@
     "generated_count": 22140,
     "truncated": false,
     "verified": [
-      "Test Soundness",
+      "Test Consistency",
+      "Test Realisability",
       "Implementation–Test Conformance"
     ],
     "not_verified": [

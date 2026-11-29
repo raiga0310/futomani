@@ -1,5 +1,5 @@
 {
-  "soundness": {
+  "consistency": {
     "status": "Violated",
     "reason": "Some tests assert behavior outside the function's precondition domain; the function makes no promise there.",
     "evidence": {
@@ -11,6 +11,11 @@
         ]
       ]
     }
+  },
+  "realisability": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": null
   },
   "sufficiency": {
     "status": "Violated",
@@ -51,16 +56,17 @@
       }
     ],
     "candidate_class": {
-      "grammar": "Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses",
+      "grammar": "Boolean literals, parameters, parameter == literal predicates, parameter ordering predicates, !, &&, ||, and parentheses",
       "max_nodes": 7,
       "arity": 1
     },
-    "input_domain_size": 4,
+    "input_domain_size": 3,
     "max_candidates": 100000,
-    "generated_count": 3034,
+    "generated_count": 4288,
     "truncated": false,
     "verified": [
-      "Test Soundness",
+      "Test Consistency",
+      "Test Realisability",
       "Test Sufficiency",
       "Implementation–Test Conformance"
     ],

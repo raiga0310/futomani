@@ -217,7 +217,7 @@ fn typed_leaves(types: &[Ty]) -> Vec<TypedNode> {
         .into_iter()
         .chain(types.iter().enumerate().filter_map(|(index, ty)| match ty {
             Ty::Bool => Some(TypedNode::Var(index)),
-            Ty::Option(_) => None,
+            Ty::Option(_) | Ty::Enum { .. } => None,
         }))
         .collect()
 }
@@ -228,7 +228,7 @@ fn typed_predicates(types: &[Ty]) -> Vec<TypedNode> {
         .enumerate()
         .flat_map(|(index, ty)| match ty {
             Ty::Bool => Vec::new(),
-            Ty::Option(_) => ty
+            Ty::Option(_) | Ty::Enum { .. } => ty
                 .values()
                 .into_iter()
                 .map(|value| TypedNode::Pred(index, value))

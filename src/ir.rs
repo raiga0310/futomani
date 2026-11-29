@@ -6,14 +6,21 @@ use serde::Serialize;
 ///
 /// The frontend's allowlist decides which variants a signature may
 /// actually use, and it rejects everything else before a descriptor
-/// is built. Today that is `bool` and `Option<bool>` parameters, with
-/// a `bool` return.
+/// is built. Today that is `bool`, `Option<bool>`, and enums declared
+/// in the same file, with a `bool` return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
     Bool,
     /// An optional value of the inner type.
     Option(Box<Ty>),
+    /// A user-defined enum, with variant names in declaration order.
+    Enum {
+        /// The enum's name as declared.
+        name: String,
+        /// Unit variant names in declaration order.
+        variants: Vec<String>,
+    },
 }
 
 impl Ty {
@@ -23,11 +30,13 @@ impl Ty {
         match self {
             Self::Bool => "bool".to_owned(),
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
+            Self::Enum { name, .. } => name.clone(),
         }
     }
 
     /// Enumerates this type's values in domain order: `false` before
-    /// `true`, and `None` before the `Some` values in inner order.
+    /// `true`, `None` before the `Some` values in inner order, and
+    /// enum variants in declaration order.
     ///
     /// # Panics
     ///
@@ -47,6 +56,10 @@ impl Ty {
                     Value::Option(Some(true)),
                 ]
             }
+            Self::Enum { name, variants } => variants
+                .iter()
+                .map(|variant| Value::Variant(format!("{name}::{variant}")))
+                .collect(),
         }
     }
 }
@@ -61,6 +74,10 @@ pub enum Value {
     Bool(bool),
     /// An `Option<bool>` argument.
     Option(Option<bool>),
+    /// An enum variant, rendered in full as `Enum::Variant`. The enum
+    /// name is part of the value, so variants of different enums never
+    /// compare equal.
+    Variant(String),
 }
 
 impl Value {
@@ -71,6 +88,7 @@ impl Value {
             Self::Bool(value) => value.to_string(),
             Self::Option(None) => "None".to_owned(),
             Self::Option(Some(value)) => format!("Some({value})"),
+            Self::Variant(path) => path.clone(),
         }
     }
 }
@@ -78,10 +96,10 @@ impl Value {
 impl Serialize for Value {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Booleans keep their plain JSON form so existing reports are
-        // unchanged; Option values use their Rust rendering as a string.
+        // unchanged; other values use their Rust rendering as a string.
         match self {
             Self::Bool(value) => serializer.serialize_bool(*value),
-            Self::Option(_) => serializer.serialize_str(&self.render()),
+            Self::Option(_) | Self::Variant(_) => serializer.serialize_str(&self.render()),
         }
     }
 }

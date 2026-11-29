@@ -1,8 +1,9 @@
 # contract-lens
 
 contract-lens diagnoses tests for a small Rust function using its signature
-and a bounded class of candidate expressions. Parameters may be `bool` or
-`Option<bool>`; the return type is `bool`. The absence of a specification
+and a bounded class of candidate expressions. Parameters may be `bool`,
+`Option<bool>`, or an enum declared in the same file; the return type is
+`bool`. The absence of a specification
 is intentional. Tests are the only statement of intended behavior, and the
 tool measures what those tests require and distinguish. The implementation
 body is evaluated separately against the tests.
@@ -55,6 +56,17 @@ The `is_ready` example takes an `Option<bool>` parameter. Its three tests
 cover the whole domain, so sufficiency is **Satisfied** with the
 representative `(x == Some(true))`.
 
+```sh
+cargo run -- analyze \
+  --implementation examples/enum/implementation.rs \
+  --tests examples/enum/tests.rs \
+  --function is_red --max-nodes 7
+```
+
+The `is_red` example takes a `Color` enum declared in the implementation
+file. Its three tests cover the whole domain, so sufficiency is
+**Satisfied** with the representative `(c == Color::Red)`.
+
 `--max-nodes` defaults to 7. `--max-candidates` defaults to 100,000 and caps
 the number of expressions visited before truth-table deduplication.
 
@@ -69,19 +81,23 @@ text, and JSON is always plain.
 ## Guarantee scope and limitations
 
 `C_k` consists of expressions of at most `k` nodes over the named parameters,
-Boolean literals, `!`, `&&` and `||`. Parentheses group expressions. For an
-`Option<bool>` parameter, candidates may also use point predicates
-`param == None` and `param == Some(bool)`; a predicate counts as three nodes
-(parameter, literal, and the equality itself). Signatures whose parameters
-are all `bool` use exactly the original candidate class.
+Boolean literals, `!`, `&&` and `||`. Parentheses group expressions. For a
+non-Boolean parameter, candidates may also use point predicates
+`param == literal` (such as `param == None`, `param == Some(bool)`, or
+`param == Color::Red`); a predicate counts as three nodes (parameter,
+literal, and the equality itself). Signatures whose parameters are all
+`bool` use exactly the original candidate class.
 
 The frontend accepts plain functions with one to four named parameters of
-type `bool` or `Option<bool>` and a `bool` return type, with at most 64
-input assignments in total. Conformance evaluates a single tail expression
-in that grammar, plus `==` and `!=` between an `Option<bool>` parameter and
-a literal. Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`)
-and Boolean outputs in `assert_eq!(target(...), expected)` inside `#[test]`
-functions. The tool interprets those expressions directly from source.
+type `bool`, `Option<bool>`, or an enum declared in the implementation file
+and a `bool` return type, with at most 64 input assignments in total. An
+enum declaration must be plain: no attributes, visibility, generics, or
+discriminants, and one to eight unit variants. Conformance evaluates a
+single tail expression in that grammar, plus `==` and `!=` between a
+non-Boolean parameter and a literal. Tests use literal inputs (`true`,
+`false`, `None`, `Some(bool)`, `Enum::Variant`) and Boolean outputs in
+`assert_eq!(target(...), expected)` inside `#[test]` functions. The tool
+interprets those expressions directly from source.
 
 Soundness and sufficiency are relative to `C_k`. A function outside `C_k` may
 realise a consistent suite. A unique passing behavior within `C_k` says

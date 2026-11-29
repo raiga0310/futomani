@@ -264,3 +264,88 @@ fn option_domain_above_the_cap_is_unsupported() {
     );
     assert!(matches!(result, Err(FrontendError::Unsupported(_))));
 }
+
+const ENUM_IMPL: &str = "enum Color { Red, Green, Blue }
+
+fn is_red(c: Color) -> bool { c == Color::Red }";
+
+#[test]
+fn enum_exhaustive_tests_determine_a_unique_behavior() {
+    let result = inspect_typed(
+        ENUM_IMPL,
+        "is_red",
+        "#[test] fn cases() {
+            assert_eq!(is_red(Color::Red), true);
+            assert_eq!(is_red(Color::Green), false);
+            assert_eq!(is_red(Color::Blue), false);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.metadata.signature, "fn is_red(c: Color) -> bool");
+    assert_eq!(result.metadata.input_domain_size, 3);
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    let Some(SufficiencyEvidence::Unique(example)) = result.sufficiency.evidence else {
+        panic!("expected a unique representative");
+    };
+    assert_eq!(example.body, "(c == Color::Red)");
+    assert_eq!(example.truth_table, [true, false, false]);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn enum_match_body_leaves_candidate_checks_available() {
+    let result = inspect_typed(
+        "enum Color { Red, Green, Blue }
+
+         fn is_red(c: Color) -> bool {
+             match c { Color::Red => true, _ => false }
+         }",
+        "is_red",
+        "#[test] fn cases() {
+            assert_eq!(is_red(Color::Red), true);
+            assert_eq!(is_red(Color::Green), false);
+            assert_eq!(is_red(Color::Blue), false);
+        }",
+        7,
+        100_000,
+    );
+    assert_eq!(result.soundness.status, Satisfied);
+    assert_eq!(result.sufficiency.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Unsupported);
+}
+
+#[test]
+fn enum_declaration_restrictions_are_enforced() {
+    for source in [
+        // A variant with a payload.
+        "enum E { A(u8) } fn f(e: E) -> bool { true }",
+        // Nine variants, above the cap of eight.
+        "enum E { A, B, C, D, F, G, H, I, J } fn f(e: E) -> bool { true }",
+        // An explicit discriminant.
+        "enum E { A = 1, B } fn f(e: E) -> bool { true }",
+        // A derived attribute.
+        "#[derive(Debug)] enum E { A, B } fn f(e: E) -> bool { true }",
+        // No variants at all.
+        "enum E {} fn f(e: E) -> bool { true }",
+    ] {
+        assert!(
+            matches!(
+                parse_implementation(source, "f"),
+                Err(FrontendError::Unsupported(_))
+            ),
+            "source must be unsupported: {source}"
+        );
+    }
+}
+
+#[test]
+fn enum_tests_must_name_a_declared_variant() {
+    let implementation = parse_implementation(ENUM_IMPL, "is_red").unwrap();
+    let result = parse_tests(
+        "#[test] fn cases() { assert_eq!(is_red(Color::Purple), true); }",
+        &implementation.signature,
+    );
+    assert!(matches!(result, Err(FrontendError::Unsupported(_))));
+}

@@ -5,8 +5,8 @@ use std::{error::Error, fmt};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::{
-    BinOp, Expr as RustExpr, FnArg, Item, ItemFn, Lit, Macro, MacroDelimiter, Pat, ReturnType,
-    Stmt, Token, Type, UnOp,
+    BinOp, Expr as RustExpr, Fields, FnArg, Item, ItemEnum, ItemFn, Lit, Macro, MacroDelimiter,
+    Pat, ReturnType, Stmt, Token, Type, UnOp, Visibility,
 };
 
 use crate::contract::{TestCase, TestSuite};
@@ -241,13 +241,14 @@ pub struct ParsedImplementation {
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for excessive nesting, a shebang, file attributes, non-function items, an absent or ambiguous
-/// target, or an unsupported target declaration or signature.
+/// for excessive nesting, a shebang, file attributes, items other than functions and enum
+/// declarations, an absent or ambiguous target, or an unsupported target declaration or signature.
 pub fn parse_implementation(
     source: &str,
     target: &str,
 ) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
+    let enums = file_enums(&file)?;
     let functions = file_functions(&file)?;
     let mut matches = functions
         .into_iter()
@@ -257,7 +258,7 @@ pub fn parse_implementation(
             "expected exactly one definition of `{target}`"
         )));
     };
-    let signature = lower_signature(function)?;
+    let signature = lower_signature(function, &enums)?;
     let body = lower_body(function, &signature);
     Ok(ParsedImplementation { signature, body })
 }
@@ -265,20 +266,83 @@ pub fn parse_implementation(
 fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
     file.items
         .iter()
-        .map(|item| match item {
-            Item::Fn(function) => Ok(function),
-            _ => Err(unsupported("expected only top-level functions")),
+        .filter_map(|item| match item {
+            Item::Fn(function) => Some(Ok(function)),
+            Item::Enum(_) => None,
+            _ => Some(Err(unsupported(
+                "expected only top-level functions and enum declarations",
+            ))),
         })
         .collect()
 }
 
+/// Collects the file's enum declarations as type descriptors.
+///
+/// Only plain enums qualify: no attributes, visibility, generics, or
+/// discriminants, and one to eight unit variants in declaration order.
+fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
+    let mut enums: Vec<Ty> = Vec::new();
+    for item in &file.items {
+        let Item::Enum(declaration) = item else {
+            continue;
+        };
+        let ty = lower_enum(declaration)?;
+        let Ty::Enum { name, .. } = &ty else {
+            unreachable!("lower_enum only builds enum descriptors");
+        };
+        if enums
+            .iter()
+            .any(|other| matches!(other, Ty::Enum { name: other, .. } if other == name))
+        {
+            return Err(unsupported(format!("duplicate enum definition `{name}`")));
+        }
+        enums.push(ty);
+    }
+    Ok(enums)
+}
+
+fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
+    if !declaration.attrs.is_empty()
+        || !matches!(declaration.vis, Visibility::Inherited)
+        || !declaration.generics.params.is_empty()
+        || declaration.generics.where_clause.is_some()
+    {
+        return Err(unsupported(
+            "expected a plain enum declaration without attributes, visibility, or generics",
+        ));
+    }
+    if declaration.variants.is_empty() || declaration.variants.len() > 8 {
+        return Err(unsupported("expected an enum with one to eight variants"));
+    }
+    let mut variants: Vec<String> = Vec::with_capacity(declaration.variants.len());
+    for variant in &declaration.variants {
+        if !variant.attrs.is_empty()
+            || !matches!(variant.fields, Fields::Unit)
+            || variant.discriminant.is_some()
+        {
+            return Err(unsupported(
+                "expected unit variants without attributes or discriminants",
+            ));
+        }
+        let name = variant.ident.to_string();
+        if variants.iter().any(|other| same_name(other, &name)) {
+            return Err(unsupported(format!("duplicate variant name `{name}`")));
+        }
+        variants.push(name);
+    }
+    Ok(Ty::Enum {
+        name: declaration.ident.to_string(),
+        variants,
+    })
+}
+
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
-    let signature = lower_signature(function)?;
+    let signature = lower_signature(function, &[])?;
     let body = lower_body(function, &signature)?;
     Ok(Function { signature, body })
 }
 
-fn lower_signature(function: &ItemFn) -> Result<Signature, FrontendError> {
+fn lower_signature(function: &ItemFn, enums: &[Ty]) -> Result<Signature, FrontendError> {
     check_function_declaration(function)?;
     if !function.attrs.is_empty() {
         return Err(unsupported(
@@ -286,7 +350,7 @@ fn lower_signature(function: &ItemFn) -> Result<Signature, FrontendError> {
         ));
     }
 
-    parse_signature(&function.sig)
+    parse_signature(&function.sig, enums)
 }
 
 fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
@@ -316,7 +380,7 @@ fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
     Ok(())
 }
 
-fn parse_signature(signature: &syn::Signature) -> Result<Signature, FrontendError> {
+fn parse_signature(signature: &syn::Signature, enums: &[Ty]) -> Result<Signature, FrontendError> {
     if !(1..=4).contains(&signature.inputs.len()) {
         return Err(unsupported("expected one to four parameters"));
     }
@@ -329,14 +393,14 @@ fn parse_signature(signature: &syn::Signature) -> Result<Signature, FrontendErro
         let FnArg::Typed(arg) = arg else {
             return Err(unsupported("receiver parameters are unsupported"));
         };
-        let Some(ty) = parse_type(&arg.ty) else {
+        let Some(ty) = parse_type(&arg.ty, enums) else {
             return Err(unsupported(
-                "expected an unannotated bool or Option<bool> parameter",
+                "expected an unannotated bool, Option<bool>, or declared enum parameter",
             ));
         };
         if !arg.attrs.is_empty() {
             return Err(unsupported(
-                "expected an unannotated bool or Option<bool> parameter",
+                "expected an unannotated bool, Option<bool>, or declared enum parameter",
             ));
         }
         param_types.push(ty);
@@ -372,8 +436,9 @@ fn parse_signature(signature: &syn::Signature) -> Result<Signature, FrontendErro
 }
 
 /// Maps a source type to its descriptor, for the types the allowlist
-/// accepts today: `bool` and `Option<bool>`.
-fn parse_type(ty: &Type) -> Option<Ty> {
+/// accepts today: `bool`, `Option<bool>`, and an enum declared in the
+/// same file.
+fn parse_type(ty: &Type, enums: &[Ty]) -> Option<Ty> {
     if is_bool(ty) {
         return Some(Ty::Bool);
     }
@@ -384,19 +449,26 @@ fn parse_type(ty: &Type) -> Option<Ty> {
         return None;
     }
     let segment = path.path.segments.last()?;
-    if segment.ident != "Option" {
-        return None;
+    if segment.ident == "Option" && path.path.segments.len() == 1 {
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+            return None;
+        };
+        if arguments.args.len() != 1 {
+            return None;
+        }
+        let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
+            return None;
+        };
+        return is_bool(inner).then(|| Ty::Option(Box::new(Ty::Bool)));
     }
-    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return None;
-    };
-    if arguments.args.len() != 1 {
-        return None;
+    if path.path.segments.len() == 1 && matches!(segment.arguments, syn::PathArguments::None) {
+        let name = segment.ident.to_string();
+        return enums
+            .iter()
+            .find(|ty| matches!(ty, Ty::Enum { name: other, .. } if *other == name))
+            .cloned();
     }
-    let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
-        return None;
-    };
-    is_bool(inner).then(|| Ty::Option(Box::new(Ty::Bool)))
+    None
 }
 
 fn is_bool(ty: &Type) -> bool {
@@ -446,7 +518,7 @@ fn parse_expr(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendEr
     }
 }
 
-/// Lowers `param == literal` (or `!=`) for an `Option<bool>` parameter
+/// Lowers `param == literal` (or `!=`) for a non-Boolean parameter
 /// to a point predicate. Either side may hold the parameter.
 fn parse_point_predicate(
     left: &RustExpr,
@@ -475,10 +547,10 @@ fn parse_point_predicate(
         let Some(ty) = signature.param_types().get(index) else {
             continue;
         };
-        if !matches!(ty, Ty::Option(_)) {
+        if matches!(ty, Ty::Bool) {
             continue;
         }
-        let Some(value) = option_literal(literal) else {
+        let Some(value) = literal_value(literal, ty) else {
             continue;
         };
         let predicate = Expr::Is(index, value);
@@ -489,6 +561,40 @@ fn parse_point_predicate(
         });
     }
     Err(unsupported("only && and || are supported binary operators"))
+}
+
+/// Reads a literal of the given parameter type, in body or test position.
+fn literal_value(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+    match ty {
+        Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
+        Ty::Option(_) => option_literal(expr),
+        Ty::Enum { .. } => enum_literal(expr, ty),
+    }
+}
+
+/// Reads an enum variant literal, written in full as `Enum::Variant`.
+fn enum_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+    let Ty::Enum { name, variants } = ty else {
+        return None;
+    };
+    let RustExpr::Path(path) = expr else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 2 {
+        return None;
+    }
+    let mut segments = path.path.segments.iter();
+    let (Some(qualifier), Some(variant)) = (segments.next(), segments.next()) else {
+        return None;
+    };
+    if !matches!(qualifier.arguments, syn::PathArguments::None)
+        || !matches!(variant.arguments, syn::PathArguments::None)
+    {
+        return None;
+    }
+    let variant = variant.ident.to_string();
+    (qualifier.ident == *name && variants.contains(&variant))
+        .then(|| Value::Variant(format!("{name}::{variant}")))
 }
 
 /// Reads an `Option<bool>` literal: `None` or `Some(true)` / `Some(false)`.
@@ -613,6 +719,8 @@ fn parse_assertion(assertion: &Macro, target: &Signature) -> Result<TestCase, Fr
             Ty::Option(_) => option_literal(argument).ok_or_else(|| {
                 unsupported("expected None or Some(bool) for an Option<bool> argument")
             }),
+            Ty::Enum { name, .. } => enum_literal(argument, ty)
+                .ok_or_else(|| unsupported(format!("expected a variant of enum `{name}`"))),
         })
         .collect::<Result<_, _>>()?;
     Ok(TestCase {

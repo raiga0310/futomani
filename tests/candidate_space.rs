@@ -60,3 +60,21 @@ fn option_parameter_space_covers_all_eight_behaviors() {
     assert_eq!(space.candidates().len(), 8);
     assert_eq!(space.domain_size(), 3);
 }
+
+#[test]
+fn enum_parameter_space_matches_the_option_shape() {
+    // A three-variant enum has the same domain shape as Option<bool>:
+    // three rows, no Boolean leaf, three point predicates at size 3.
+    let space = generate_typed(
+        &[Ty::Enum {
+            name: "Color".to_owned(),
+            variants: vec!["Red".to_owned(), "Green".to_owned(), "Blue".to_owned()],
+        }],
+        7,
+        100_000,
+    );
+    assert!(!space.truncated());
+    assert_eq!(space.generated_count(), 2_839);
+    assert_eq!(space.candidates().len(), 8);
+    assert_eq!(space.domain_size(), 3);
+}

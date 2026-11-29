@@ -77,6 +77,16 @@ const SCENARIOS: &[Scenario] = &[
         function: "is_ready",
         extra_args: &[],
     },
+    Scenario {
+        name: "enum-basic",
+        function: "is_red",
+        extra_args: &[],
+    },
+    Scenario {
+        name: "enum-mixed",
+        function: "ready",
+        extra_args: &[],
+    },
 ];
 
 fn manifest_dir() -> &'static Path {

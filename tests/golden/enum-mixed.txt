@@ -1,0 +1,24 @@
+Target: ready
+Signature: fn ready(c: Color, flag: bool) -> bool
+Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
+Maximum nodes: 7; arity: 2
+Input domain: all 6 domain assignments
+Exploration: 9468 expressions visited (cap: 100000, truncated: false)
+Guarantee scope: C_k at the stated node bound
+
+A. Test Soundness: Satisfied
+  Duplicate test cases ignored: 0
+
+B. Test Sufficiency: Violated
+  Witness: (flag && (c == Color::Red)) → false
+  Witness: (flag && !(c == Color::Green)) → true
+  Distinguishing input: (Color::Blue, true)
+  Suggested additional test:
+  assert_eq!(ready(Color::Blue, true), /* expected: your call */);
+  You decide the expected value because there is no specification.
+
+C. Implementation–Test Conformance: Satisfied
+
+Verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance
+Not verified: none
+Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

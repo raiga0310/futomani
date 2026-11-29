@@ -5,7 +5,7 @@ Maximum nodes: 7
 Arity and input domain: unavailable
 Exploration: skipped (candidate cap: 100000)
 
-Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool or Option<bool> parameter
+Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool, Option<bool>, or declared enum parameter
 
 Verified: none
 Not verified: Test Soundness, Test Sufficiency, Implementation–Test Conformance

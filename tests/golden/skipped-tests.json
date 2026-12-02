@@ -1,32 +1,29 @@
 {
   "consistency": {
-    "status": "Unknown",
-    "reason": "No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
+    "status": "Satisfied",
+    "reason": null,
     "evidence": {
       "duplicate_count": 0,
       "contradictions": []
     }
   },
   "anchored_feasibility": {
-    "status": "Unknown",
-    "reason": "読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
-    "reason_tag": "undetermined",
+    "status": "Satisfied",
+    "reason": null,
     "evidence": {
       "lines": []
     }
   },
   "type_determination": {
-    "status": "Unknown",
-    "reason": "読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
-    "reason_tag": "undetermined",
+    "status": "Satisfied",
+    "reason": null,
     "evidence": {
       "lines": []
     }
   },
   "coordinate_determination": {
-    "status": "Unknown",
-    "reason": "読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
-    "reason_tag": "undetermined",
+    "status": "Satisfied",
+    "reason": null,
     "evidence": {
       "lines": []
     }
@@ -36,9 +33,15 @@
     "cell_count": 2
   },
   "implementation_conformance": {
-    "status": "Satisfied",
+    "status": "Violated",
     "reason": null,
-    "evidence": null
+    "evidence": {
+      "inputs": [
+        false
+      ],
+      "implementation_output": false,
+      "expected": true
+    }
   },
   "metadata": {
     "function_name": "f",
@@ -49,10 +52,6 @@
     "skipped_tests": [
       {
         "reason": "macro_generated"
-      },
-      {
-        "reason": "non_literal_arguments",
-        "test": "table"
       }
     ],
     "candidate_class": {
@@ -65,14 +64,13 @@
     "generated_count": 0,
     "truncated": false,
     "verified": [
-      "Implementation–Test Conformance"
-    ],
-    "not_verified": [
       "Test Consistency",
       "Anchored feasibility",
       "Type determination",
-      "Coordinate determination"
+      "Coordinate determination",
+      "Implementation–Test Conformance"
     ],
+    "not_verified": [],
     "guarantee_scope": "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
   }
 }

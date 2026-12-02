@@ -2930,7 +2930,9 @@ fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
 /// `false`); trailing message arguments are ignored. Calls through
 /// a `use ... as ...` alias count as calls to the target, and a
 /// single-assertion helper function is inlined once at its call
-/// sites.
+/// sites. Literal `let` bindings and literal `for` tables in a test
+/// function are evaluated statically (redesign D25b) before an
+/// assertion is read.
 ///
 /// # Errors
 ///
@@ -2998,6 +3000,59 @@ struct TestReader<'a> {
     target: &'a Signature,
     cases: Vec<TestCase>,
     skipped: Vec<SkippedTest>,
+}
+
+/// Names bound by `let` and by `for` patterns in one test function.
+///
+/// `Expr` is spliced into later assertions in place of the name: a
+/// literal, a call of the target whose arguments were closed over
+/// this environment, or an unresolved right-hand side (so the
+/// assertion reader still sees the original shape and skips it).
+/// `Rows` is a literal table; it is not spliced into assertions.
+#[derive(Clone, Default)]
+struct Env {
+    bindings: HashMap<String, Bound>,
+}
+
+#[derive(Clone)]
+enum Bound {
+    Expr(RustExpr),
+    Rows(Vec<RustExpr>),
+}
+
+impl Env {
+    fn insert(&mut self, name: impl Into<String>, bound: Bound) {
+        self.bindings.insert(name.into(), bound);
+    }
+
+    fn get(&self, name: &str) -> Option<&Bound> {
+        self.bindings.get(name)
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.bindings.remove(name);
+    }
+
+    /// Expressions that should replace names inside an assertion.
+    /// Tables are omitted: using the table's name is not a value.
+    fn expr_map(&self) -> HashMap<String, RustExpr> {
+        self.bindings
+            .iter()
+            .filter_map(|(name, bound)| match bound {
+                Bound::Expr(expr) => Some((name.clone(), expr.clone())),
+                Bound::Rows(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl Bound {
+    fn involves_target(&self, scope: &Scope, target: &str) -> bool {
+        match self {
+            Self::Expr(expr) => expr_mentions(expr, scope, target),
+            Self::Rows(_) => false,
+        }
+    }
 }
 
 impl<'a> TestReader<'a> {
@@ -3112,30 +3167,54 @@ impl<'a> TestReader<'a> {
         }
         let cases_before = self.cases.len();
         let skipped_before = self.skipped.len();
+        let mut env = Env::default();
         for statement in &function.block.stmts {
-            self.read_statement(statement, scope, &name);
+            self.read_statement(statement, scope, &name, &mut env);
         }
         if self.cases.len() == cases_before
             && self.skipped.len() == skipped_before
             && self.mentions_target(&function.block, scope)
         {
-            // The target is called, but no assertion could be read:
-            // the value reaches an assertion through a binding or a
-            // loop variable (table-driven tests are redesign D25b),
-            // so at the assertion the arguments are not literals.
+            // A mention the statement walk did not classify (an
+            // assertion inside an `if`, for example). Literal lets
+            // and literal `for` tables record their own cases.
             self.skip(SkippedReason::NonLiteralArguments, Some(name));
         }
     }
 
-    fn read_statement(&mut self, statement: &Stmt, scope: &Scope, test: &str) {
+    fn read_statement(&mut self, statement: &Stmt, scope: &Scope, test: &str, env: &mut Env) {
         match statement {
+            Stmt::Local(local) => Self::bind_local(local, env),
             Stmt::Macro(statement) if statement.attrs.is_empty() => {
-                self.read_assertion(&statement.mac, scope, test, None);
+                self.read_assertion(&statement.mac, scope, test, None, env);
             }
-            Stmt::Expr(RustExpr::Macro(expression), _) if expression.attrs.is_empty() => {
-                self.read_assertion(&expression.mac, scope, test, None);
+            Stmt::Expr(expr, _) => self.read_expr_statement(expr, scope, test, env),
+            _ => {}
+        }
+    }
+
+    fn read_expr_statement(&mut self, expr: &RustExpr, scope: &Scope, test: &str, env: &mut Env) {
+        match expr {
+            RustExpr::Macro(expression) if expression.attrs.is_empty() => {
+                self.read_assertion(&expression.mac, scope, test, None, env);
             }
-            Stmt::Expr(RustExpr::Call(call), _) => self.read_helper_call(call, scope, test),
+            RustExpr::Call(call) => self.read_helper_call(call, scope, test, env),
+            RustExpr::ForLoop(for_loop) => self.read_for_loop(for_loop, scope, test, env),
+            RustExpr::While(while_loop) => {
+                self.skip_unreadable_body(&while_loop.body, scope, env, test);
+            }
+            RustExpr::Loop(loop_expr) => {
+                self.skip_unreadable_body(&loop_expr.body, scope, env, test);
+            }
+            RustExpr::Block(block) if block.attrs.is_empty() && block.label.is_none() => {
+                let outer = env.clone();
+                for statement in &block.block.stmts {
+                    self.read_statement(statement, scope, test, env);
+                }
+                *env = outer;
+            }
+            RustExpr::Paren(paren) => self.read_expr_statement(&paren.expr, scope, test, env),
+            RustExpr::Group(group) => self.read_expr_statement(&group.expr, scope, test, env),
             _ => {}
         }
     }
@@ -3143,7 +3222,7 @@ impl<'a> TestReader<'a> {
     /// Reads a statement-position call to a helper: inlinable
     /// helpers are expanded once, uninlinable ones are skipped, and
     /// any other call is setup code that does not mention the target.
-    fn read_helper_call(&mut self, call: &ExprCall, scope: &Scope, test: &str) {
+    fn read_helper_call(&mut self, call: &ExprCall, scope: &Scope, test: &str, env: &Env) {
         let Some(name) = callee_name(&call.func) else {
             return;
         };
@@ -3165,7 +3244,7 @@ impl<'a> TestReader<'a> {
                 .zip(call.args.iter().cloned())
                 .collect();
             let assertion = helper.assertion.clone();
-            self.read_assertion(&assertion, scope, test, Some(&substitution));
+            self.read_assertion(&assertion, scope, test, Some(&substitution), env);
             return;
         }
         let tainted = scope.tainted.contains(&name)
@@ -3186,6 +3265,7 @@ impl<'a> TestReader<'a> {
         scope: &Scope,
         test: &str,
         substitution: Option<&HashMap<String, RustExpr>>,
+        env: &Env,
     ) {
         let Some(kind) = assert_kind(mac) else {
             if tokens_mention_target(&mac.tokens, scope, self.target.name()) {
@@ -3202,6 +3282,14 @@ impl<'a> TestReader<'a> {
         if let Some(substitution) = substitution {
             for arg in &mut args {
                 substitute(arg, substitution);
+            }
+        }
+        // Close `let` and `for` names after helper parameters, so a
+        // helper argument that is itself a bound name resolves too.
+        let env_map = env.expr_map();
+        if !env_map.is_empty() {
+            for arg in &mut args {
+                substitute(arg, &env_map);
             }
         }
         match kind {
@@ -3327,6 +3415,163 @@ impl<'a> TestReader<'a> {
             .collect()
     }
 
+    /// Binds a `let` into the environment. A literal table becomes
+    /// rows; anything else is closed over the current names and
+    /// stored as an expression to splice into later assertions.
+    fn bind_local(local: &syn::Local, env: &mut Env) {
+        let Some(init) = &local.init else {
+            forget_pattern(&local.pat, env);
+            return;
+        };
+        let closed = close_expr(&init.expr, env);
+        if init.diverge.is_some() {
+            bind_pattern_to_expr(&local.pat, &closed, env);
+            return;
+        }
+        if let Some(name) = plain_ident(&local.pat) {
+            Self::bind_name(name, &closed, env);
+            return;
+        }
+        if Self::bind_literal_tuple(&local.pat, &closed, env) {
+            return;
+        }
+        bind_pattern_to_expr(&local.pat, &closed, env);
+    }
+
+    fn bind_name(name: &syn::Ident, closed: &RustExpr, env: &mut Env) {
+        let owned = name.to_string();
+        if let Some(rows) = owned_literal_rows(closed) {
+            env.insert(owned, Bound::Rows(rows));
+            return;
+        }
+        if let Some(source) = simple_ident(closed)
+            && let Some(rows) = copied_rows(env, &source)
+        {
+            env.insert(owned, Bound::Rows(rows));
+            return;
+        }
+        env.insert(owned, Bound::Expr(closed.clone()));
+    }
+
+    /// Binds `(a, b) = (lit, lit)`. Returns false when the pattern or
+    /// the right-hand side is not that shape, so the caller can keep
+    /// the original expression for every name.
+    fn bind_literal_tuple(pat: &Pat, closed: &RustExpr, env: &mut Env) -> bool {
+        let Pat::Tuple(tuple) = peel_group(pat) else {
+            return false;
+        };
+        let RustExpr::Tuple(rhs) = strip(closed) else {
+            return false;
+        };
+        if tuple.elems.len() != rhs.elems.len() {
+            return false;
+        }
+        let mut bound = Vec::new();
+        for (element_pat, element) in tuple.elems.iter().zip(rhs.elems.iter()) {
+            let element_pat = peel_group(element_pat);
+            if matches!(element_pat, Pat::Wild(_)) {
+                if !is_value_literal(element) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(name) = plain_ident(element_pat) else {
+                return false;
+            };
+            if !is_value_literal(element) {
+                return false;
+            }
+            bound.push((name.to_string(), strip(element).clone()));
+        }
+        for (name, element) in bound {
+            env.insert(name, Bound::Expr(element));
+        }
+        true
+    }
+
+    fn read_for_loop(
+        &mut self,
+        for_loop: &syn::ExprForLoop,
+        scope: &Scope,
+        test: &str,
+        env: &mut Env,
+    ) {
+        let closed = close_expr(&for_loop.expr, env);
+        let Some(rows) = table_rows(&closed, env) else {
+            self.skip_unreadable_body(&for_loop.body, scope, env, test);
+            return;
+        };
+        // Each row starts from the bindings outside the loop.
+        let outer = env.clone();
+        for row in rows {
+            *env = outer.clone();
+            let closed_row = close_expr(&row, env);
+            if Self::bind_row(&for_loop.pat, &closed_row, env) {
+                for statement in &for_loop.body.stmts {
+                    self.read_statement(statement, scope, test, env);
+                }
+            } else if self.body_involves_target(&for_loop.body, scope, &outer) {
+                self.skip(SkippedReason::NonLiteralArguments, Some(test.to_owned()));
+            }
+        }
+        *env = outer;
+    }
+
+    /// Binds one table row to the loop pattern. A row that is not a
+    /// literal of the pattern's shape is left unbound.
+    fn bind_row(pat: &Pat, row: &RustExpr, env: &mut Env) -> bool {
+        let pat = peel_ref(pat);
+        if let Some(name) = plain_ident(pat) {
+            if !is_value_literal(row) {
+                return false;
+            }
+            env.insert(name.to_string(), Bound::Expr(row.clone()));
+            return true;
+        }
+        if matches!(pat, Pat::Wild(_)) {
+            return is_value_literal(row);
+        }
+        let Pat::Tuple(tuple) = pat else {
+            return false;
+        };
+        let RustExpr::Tuple(rhs) = strip(row) else {
+            return false;
+        };
+        if tuple.elems.len() != rhs.elems.len() {
+            return false;
+        }
+        let mut bound = Vec::new();
+        for (element_pat, element) in tuple.elems.iter().zip(rhs.elems.iter()) {
+            let element_pat = peel_ref(element_pat);
+            if !is_value_literal(element) {
+                return false;
+            }
+            if matches!(element_pat, Pat::Wild(_)) {
+                continue;
+            }
+            let Some(name) = plain_ident(element_pat) else {
+                return false;
+            };
+            bound.push((name.to_string(), strip(element).clone()));
+        }
+        for (name, element) in bound {
+            env.insert(name, Bound::Expr(element));
+        }
+        true
+    }
+
+    fn skip_unreadable_body(&mut self, body: &syn::Block, scope: &Scope, env: &Env, test: &str) {
+        if self.body_involves_target(body, scope, env) {
+            self.skip(SkippedReason::NonLiteralArguments, Some(test.to_owned()));
+        }
+    }
+
+    fn body_involves_target(&self, body: &syn::Block, scope: &Scope, env: &Env) -> bool {
+        self.mentions_target(body, scope)
+            || block_calls_helper(body, scope)
+            || block_uses_target_binding(body, scope, env, self.target.name())
+    }
+
     fn mentions_target(&self, block: &syn::Block, scope: &Scope) -> bool {
         let mut visitor = TargetMention {
             scope,
@@ -3346,6 +3591,260 @@ impl<'a> TestReader<'a> {
         visitor.visit_expr(expr);
         visitor.found
     }
+}
+
+/// Substitutes names already bound in `env` and returns the closed expression.
+fn close_expr(expr: &RustExpr, env: &Env) -> RustExpr {
+    let mut closed = expr.clone();
+    let map = env.expr_map();
+    if !map.is_empty() {
+        substitute(&mut closed, &map);
+    }
+    closed
+}
+
+/// Drops every name in the pattern so a later `let` without a value
+/// does not keep an earlier binding.
+fn forget_pattern(pat: &Pat, env: &mut Env) {
+    let mut names = Vec::new();
+    binding_names(pat, &mut names);
+    for name in names {
+        env.remove(&name);
+    }
+}
+
+/// Points every name in the pattern at one expression. Used when a
+/// destructure cannot be read, so a later assertion still shows the
+/// original right-hand side.
+fn bind_pattern_to_expr(pat: &Pat, expr: &RustExpr, env: &mut Env) {
+    let mut names = Vec::new();
+    binding_names(pat, &mut names);
+    for name in names {
+        env.insert(name, Bound::Expr(expr.clone()));
+    }
+}
+
+fn copied_rows(env: &Env, name: &str) -> Option<Vec<RustExpr>> {
+    match env.get(name) {
+        Some(Bound::Rows(rows)) => Some(rows.clone()),
+        Some(Bound::Expr(_)) | None => None,
+    }
+}
+
+fn binding_names(pat: &Pat, names: &mut Vec<String>) {
+    match pat {
+        Pat::Type(typed) => binding_names(&typed.pat, names),
+        Pat::Paren(paren) => binding_names(&paren.pat, names),
+        Pat::Reference(reference) => binding_names(&reference.pat, names),
+        Pat::Ident(ident) => names.push(ident.ident.to_string()),
+        Pat::Tuple(tuple) => {
+            for element in &tuple.elems {
+                binding_names(element, names);
+            }
+        }
+        Pat::Slice(slice) => {
+            for element in &slice.elems {
+                binding_names(element, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn table_rows(expr: &RustExpr, env: &Env) -> Option<Vec<RustExpr>> {
+    let expr = strip(expr);
+    if let RustExpr::Reference(reference) = expr {
+        return table_rows(&reference.expr, env);
+    }
+    if let Some(receiver) = iter_receiver(expr) {
+        return table_rows(receiver, env);
+    }
+    if let Some(rows) = owned_literal_rows(expr) {
+        return Some(rows);
+    }
+    let name = simple_ident(expr)?;
+    match env.get(&name) {
+        Some(Bound::Rows(rows)) => Some(rows.clone()),
+        Some(Bound::Expr(_)) | None => None,
+    }
+}
+
+fn peel_group(pat: &Pat) -> &Pat {
+    match pat {
+        Pat::Type(typed) => peel_group(&typed.pat),
+        Pat::Paren(paren) => peel_group(&paren.pat),
+        other => other,
+    }
+}
+
+fn peel_ref(pat: &Pat) -> &Pat {
+    match peel_group(pat) {
+        Pat::Reference(reference) => peel_ref(&reference.pat),
+        other => other,
+    }
+}
+
+/// A plain `name` or `mut name`, after type ascriptions and parentheses.
+fn plain_ident(pat: &Pat) -> Option<&syn::Ident> {
+    let Pat::Ident(ident) = peel_group(pat) else {
+        return None;
+    };
+    if !ident.attrs.is_empty() || ident.by_ref.is_some() || ident.subpat.is_some() {
+        return None;
+    }
+    Some(&ident.ident)
+}
+
+fn simple_ident(expr: &RustExpr) -> Option<String> {
+    let RustExpr::Path(path) = strip(expr) else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    path.path.get_ident().map(ToString::to_string)
+}
+
+/// A scalar literal the assertion reader can accept: bool, integer
+/// (optionally negated), string, `None`, `Some(bool)`, or `Enum::Variant`.
+fn is_value_literal(expr: &RustExpr) -> bool {
+    let expr = strip(expr);
+    if let RustExpr::Unary(unary) = expr
+        && unary.attrs.is_empty()
+        && matches!(unary.op, UnOp::Neg(_))
+    {
+        return matches!(strip(&unary.expr), RustExpr::Lit(literal)
+            if literal.attrs.is_empty() && matches!(literal.lit, Lit::Int(_)));
+    }
+    if bool_literal(expr).is_ok()
+        || string_literal(expr).is_some()
+        || option_literal(expr).is_some()
+    {
+        return true;
+    }
+    if let RustExpr::Lit(literal) = expr
+        && literal.attrs.is_empty()
+        && matches!(literal.lit, Lit::Int(_))
+    {
+        return true;
+    }
+    if let RustExpr::Path(path) = expr
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+        && path.path.segments.len() == 2
+        && path
+            .path
+            .segments
+            .iter()
+            .all(|segment| matches!(segment.arguments, syn::PathArguments::None))
+    {
+        return true;
+    }
+    false
+}
+
+fn owned_literal_rows(expr: &RustExpr) -> Option<Vec<RustExpr>> {
+    match strip(expr) {
+        RustExpr::Array(array) => Some(array.elems.iter().cloned().collect()),
+        other => vec_elements(other),
+    }
+}
+
+fn vec_elements(expr: &RustExpr) -> Option<Vec<RustExpr>> {
+    let RustExpr::Macro(invocation) = expr else {
+        return None;
+    };
+    let segment = invocation.mac.path.segments.last()?;
+    if segment.ident != "vec" || !matches!(segment.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    let parsed = Punctuated::<RustExpr, Token![,]>::parse_terminated
+        .parse2(invocation.mac.tokens.clone())
+        .ok()?;
+    Some(parsed.into_iter().collect())
+}
+
+/// The receiver of a bare `.iter()` or `.into_iter()` call.
+fn iter_receiver(expr: &RustExpr) -> Option<&RustExpr> {
+    let RustExpr::MethodCall(call) = expr else {
+        return None;
+    };
+    if !call.args.is_empty() {
+        return None;
+    }
+    if call.method != "iter" && call.method != "into_iter" {
+        return None;
+    }
+    Some(&call.receiver)
+}
+
+fn expr_mentions(expr: &RustExpr, scope: &Scope, target: &str) -> bool {
+    let mut visitor = TargetMention {
+        scope,
+        target,
+        found: false,
+    };
+    visitor.visit_expr(expr);
+    visitor.found
+}
+
+fn block_calls_helper(block: &syn::Block, scope: &Scope) -> bool {
+    struct Walk<'a> {
+        scope: &'a Scope,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Walk<'_> {
+        fn visit_expr(&mut self, expr: &'ast RustExpr) {
+            if self.found {
+                return;
+            }
+            if calls_helper(expr, self.scope) {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_expr(self, expr);
+        }
+    }
+    let mut walk = Walk {
+        scope,
+        found: false,
+    };
+    walk.visit_block(block);
+    walk.found
+}
+
+fn block_uses_target_binding(block: &syn::Block, scope: &Scope, env: &Env, target: &str) -> bool {
+    struct Walk<'a> {
+        scope: &'a Scope,
+        env: &'a Env,
+        target: &'a str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Walk<'_> {
+        fn visit_expr(&mut self, expr: &'ast RustExpr) {
+            if self.found {
+                return;
+            }
+            if let Some(name) = simple_ident(expr)
+                && self
+                    .env
+                    .get(&name)
+                    .is_some_and(|bound| bound.involves_target(self.scope, self.target))
+            {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_expr(self, expr);
+        }
+    }
+    let mut walk = Walk {
+        scope,
+        env,
+        target,
+        found: false,
+    };
+    walk.visit_block(block);
+    walk.found
 }
 
 /// The assertion macros the reader models.

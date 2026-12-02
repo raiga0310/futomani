@@ -30,10 +30,14 @@
 //! Test reading is partial. `assert_eq!` and `assert_ne!` with the call on
 //! either side, `assert!` around a call, `use` aliases, and single-assertion
 //! helper functions are read as cases — a negative case excludes its value
-//! instead of requiring it — while a test that mentions the target in any
-//! other shape is reported as skipped, with a reason, rather than failing
-//! the run. Tests come from the `--tests` file and from the implementation
-//! file's own `#[cfg(test)]` modules, combined.
+//! instead of requiring it. A `let` bound to a literal, a literal tuple, or
+//! a call of the target, and a `for` loop over a literal table (an array,
+//! `vec!`, `.iter()` / `.into_iter()` of those, or a `let` of such a table),
+//! are evaluated statically and read as cases. A test that mentions the
+//! target in any other shape — including macro-generated tests, `while`
+//! loops, and iterator adapters — is reported as skipped, with a reason,
+//! rather than failing the run. Tests come from the `--tests` file and from
+//! the implementation file's own `#[cfg(test)]` modules, combined.
 //!
 //! The [frontend] lowers source into [ir] expressions and [contract] test cases.
 //! [semantics] evaluates expressions, [anchored] builds the cell decomposition,

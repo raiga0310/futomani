@@ -237,7 +237,7 @@ fn skips_tests_that_mention_the_target_without_failing_the_file() {
             SkippedReason::NonLiteralArguments,
         ),
         (
-            "#[test] fn check() { let a = true; assert_eq!(eligible(a, true), true); }",
+            "#[test] fn check() { let a = other(); assert_eq!(eligible(a, true), true); }",
             SkippedReason::NonLiteralArguments,
         ),
         (
@@ -304,6 +304,232 @@ fn malformed_test_sources_stay_fatal() {
         parse_tests("#[test] fn check() {", &implementation.signature),
         Err(FrontendError::Parse(_))
     ));
+}
+
+#[test]
+fn resolves_literal_lets_tuple_destructure_and_bound_calls() {
+    let parsed = read(
+        "#[test] fn literals() {
+            let adult = true;
+            let consent = false;
+            assert_eq!(eligible(adult, consent), false);
+        }",
+    );
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(
+        parsed.cases[0].inputs,
+        [Value::Bool(true), Value::Bool(false)]
+    );
+    assert_eq!(parsed.cases[0].expected, Value::Bool(false));
+
+    let parsed = read(
+        "#[test] fn destructure() {
+            let (adult, consent, expected) = (true, true, true);
+            assert_eq!(expected, eligible(adult, consent));
+        }",
+    );
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(
+        parsed.cases[0].inputs,
+        [Value::Bool(true), Value::Bool(true)]
+    );
+    assert_eq!(parsed.cases[0].expected, Value::Bool(true));
+
+    let parsed = read(
+        "#[test] fn bound_call() {
+            let output = eligible(false, true);
+            let expected = false;
+            assert_eq!(expected, output);
+            assert!(!output);
+        }",
+    );
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(parsed.cases.len(), 2);
+    assert!(parsed.cases.iter().all(|case| {
+        case.inputs == [Value::Bool(false), Value::Bool(true)]
+            && case.expected == Value::Bool(false)
+    }));
+}
+
+#[test]
+fn expands_literal_for_tables_including_helpers_and_partial_rows() {
+    let parsed = read(
+        "fn check(adult: bool, expected: bool) {
+            assert_eq!(eligible(adult, true), expected);
+        }
+        #[test] fn via_helper() {
+            let expected = true;
+            check(expected, expected);
+            let cases = [(true, true), (false, false)];
+            for (adult, expected) in cases.iter() {
+                check(adult, expected);
+            }
+        }",
+    );
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(parsed.cases.len(), 3);
+    assert_eq!(
+        parsed.cases[0].inputs,
+        [Value::Bool(true), Value::Bool(true)]
+    );
+    assert_eq!(parsed.cases[1].expected, Value::Bool(true));
+    assert_eq!(
+        parsed.cases[2].inputs,
+        [Value::Bool(false), Value::Bool(true)]
+    );
+    assert_eq!(parsed.cases[2].expected, Value::Bool(false));
+
+    let parsed = read(
+        "#[test] fn reference_rows() {
+            for &(adult, consent) in [(true, false)].iter() {
+                assert_eq!(eligible(adult, consent), false);
+            }
+        }",
+    );
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(
+        parsed.cases[0].inputs,
+        [Value::Bool(true), Value::Bool(false)]
+    );
+
+    let parsed = read(
+        "#[test] fn partial_row() {
+            assert_eq!(eligible(true, true), true);
+            for adult in [true, unknown, false] {
+                assert!(eligible(adult, true));
+            }
+        }",
+    );
+    assert_eq!(parsed.cases.len(), 3);
+    assert_eq!(parsed.skipped.len(), 1);
+    assert_eq!(parsed.skipped[0].reason, SkippedReason::NonLiteralArguments);
+}
+
+#[test]
+fn skips_iterator_adapters_while_loops_and_unexpanded_macros() {
+    let parsed = read(
+        "#[test] fn adapters() {
+            for adult in [true].into_iter().map(|adult| adult) {
+                assert!(eligible(adult, true));
+            }
+        }",
+    );
+    assert!(parsed.cases.is_empty(), "{:?}", parsed.cases);
+    assert_eq!(parsed.skipped.len(), 1);
+    assert_eq!(parsed.skipped[0].reason, SkippedReason::NonLiteralArguments);
+
+    let parsed = read(
+        "#[test] fn closed_loop() {
+            while false { assert!(eligible(true, true)); }
+        }",
+    );
+    assert!(parsed.cases.is_empty(), "{:?}", parsed.cases);
+    assert_eq!(parsed.skipped[0].reason, SkippedReason::NonLiteralArguments);
+
+    let parsed = read(
+        "macro_rules! gen {
+            ($($name:ident: $inputs:expr,)*) => {
+                $(
+                    #[test]
+                    fn $name() {
+                        let (adult, expected) = $inputs;
+                        assert_eq!(eligible(adult, true), expected);
+                    }
+                )*
+            };
+        }
+        gen! { one: (true, true), }",
+    );
+    assert!(parsed.cases.is_empty(), "{:?}", parsed.cases);
+    assert_eq!(parsed.skipped.len(), 1);
+    assert_eq!(parsed.skipped[0].reason, SkippedReason::MacroGenerated);
+}
+
+#[test]
+fn loop_bindings_do_not_leak_past_the_loop() {
+    let parsed = read(
+        "#[test] fn shadow() {
+            let adult = false;
+            for adult in [true] {
+                assert!(eligible(adult, true));
+            }
+            assert!(!eligible(adult, true));
+        }",
+    );
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(
+        parsed.cases[0].inputs,
+        [Value::Bool(true), Value::Bool(true)]
+    );
+    assert_eq!(parsed.cases[0].expected, Value::Bool(true));
+    assert_eq!(
+        parsed.cases[1].inputs,
+        [Value::Bool(false), Value::Bool(true)]
+    );
+    assert_eq!(parsed.cases[1].expected, Value::Bool(false));
+}
+
+#[test]
+fn resolves_integer_let_bindings_unary_minus_and_tuple_tables() {
+    let nth = parse_function("fn nth(n: i64) -> i64 { n }").unwrap();
+    let parsed = parse_tests(
+        "#[test] fn primes() {
+            let output = nth(0);
+            let expected = 2;
+            assert_eq!(output, expected);
+            let n = 5;
+            assert_eq!(nth(-n), -5);
+            let (index, expected) = (1, 3);
+            assert_eq!(nth(index), expected);
+        }",
+        &nth.signature,
+    )
+    .unwrap();
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(parsed.cases.len(), 3);
+    assert_eq!(parsed.cases[0].inputs, [Value::Int(0)]);
+    assert_eq!(parsed.cases[0].expected, Value::Int(2));
+    assert_eq!(parsed.cases[1].inputs, [Value::Int(-5)]);
+    assert_eq!(parsed.cases[1].expected, Value::Int(-5));
+    assert_eq!(parsed.cases[2].inputs, [Value::Int(1)]);
+    assert_eq!(parsed.cases[2].expected, Value::Int(3));
+
+    let parsed = parse_tests(
+        "#[test] fn table() {
+            let cases = vec![(0, 2), (1, 3)];
+            for (n, expected) in cases.into_iter() {
+                assert_eq!(nth(n), expected);
+            }
+            for (n, expected) in [(5, 13), (other(), 0)] {
+                assert_eq!(nth(n), expected);
+            }
+        }",
+        &nth.signature,
+    )
+    .unwrap();
+    assert_eq!(parsed.cases.len(), 3, "{:?}", parsed.cases);
+    assert_eq!(parsed.cases[2].inputs, [Value::Int(5)]);
+    assert_eq!(parsed.cases[2].expected, Value::Int(13));
+    assert_eq!(parsed.skipped.len(), 1);
+    assert_eq!(parsed.skipped[0].reason, SkippedReason::NonLiteralArguments);
+
+    let leap = parse_function("fn is_leap_year(year: i64) -> bool { true }").unwrap();
+    let parsed = parse_tests(
+        "#[test] fn leap_table() {
+            for (year, expected) in [(1996, true), (1997, false), (1900, false), (2000, true)] {
+                assert_eq!(is_leap_year(year), expected);
+            }
+        }",
+        &leap.signature,
+    )
+    .unwrap();
+    assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    assert_eq!(parsed.cases.len(), 4);
+    assert_eq!(parsed.cases[0].inputs, [Value::Int(1996)]);
+    assert_eq!(parsed.cases[0].expected, Value::Bool(true));
+    assert_eq!(parsed.cases[1].expected, Value::Bool(false));
+    assert_eq!(parsed.cases[3].inputs, [Value::Int(2000)]);
+    assert_eq!(parsed.cases[3].expected, Value::Bool(true));
 }
 
 #[test]

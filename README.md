@@ -228,9 +228,24 @@ call on either side, `assert!` around a (possibly negated) call, and
 trailing message arguments. A negative case excludes its value instead of
 requiring it. Calls through a `use ... as ...` alias count as calls to the
 target, and a helper function whose body is a single such assertion is
-inlined once at its call sites. Tests are read from the `--tests` file and
-from `#[cfg(test)]` modules in the implementation file, combined. A test
-that mentions the target in any other shape is skipped with its reason.
+inlined once at its call sites.
+
+Inside one test function the reader keeps a `let` environment. A binding
+to a literal, to a literal tuple (`let (n, expected) = (27, true)`), or to
+a call of the target whose arguments themselves resolve, may appear in a
+later assertion. A call argument may be the negation of a bound integer
+(`-n`). A `for` loop is expanded one row at a time when its iterable is an
+array literal, a `vec!` literal, either of those followed by `.iter()` or
+`.into_iter()`, or a `let` binding of such a table. The loop variable may
+be a single name or a tuple pattern, optionally behind `&`. A row that is
+not a literal is skipped with a reason; the other rows are still read.
+
+Tests are read from the `--tests` file and from `#[cfg(test)]` modules in
+the implementation file, combined. A test that mentions the target in any
+other shape is skipped with its reason. Macro-generated tests
+(`macro_rules!`, `rstest`, and similar), `while` loops, iterator adapters
+such as `map` and `filter`, and names defined outside the test function
+stay skipped.
 
 The class-sufficiency section, when requested, still enumerates `C_k`:
 expressions of at most `k` nodes over the named parameters, Boolean

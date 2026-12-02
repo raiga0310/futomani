@@ -1,24 +1,22 @@
 Target: f
 Signature: fn f(a: bool) -> bool
 Decomposition: 2 cells (extraction complete)
-Skipped tests: 2 (1 macro-generated, 1 non-literal arguments)
+Skipped tests: 1 (1 macro-generated)
 Guarantee scope: the implementation's cell decomposition
 
-A1. Test Consistency: Unknown
-  No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
+A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 0
 
-A2. Anchored feasibility: Unknown
-  読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
+A2. Anchored feasibility: Satisfied
 
-B1. Type determination: Unknown
-  読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
+B1. Type determination: Satisfied
 
-B2. Coordinate determination: Unknown
-  読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
+B2. Coordinate determination: Satisfied
 
-C. Implementation–Test Conformance: Satisfied
+C. Implementation–Test Conformance: Violated
+  First failing test input: (false)
+  Implementation output: false; expected output: true
 
-Verified: Implementation–Test Conformance
-Not verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination
+Verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination, Implementation–Test Conformance
+Not verified: none
 Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

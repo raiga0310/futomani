@@ -45,9 +45,11 @@ pub enum SkippedReason {
     /// its assertions never appear as plain statements.
     MacroGenerated,
     /// The assertion calls the target, but an argument or the
-    /// expected value is not a literal (a variable, a table entry,
-    /// a computed expression), or the value reaches the assertion
-    /// through a binding instead of a direct call.
+    /// expected value is not a literal the reader can resolve: an
+    /// unknown name, a non-literal table row, a computed
+    /// expression, or a `while` / adapter loop. Literal `let`
+    /// bindings and literal `for` tables are resolved before this
+    /// reason applies.
     NonLiteralArguments,
     /// The target is involved in a shape the reader does not model:
     /// a nested call, a call with the wrong number of arguments, an

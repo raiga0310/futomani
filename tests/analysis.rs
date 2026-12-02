@@ -1280,7 +1280,7 @@ fn an_unreadable_suite_does_not_earn_empty_suite_verdicts() {
         "macro_rules! gen {
             () => { #[test] fn generated() { assert_eq!(f(true), true); } }
         }
-        #[test] fn table() { for x in [true] { assert!(f(x)); } }",
+        #[test] fn table() { while false { assert!(f(true)); } }",
         7,
         100_000,
     );

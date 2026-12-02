@@ -60,7 +60,7 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
             let Value::Int(value) = value else {
                 panic!("variable index {param} must hold an integer value");
             };
-            remainder(*value, *modulus, *kind) == *residue
+            remainder(*value, *modulus, *kind) == i128::from(*residue)
         }
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
@@ -74,11 +74,12 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
 ///
 /// Panics if `modulus` is not positive. The frontend only builds
 /// remainder predicates with a positive modulus.
-fn remainder(value: i64, modulus: i64, kind: RemKind) -> i64 {
+fn remainder(value: i128, modulus: i64, kind: RemKind) -> i128 {
     assert!(
         modulus > 0,
         "remainder modulus must be positive, got {modulus}"
     );
+    let modulus = i128::from(modulus);
     match kind {
         RemKind::Trunc => value.checked_rem(modulus).unwrap_or_else(|| {
             panic!("remainder {value} % {modulus} must be defined for a positive modulus")
@@ -196,7 +197,7 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
 ///
 /// Returns an error when an operation overflows or divides by zero,
 /// or when a parameter index does not hold an integer.
-pub fn eval_arith(arith: &Arith, inputs: &[Value]) -> Result<i64, String> {
+pub fn eval_arith(arith: &Arith, inputs: &[Value]) -> Result<i128, String> {
     match arith {
         Arith::Lit(value) => Ok(*value),
         Arith::Param(index) => {

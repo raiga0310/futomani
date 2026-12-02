@@ -675,7 +675,7 @@ fn write_inferred_domains(
             let points = domain
                 .points
                 .iter()
-                .map(i64::to_string)
+                .map(i128::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
             if domain.cut_points.is_empty() {
@@ -684,7 +684,7 @@ fn write_inferred_domains(
                 let cuts = domain
                     .cut_points
                     .iter()
-                    .map(i64::to_string)
+                    .map(i128::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(

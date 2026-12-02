@@ -104,13 +104,16 @@ pub struct DecompositionCell {
 
 /// Inclusive range of undetermined coordinates.
 ///
-/// An open end is `None`.
+/// An open end is `None`. An end that fits in `i64` is a JSON
+/// number; a wider end is a decimal string.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UndeterminedRange {
     /// Inclusive lower end, or `None` when that end is open.
-    pub from: Option<i64>,
+    #[serde(serialize_with = "crate::ir::serialize_optional_int")]
+    pub from: Option<i128>,
     /// Inclusive upper end, or `None` when that end is open.
-    pub to: Option<i64>,
+    #[serde(serialize_with = "crate::ir::serialize_optional_int")]
+    pub to: Option<i128>,
 }
 
 /// Undetermined coordinate ranges of one parameter.
@@ -396,7 +399,7 @@ fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
 fn collect_expr(expr: &Expr, collected: &mut Collected) {
     match expr {
         Expr::Is(index, Value::Int(value)) => {
-            let bound = i128::from(*value);
+            let bound = *value;
             collected.flips.push((*index, bound));
             if let Some(next) = bound.checked_add(1) {
                 collected.flips.push((*index, next));
@@ -436,8 +439,8 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
     }
 }
 
-fn cmp_flips(op: CmpOp, value: i64) -> Vec<i128> {
-    let bound = i128::from(value);
+fn cmp_flips(op: CmpOp, value: i128) -> Vec<i128> {
+    let bound = value;
     match op {
         CmpOp::Lt | CmpOp::Ge => vec![bound],
         CmpOp::Le | CmpOp::Gt => bound.checked_add(1).into_iter().collect(),
@@ -536,8 +539,9 @@ fn other_label(name: &str, literals: &[String]) -> String {
 
 fn build_int_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Result<Axis, Limit> {
     let Some(span) = ty.anchor_span() else {
-        return Err(Limit::Extraction(format!(
-            "parameter `{name}` has no integer range"
+        let type_name = ty.unclaimed_type_name().unwrap_or("integer");
+        return Err(Limit::Extraction(crate::ir::unclaimed_bound_reason(
+            name, type_name,
         )));
     };
     let mut flips: Vec<i128> = collected
@@ -623,11 +627,15 @@ fn clip_intervals(intervals: &[Interval], span: crate::ir::IntSpan) -> Vec<Inter
 }
 
 fn clip_interval(interval: Interval, span: crate::ir::IntSpan) -> Option<Interval> {
-    let min = i128::from(span.min);
-    let max = i128::from(span.max);
+    let min = span.min;
     let lo_bound = interval.lo.unwrap_or(min).max(min);
-    let hi_bound = interval.hi.unwrap_or(max).min(max);
-    if lo_bound > hi_bound {
+    let hi_bound = match (interval.hi, span.max) {
+        (Some(hi), Some(max)) => Some(hi.min(max)),
+        (Some(hi), None) => Some(hi),
+        (None, Some(max)) => Some(max),
+        (None, None) => None,
+    };
+    if hi_bound.is_some_and(|hi_bound| lo_bound > hi_bound) {
         return None;
     }
     let lo = match interval.lo {
@@ -636,8 +644,11 @@ fn clip_interval(interval: Interval, span: crate::ir::IntSpan) -> Option<Interva
         None => None,
     };
     let hi = match interval.hi {
-        Some(hi) => Some(hi.min(max)),
-        None if span.stated => Some(max),
+        Some(hi) => Some(match span.max {
+            Some(max) => hi.min(max),
+            None => hi,
+        }),
+        None if span.stated => span.max,
         None => None,
     };
     Some(Interval { lo, hi })
@@ -692,7 +703,7 @@ fn integer_cell(
     order_index: usize,
     rem_vector: Option<Vec<bool>>,
     atoms: Option<&[RemAtom]>,
-    forced: Option<i64>,
+    forced: Option<i128>,
 ) -> Option<AxisCell> {
     let representative = forced.or_else(|| representative_int(interval, span))?;
     let mut label = render_interval(name, interval);
@@ -718,20 +729,14 @@ fn integer_cell(
 fn render_interval(name: &str, interval: Interval) -> String {
     match (interval.lo, interval.hi) {
         (None, None) => format!("{name} (any)"),
-        (None, Some(hi)) => match hi.checked_add(1).and_then(|next| i64::try_from(next).ok()) {
+        (None, Some(hi)) => match hi.checked_add(1) {
             Some(next) => format!("{name} < {next}"),
-            None => format!("{name} <= {}", display_i128(hi)),
+            None => format!("{name} <= {hi}"),
         },
-        (Some(lo), None) => format!("{name} >= {}", display_i128(lo)),
-        (Some(lo), Some(hi)) if lo == hi => format!("{name} == {}", display_i128(lo)),
-        (Some(lo), Some(hi)) => {
-            format!("{} <= {name} <= {}", display_i128(lo), display_i128(hi))
-        }
+        (Some(lo), None) => format!("{name} >= {lo}"),
+        (Some(lo), Some(hi)) if lo == hi => format!("{name} == {lo}"),
+        (Some(lo), Some(hi)) => format!("{lo} <= {name} <= {hi}"),
     }
-}
-
-fn display_i128(value: i128) -> i64 {
-    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn render_rem(name: &str, atoms: &[RemAtom], vector: &[bool]) -> String {
@@ -750,17 +755,22 @@ fn render_rem(name: &str, atoms: &[RemAtom], vector: &[bool]) -> String {
         .join(", ")
 }
 
-fn representative_int(interval: Interval, span: crate::ir::IntSpan) -> Option<i64> {
-    let min = i128::from(span.min);
-    let max = i128::from(span.max);
+fn representative_int(interval: Interval, span: crate::ir::IntSpan) -> Option<i128> {
+    let min = span.min;
     let lo = interval.lo.unwrap_or(min).max(min);
+    // An open top with no claimed maximum is represented by its
+    // finite lower end. A fully open interval still prefers 0, so
+    // a closed type's full-range cell keeps the representative it
+    // had when the carrier was `i64`.
+    let Some(max) = span.max.or(interval.hi) else {
+        return Some(interval.lo.unwrap_or(lo));
+    };
     let hi = interval.hi.unwrap_or(max).min(max);
     if lo > hi {
         return None;
     }
     let preferred = interval.lo.or(interval.hi).unwrap_or(0);
-    let chosen = preferred.clamp(lo, hi);
-    i64::try_from(chosen).ok()
+    Some(preferred.clamp(lo, hi))
 }
 
 fn representative_in_class(
@@ -768,11 +778,18 @@ fn representative_in_class(
     span: crate::ir::IntSpan,
     residues: &[i64],
     period: i64,
-) -> Option<i64> {
-    let min = i128::from(span.min);
-    let max = i128::from(span.max);
+) -> Option<i128> {
+    let min = span.min;
     let lo = interval.lo.unwrap_or(min).max(min);
-    let hi = interval.hi.unwrap_or(max).min(max);
+    let hi = match (interval.hi, span.max) {
+        (Some(hi), Some(max)) => hi.min(max),
+        (Some(hi), None) => hi,
+        (None, Some(max)) => max,
+        (None, None) => {
+            let width = i128::from(period).checked_sub(1).unwrap_or(0);
+            lo.checked_add(width).unwrap_or(lo)
+        }
+    };
     let mut best: Option<i128> = None;
     for residue in residues {
         let Some(candidate) = first_congruent(lo, hi, *residue, period) else {
@@ -783,7 +800,7 @@ fn representative_in_class(
             _ => candidate,
         });
     }
-    best.and_then(|value| i64::try_from(value).ok())
+    best
 }
 
 fn first_congruent(lo: i128, hi: i128, residue: i64, modulus: i64) -> Option<i128> {
@@ -819,7 +836,10 @@ fn rem_classes(atoms: &[RemAtom]) -> Result<Vec<RemClass>, Limit> {
     let mut groups: BTreeMap<Vec<bool>, Vec<i64>> = BTreeMap::new();
     let mut sample = start;
     loop {
-        let vector: Vec<bool> = atoms.iter().map(|atom| holds(sample, atom)).collect();
+        let vector: Vec<bool> = atoms
+            .iter()
+            .map(|atom| holds(i128::from(sample), atom))
+            .collect();
         groups
             .entry(vector)
             .or_default()
@@ -857,13 +877,15 @@ fn normalize_residue(residue: i64, period: i64) -> i64 {
     reduced
 }
 
-fn holds(value: i64, atom: &RemAtom) -> bool {
+fn holds(value: i128, atom: &RemAtom) -> bool {
     if atom.modulus <= 0 {
         return false;
     }
+    let modulus = i128::from(atom.modulus);
+    let residue = i128::from(atom.residue);
     match atom.kind {
-        RemKind::Trunc => value.checked_rem(atom.modulus) == Some(atom.residue),
-        RemKind::Euclid => value.rem_euclid(atom.modulus) == atom.residue,
+        RemKind::Trunc => value.checked_rem(modulus) == Some(residue),
+        RemKind::Euclid => value.rem_euclid(modulus) == residue,
     }
 }
 
@@ -1249,11 +1271,11 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
     }
 }
 
-fn interval_contains(interval: Interval, value: i64, span: crate::ir::IntSpan) -> bool {
-    let value = i128::from(value);
-    let min = i128::from(span.min);
-    let max = i128::from(span.max);
-    if value < min || value > max {
+fn interval_contains(interval: Interval, value: i128, span: crate::ir::IntSpan) -> bool {
+    if value < span.min {
+        return false;
+    }
+    if span.max.is_some_and(|max| value > max) {
         return false;
     }
     if let Some(lo) = interval.lo
@@ -1366,7 +1388,7 @@ fn type_check(model: &Model, cells: &[DecompositionCell], feasibility_violated: 
 
 struct Boundary {
     parameter: usize,
-    pivot: i64,
+    pivot: i128,
     lo: i128,
     hi: i128,
     template: Vec<Value>,
@@ -1435,7 +1457,7 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
             boundary.pivot,
             point_phrase(boundary.lo, boundary.hi)
         ));
-        let suggestions = suggest_ages(boundary.lo, boundary.hi, i128::from(boundary.pivot));
+        let suggestions = suggest_ages(boundary.lo, boundary.hi, boundary.pivot);
         let rendered = suggestions
             .iter()
             .map(|age| {
@@ -1477,8 +1499,8 @@ fn undetermined_parameters(
             .map_or("_", String::as_str)
             .to_owned();
         let range = UndeterminedRange {
-            from: i64::try_from(boundary.lo).ok(),
-            to: i64::try_from(boundary.hi).ok(),
+            from: Some(boundary.lo),
+            to: Some(boundary.hi),
         };
         if let Some(last) = spans.last_mut()
             && last.parameter == parameter
@@ -1548,10 +1570,10 @@ fn one_boundary(
             let Some(first_right) = extreme(located, right_at, param, false) else {
                 continue;
             };
-            let Some(lo) = i128::from(last_left).checked_add(1) else {
+            let Some(lo) = last_left.checked_add(1) else {
                 continue;
             };
-            let Some(hi) = i128::from(first_right).checked_sub(1) else {
+            let Some(hi) = first_right.checked_sub(1) else {
                 continue;
             };
             saw = true;
@@ -1651,15 +1673,14 @@ fn rem_of(axis: &Axis, index: usize) -> Option<Vec<bool>> {
     }
 }
 
-fn right_bound(model: &Model, cell: &ProductCell, param: usize) -> Option<i64> {
+fn right_bound(model: &Model, cell: &ProductCell, param: usize) -> Option<i128> {
     let axis = model.axes.get(param)?;
     let index = cell.axis_index.get(param)?;
     let axis_cell = axis.cells.get(*index)?;
     let AxisKind::Integer { interval, .. } = &axis_cell.kind else {
         return None;
     };
-    let lo = interval.lo?;
-    i64::try_from(lo).ok()
+    interval.lo
 }
 
 fn extreme(
@@ -1667,8 +1688,8 @@ fn extreme(
     cell: usize,
     param: usize,
     maximum: bool,
-) -> Option<i64> {
-    let mut best: Option<i64> = None;
+) -> Option<i128> {
+    let mut best: Option<i128> = None;
     for (index, test) in located {
         if *index != cell {
             continue;
@@ -1693,9 +1714,7 @@ fn point_phrase(lo: i128, hi: i128) -> String {
     let mut values = Vec::new();
     let mut cursor = lo;
     loop {
-        if let Ok(value) = i64::try_from(cursor) {
-            values.push(value.to_string());
-        }
+        values.push(cursor.to_string());
         if cursor == hi {
             break;
         }
@@ -1718,7 +1737,7 @@ fn inclusive_count(lo: i128, hi: i128) -> u128 {
     u128::try_from(diff.saturating_add(1)).unwrap_or(u128::MAX)
 }
 
-fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i64> {
+fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i128> {
     let mut ages = Vec::new();
     let mut distance = 0_i128;
     loop {
@@ -1737,11 +1756,8 @@ fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i64> {
             }
         }
         for candidate in candidates {
-            if (lo..=hi).contains(&candidate)
-                && let Ok(age) = i64::try_from(candidate)
-                && !ages.contains(&age)
-            {
-                ages.push(age);
+            if (lo..=hi).contains(&candidate) && !ages.contains(&candidate) {
+                ages.push(candidate);
             }
             if ages.len() == 5 {
                 return ages;

@@ -180,7 +180,9 @@ Each parameter is an axis, and a cell is one choice from every axis.
   when the body never mentions the parameter.
 - An integer axis is split at the flip points of the body's ordering and
   equality comparisons. Open ends of the type range stay open (`age < 18`);
-  a stated precondition closes them.
+  a stated precondition closes them. `usize` has no claimed maximum, so
+  its top interval stays open (`n >= 100`) and the report never states a
+  maximum for the type.
 - A remainder predicate (`%` or `rem_euclid`) groups residues by the
   pattern of remainders. The period is the least common multiple of the
   moduli. Ordering and remainder on the same parameter keep a cell only
@@ -214,7 +216,7 @@ name every value.
 
 The frontend accepts a plain function with one to four named parameters of
 type `bool`, `Option<bool>`, an enum declared in the implementation file,
-an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), `&str`, or a named-field
+an integer type (`i8`–`i64`, `isize`, `u8`–`u64`, `usize`), `&str`, or a named-field
 struct declared in the same file. A struct parameter expands into one
 analysis axis per field path (`p.x`, and `w.inner.x` when a field is
 itself a struct). Those axes may number more than four; the declared
@@ -233,7 +235,9 @@ A turbofish takes priority over a type ascription on the argument, which
 takes priority over the argument's literal shape. An unsuffixed integer
 is `i32`, or `i64` when any unsuffixed literal for that parameter is
 outside `i32`. Unsigned types are used only when a suffix, ascription,
-or turbofish names one. The calls must agree on a single instantiation.
+or turbofish names one. `u128` and `i128` are not accepted: the
+successor of a cut at their maximum does not fit in the `i128` carrier.
+`usize` is accepted, and its upper bound is not claimed. The calls must agree on a single instantiation.
 The report shows the generic declaration and the concrete signature that
 was diagnosed. Lifetime parameters, const generics, and a `where` clause
 that mentions a lifetime stay unsupported.

@@ -114,7 +114,7 @@ fn valued_exploration_completes_with_pinned_counts() {
     };
     let int_return = Ty::Int {
         name: "i32".to_string(),
-        domain: IntDomain::inferred(i64::from(i32::MIN), i64::from(i32::MAX), &[]),
+        domain: IntDomain::inferred(i128::from(i32::MIN), i128::from(i32::MAX), &[]),
     };
     let space = generate_valued(
         &[int_param],
@@ -177,10 +177,10 @@ fn interval_space_reaches_the_closed_range() {
 /// interval it would claim to speak for.
 #[test]
 fn representatives_never_become_predicate_constants() {
-    fn constants(expr: &Expr, found: &mut Vec<i64>) {
+    fn constants(expr: &Expr, found: &mut Vec<i128>) {
         match expr {
             Expr::Is(_, Value::Int(value)) | Expr::Cmp(_, _, value) => found.push(*value),
-            Expr::Rem { residue, .. } => found.push(*residue),
+            Expr::Rem { residue, .. } => found.push(i128::from(*residue)),
             Expr::Is(_, _) | Expr::Lit(_) | Expr::Var(_) => {}
             Expr::Not(child) => constants(child, found),
             Expr::And(left, right) | Expr::Or(left, right) => {
@@ -211,7 +211,7 @@ fn representatives_never_become_predicate_constants() {
 /// candidates, so the row-independent checks can still run.
 #[test]
 fn interval_rows_above_the_cap_are_not_enumerated() {
-    let cuts: Vec<i64> = (1..=8).map(|step| step * 10).collect();
+    let cuts: Vec<i128> = (1..=8).map(|step| step * 10).collect();
     let param = |name: &str| Ty::Int {
         name: name.to_owned(),
         domain: IntDomain::inferred(0, 100, &cuts),

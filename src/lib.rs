@@ -9,16 +9,22 @@
 //! declaration. Tuple structs, unit structs, generic structs, and a
 //! struct in return position are unsupported. An integer domain is
 //! stated by a precondition guard or left as the type's range, split by
-//! the comparisons in the body. A struct field's integer domain is
-//! inferred from those comparisons and the tests. `&str` is compared
-//! only with string literals. The return type may be `bool`,
-//! `Option<bool>`, a declared enum, or an integer type.
+//! the comparisons in the body. Supported integer types are `i8`–`i64`,
+//! `isize`, `u8`–`u64`, and `usize`. `usize` has no claimed maximum, so
+//! its top interval stays open and a domain comes from a precondition
+//! or from literals. `u128` and `i128` are rejected because the
+//! successor of a cut at their maximum does not fit in the `i128`
+//! carrier. A struct field's integer domain is inferred from those
+//! comparisons and the tests. `&str` is compared only with string
+//! literals. The return type may be `bool`, `Option<bool>`, a declared
+//! enum, or an integer type.
 //!
 //! A type parameter on the target is instantiated from the tests before
 //! those checks run: a turbofish, else a type ascription on the
 //! argument, else the argument's literal shape. An unsuffixed integer
 //! defaults to `i32`, or to `i64` when one of the literals is outside
-//! `i32`. The calls must agree. The report keeps the generic declaration
+//! `i32`. Unsigned types are used only when a suffix, ascription, or
+//! turbofish names one. The calls must agree. The report keeps the generic declaration
 //! and states the concrete signature that was diagnosed.
 //!
 //! The default verdict has five checks. Consistency asks whether the

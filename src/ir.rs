@@ -44,33 +44,83 @@ pub enum Ty {
 ///
 /// A stated span comes from a precondition guard. An inferred span
 /// is the integer type's own range; open ends stay open in cell
-/// descriptions so a full-width cell is not printed as
-/// `[i64::MIN, i64::MAX]`.
+/// descriptions so a full-width cell is not printed as a closed
+/// interval. `max` is `None` when the type has no claimed upper
+/// bound (`usize`): the top interval stays open, and nothing in a
+/// report invents a maximum for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntSpan {
     /// Smallest value the parameter can take.
-    pub min: i64,
-    /// Largest value the parameter can take.
-    pub max: i64,
+    pub min: i128,
+    /// Largest value the parameter can take, when one is claimed.
+    pub max: Option<i128>,
     /// Whether a precondition guard closed both ends.
     pub stated: bool,
 }
 
-/// The value range of a supported integer type name.
+/// Inclusive limits of one supported integer type.
 ///
-/// `u64` and `usize` are excluded: their values can exceed `i64`.
+/// `max` is `None` for `usize`, whose upper bound this tool does
+/// not claim. `u128` and `i128` are absent: the successor of a cut
+/// at either maximum does not fit in the `i128` carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntLimits {
+    /// Smallest value of the type.
+    pub min: i128,
+    /// Largest value of the type, when this tool claims one.
+    pub max: Option<i128>,
+}
+
+impl IntLimits {
+    /// Whether `value` lies inside these limits.
+    #[must_use]
+    pub(crate) fn contains(self, value: i128) -> bool {
+        value >= self.min && self.max.is_none_or(|max| value <= max)
+    }
+}
+
+/// The value range of a supported integer type name.
 #[must_use]
-pub(crate) fn integer_type_bounds(name: &str) -> Option<(i64, i64)> {
+pub(crate) fn integer_type_bounds(name: &str) -> Option<IntLimits> {
+    let closed = |min: i128, max: i128| IntLimits {
+        min,
+        max: Some(max),
+    };
     Some(match name {
-        "i8" => (i64::from(i8::MIN), i64::from(i8::MAX)),
-        "i16" => (i64::from(i16::MIN), i64::from(i16::MAX)),
-        "i32" => (i64::from(i32::MIN), i64::from(i32::MAX)),
-        "i64" | "isize" => (i64::MIN, i64::MAX),
-        "u8" => (0, i64::from(u8::MAX)),
-        "u16" => (0, i64::from(u16::MAX)),
-        "u32" => (0, i64::from(u32::MAX)),
+        "i8" => closed(i128::from(i8::MIN), i128::from(i8::MAX)),
+        "i16" => closed(i128::from(i16::MIN), i128::from(i16::MAX)),
+        "i32" => closed(i128::from(i32::MIN), i128::from(i32::MAX)),
+        "i64" | "isize" => closed(i128::from(i64::MIN), i128::from(i64::MAX)),
+        "u8" => closed(0, i128::from(u8::MAX)),
+        "u16" => closed(0, i128::from(u16::MAX)),
+        "u32" => closed(0, i128::from(u32::MAX)),
+        "u64" => closed(0, i128::from(u64::MAX)),
+        "usize" => IntLimits { min: 0, max: None },
         _ => return None,
     })
+}
+
+/// `u128` and `i128` cannot be carried: a cut at the maximum has no
+/// successor inside `i128`.
+#[must_use]
+pub(crate) fn integer_carrier_gap(name: &str) -> bool {
+    matches!(name, "u128" | "i128")
+}
+
+/// Why [`integer_carrier_gap`] rejects `name`.
+#[must_use]
+pub(crate) fn integer_carrier_reason(name: &str) -> String {
+    format!(
+        "integer type `{name}` is unsupported: the successor of a cut at its maximum does not fit in i128"
+    )
+}
+
+/// Why an integer parameter has no span the decomposition can use.
+#[must_use]
+pub(crate) fn unclaimed_bound_reason(parameter: &str, type_name: &str) -> String {
+    format!(
+        "parameter `{parameter}` is `{type_name}`, whose upper bound this tool does not claim, and no precondition or literal bounds it"
+    )
 }
 
 /// The domain of an integer parameter: the values the analysis
@@ -90,28 +140,30 @@ pub enum IntDomain {
     /// Membership is the whole span; the rows partition it.
     Stated {
         /// Smallest value in the span.
-        min: i64,
+        min: i128,
         /// Largest value in the span.
-        max: i64,
+        max: i128,
         /// Cut points inside the span, ascending, span ends
         /// included.
-        cuts: Vec<i64>,
+        cuts: Vec<i128>,
         /// Row values in ascending order: the cut points and one
         /// representative of each non-empty interval between them.
-        rows: Vec<i64>,
+        rows: Vec<i128>,
     },
     /// A domain inferred from the literals the body compares
     /// against the parameter and the literals the tests use,
     /// partitioned over the type's own range. Membership is the
     /// row set: an inferred domain claims no span. With no
-    /// literals at all there are no cut points and the rows are
-    /// the type's two extremes.
+    /// literals at all and a claimed type maximum, the rows are
+    /// the type's two extremes. A type with no claimed maximum
+    /// and no literals has no rows: the tool does not invent a
+    /// range for it.
     Inferred {
         /// Cut points (the literals) in ascending order.
-        cuts: Vec<i64>,
+        cuts: Vec<i128>,
         /// Row values in ascending order: the cut points and one
         /// representative of each non-empty interval between them.
-        rows: Vec<i64>,
+        rows: Vec<i128>,
     },
 }
 
@@ -121,11 +173,11 @@ impl IntDomain {
     /// ends always cut, and cut points outside the span are
     /// dropped.
     #[must_use]
-    pub fn stated(min: i64, max: i64, cuts: &[i64]) -> Self {
+    pub fn stated(min: i128, max: i128, cuts: &[i128]) -> Self {
         let mut all = cuts.to_vec();
         all.push(min);
         all.push(max);
-        let (cuts, rows) = partition(min, max, &all);
+        let (cuts, rows) = partition(min, Some(max), &all);
         Self::Stated {
             min,
             max,
@@ -138,15 +190,35 @@ impl IntDomain {
     /// type's own range `type_min..=type_max`. Cut points outside
     /// the range are dropped.
     #[must_use]
-    pub fn inferred(type_min: i64, type_max: i64, cuts: &[i64]) -> Self {
-        let (cuts, rows) = partition(type_min, type_max, cuts);
+    pub fn inferred(type_min: i128, type_max: i128, cuts: &[i128]) -> Self {
+        let (cuts, rows) = partition(type_min, Some(type_max), cuts);
         Self::Inferred { cuts, rows }
+    }
+
+    /// A domain inferred from literals over `type_min..`, with no
+    /// claimed upper bound. The interval above the last cut stays
+    /// open: its representative is the cut's successor when that
+    /// successor fits in `i128`. With no cuts, there are no rows.
+    #[must_use]
+    pub fn inferred_open(type_min: i128, cuts: &[i128]) -> Self {
+        let (cuts, rows) = partition(type_min, None, cuts);
+        Self::Inferred { cuts, rows }
+    }
+
+    /// An inferred domain over [`IntLimits`], open at the top when
+    /// the type claims no maximum.
+    #[must_use]
+    pub(crate) fn from_limits(limits: IntLimits, cuts: &[i128]) -> Self {
+        match limits.max {
+            Some(max) => Self::inferred(limits.min, max, cuts),
+            None => Self::inferred_open(limits.min, cuts),
+        }
     }
 
     /// The cut points that split this domain into intervals, in
     /// ascending order.
     #[must_use]
-    pub fn cuts(&self) -> &[i64] {
+    pub fn cuts(&self) -> &[i128] {
         match self {
             Self::Stated { cuts, .. } | Self::Inferred { cuts, .. } => cuts,
         }
@@ -155,7 +227,7 @@ impl IntDomain {
     /// The row values the analysis ranges over, in ascending
     /// order: the cut points and the interval representatives.
     #[must_use]
-    pub fn rows(&self) -> &[i64] {
+    pub fn rows(&self) -> &[i128] {
         match self {
             Self::Stated { rows, .. } | Self::Inferred { rows, .. } => rows,
         }
@@ -164,7 +236,7 @@ impl IntDomain {
     /// Whether a value belongs to this domain: inside the span for
     /// a stated domain, one of the rows for an inferred one.
     #[must_use]
-    pub fn contains(&self, value: i64) -> bool {
+    pub fn contains(&self, value: i128) -> bool {
         match self {
             Self::Stated { min, max, .. } => (*min..=*max).contains(&value),
             Self::Inferred { rows, .. } => rows.binary_search(&value).is_ok(),
@@ -172,25 +244,32 @@ impl IntDomain {
     }
 }
 
-/// Splits `lower..=upper` at the given cut points and samples it:
-/// returns the cut points inside the range, ascending and
+/// Splits `lower..=upper` at the given cut points and samples it.
+/// `upper` is `None` when the type claims no maximum: cuts below
+/// `lower` are dropped, nothing is dropped for being too large,
+/// and an empty cut list produces no rows.
+///
+/// Returns the cut points inside the range, ascending and
 /// deduplicated, and the row values — each cut point, plus the
 /// value adjacent to a cut on the inside of each non-empty open
 /// interval between consecutive cut points and of each outer
 /// interval. An interval with no value in it (such as `(c, c + 1)`,
 /// or the space beside a type extreme) gets no representative, and
 /// representatives are computed with checked arithmetic so they
-/// never wrap around a type edge. With no cut points at all, the
-/// rows are the range's two extremes.
-fn partition(lower: i64, upper: i64, cuts: &[i64]) -> (Vec<i64>, Vec<i64>) {
-    let mut cuts: Vec<i64> = cuts
+/// never wrap around a type edge. With no cut points and a claimed
+/// upper bound, the rows are the range's two extremes.
+fn partition(lower: i128, upper: Option<i128>, cuts: &[i128]) -> (Vec<i128>, Vec<i128>) {
+    let mut cuts: Vec<i128> = cuts
         .iter()
         .copied()
-        .filter(|cut| (lower..=upper).contains(cut))
+        .filter(|cut| *cut >= lower && upper.is_none_or(|upper| *cut <= upper))
         .collect();
     cuts.sort_unstable();
     cuts.dedup();
     if cuts.is_empty() {
+        let Some(upper) = upper else {
+            return (cuts, Vec::new());
+        };
         let mut rows = vec![lower];
         if upper != lower {
             rows.push(upper);
@@ -198,7 +277,7 @@ fn partition(lower: i64, upper: i64, cuts: &[i64]) -> (Vec<i64>, Vec<i64>) {
         return (cuts, rows);
     }
     let mut rows = Vec::new();
-    let mut previous: Option<i64> = None;
+    let mut previous: Option<i128> = None;
     for &cut in &cuts {
         match previous {
             // The outer interval `lower..cut`: its largest value
@@ -219,9 +298,12 @@ fn partition(lower: i64, upper: i64, cuts: &[i64]) -> (Vec<i64>, Vec<i64>) {
         rows.push(cut);
         previous = Some(cut);
     }
-    // The outer interval above the largest cut point.
+    // The outer interval above the largest cut point. With no
+    // claimed maximum the successor is still a row, so the open
+    // ray has a sample, and the type maximum is never invented.
     if let Some(&last) = cuts.last()
-        && let Some(rep) = last.checked_add(1).filter(|rep| *rep <= upper)
+        && let Some(rep) = last.checked_add(1)
+        && upper.is_none_or(|upper| rep <= upper)
     {
         rows.push(rep);
     }
@@ -372,7 +454,9 @@ impl Ty {
 
     /// Bounds the anchored decomposition uses for an integer
     /// parameter: the stated precondition span, or the type's own
-    /// range when the domain was inferred.
+    /// range when the domain was inferred. `None` for a `usize`
+    /// parameter that has neither a guard nor a literal: no span
+    /// is invented.
     #[must_use]
     pub fn anchor_span(&self) -> Option<IntSpan> {
         let Self::Int { name, domain } = self else {
@@ -381,17 +465,31 @@ impl Ty {
         match domain {
             IntDomain::Stated { min, max, .. } => Some(IntSpan {
                 min: *min,
-                max: *max,
+                max: Some(*max),
                 stated: true,
             }),
-            IntDomain::Inferred { .. } => {
-                let (min, max) = integer_type_bounds(name)?;
+            IntDomain::Inferred { cuts, .. } => {
+                let limits = integer_type_bounds(name)?;
+                if limits.max.is_none() && cuts.is_empty() {
+                    return None;
+                }
                 Some(IntSpan {
-                    min,
-                    max,
+                    min: limits.min,
+                    max: limits.max,
                     stated: false,
                 })
             }
+        }
+    }
+
+    /// The integer type name when this parameter is an integer
+    /// with no span: `usize` and neither a guard nor a literal
+    /// bounded it.
+    #[must_use]
+    pub(crate) fn unclaimed_type_name(&self) -> Option<&str> {
+        match self {
+            Self::Int { name, .. } if self.anchor_span().is_none() => Some(name),
+            _ => None,
         }
     }
 
@@ -399,7 +497,7 @@ impl Ty {
     /// `(min, max)`; `None` for other types and for inferred
     /// domains.
     #[must_use]
-    pub fn stated_domain(&self) -> Option<(i64, i64)> {
+    pub fn stated_domain(&self) -> Option<(i128, i128)> {
         match self {
             Self::Int {
                 domain: IntDomain::Stated { min, max, .. },
@@ -410,17 +508,65 @@ impl Ty {
     }
 
     /// The inferred domain of an integer type, as its cut points
-    /// and its rows; `None` for other types and for stated
-    /// domains.
+    /// and its rows; `None` for other types, for stated domains,
+    /// and for an inferred domain that has no rows.
     #[must_use]
-    pub fn inferred_domain(&self) -> Option<(&[i64], &[i64])> {
+    pub fn inferred_domain(&self) -> Option<(&[i128], &[i128])> {
         match self {
             Self::Int {
                 domain: IntDomain::Inferred { cuts, rows },
                 ..
-            } => Some((cuts, rows)),
+            } if !rows.is_empty() => Some((cuts, rows)),
             _ => None,
         }
+    }
+}
+
+/// Writes `value` as a JSON number when it fits in `i64`, and as a
+/// decimal string otherwise. `None` stays JSON null.
+pub(crate) fn serialize_int<S: serde::Serializer>(
+    value: &i128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match i64::try_from(*value) {
+        Ok(narrow) => serializer.serialize_i64(narrow),
+        Err(_) => serializer.serialize_str(&value.to_string()),
+    }
+}
+
+/// [`serialize_int`] for an optional endpoint.
+#[expect(
+    clippy::ref_option,
+    reason = "serde serialize_with requires a shared reference to the field"
+)]
+pub(crate) fn serialize_optional_int<S: serde::Serializer>(
+    value: &Option<i128>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        None => serializer.serialize_none(),
+        Some(value) => serialize_int(value, serializer),
+    }
+}
+
+/// [`serialize_int`] for a sequence of carrier values.
+pub(crate) fn serialize_ints<S: serde::Serializer>(
+    values: &[i128],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(values.len()))?;
+    for value in values {
+        seq.serialize_element(&JsonInt(*value))?;
+    }
+    seq.end()
+}
+
+struct JsonInt(i128);
+
+impl Serialize for JsonInt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_int(&self.0, serializer)
     }
 }
 
@@ -439,7 +585,7 @@ pub enum Value {
     /// compare equal.
     Variant(String),
     /// An integer argument within its parameter's domain.
-    Int(i64),
+    Int(i128),
     /// A string argument.
     Str(String),
 }
@@ -465,7 +611,7 @@ impl Serialize for Value {
         // unchanged; other values use their Rust rendering as a string.
         match self {
             Self::Bool(value) => serializer.serialize_bool(*value),
-            Self::Int(value) => serializer.serialize_i64(*value),
+            Self::Int(value) => serialize_int(value, serializer),
             Self::Str(value) => serializer.serialize_str(value),
             Self::Option(_) | Self::Variant(_) => serializer.serialize_str(&self.render()),
         }
@@ -600,7 +746,7 @@ pub enum Expr {
     /// Produced only when lowering precondition guards, where a
     /// one-sided bound is kept as a condition instead of completing
     /// a domain. Candidates never contain it.
-    Cmp(usize, CmpOp, i64),
+    Cmp(usize, CmpOp, i128),
     /// Negation of its operand.
     Not(Box<Expr>),
     /// Conjunction evaluated from left to right with short-circuiting.
@@ -627,7 +773,7 @@ pub enum Expr {
 pub enum RemKind {
     /// Rust `%`: the remainder has the sign of the dividend.
     Trunc,
-    /// [`i64::rem_euclid`]: the remainder is non-negative.
+    /// [`i128::rem_euclid`]: the remainder is non-negative.
     Euclid,
 }
 
@@ -658,7 +804,7 @@ impl CmpOp {
 
     /// Applies the comparison to two integer values.
     #[must_use]
-    pub fn apply(&self, left: i64, right: i64) -> bool {
+    pub fn apply(&self, left: i128, right: i128) -> bool {
         match self {
             Self::Lt => left < right,
             Self::Le => left <= right,
@@ -827,7 +973,7 @@ impl ArithOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Arith {
     /// An integer literal.
-    Lit(i64),
+    Lit(i128),
     /// An integer parameter, by signature index.
     Param(usize),
     /// Arithmetic negation.
@@ -981,10 +1127,12 @@ mod tests {
         // The space left of i64::MIN and right of i64::MAX is
         // empty, so neither extreme gains a representative beside
         // it; (c, c + 1) is empty too.
-        let domain = IntDomain::inferred(i64::MIN, i64::MAX, &[i64::MIN, 0, i64::MAX]);
+        let min = i128::from(i64::MIN);
+        let max = i128::from(i64::MAX);
+        let domain = IntDomain::inferred(min, max, &[min, 0, max]);
         // The representative of (MIN, 0) hugs its lower cut:
         // MIN + 1, written here as -MAX.
-        assert_eq!(domain.rows(), [i64::MIN, -i64::MAX, 0, 1, i64::MAX]);
+        assert_eq!(domain.rows(), [min, -max, 0, 1, max]);
         let adjacent = IntDomain::inferred(0, 255, &[5, 6]);
         assert_eq!(adjacent.rows(), [4, 5, 6, 7]);
         let unsigned_edges = IntDomain::inferred(0, 255, &[0, 255]);
@@ -1007,5 +1155,20 @@ mod tests {
         assert!(domain.contains(11));
         assert!(!domain.contains(12));
         assert!(!domain.contains(15));
+    }
+
+    #[test]
+    fn open_partition_does_not_invent_an_upper_bound() {
+        let open = IntDomain::inferred_open(0, &[]);
+        assert!(open.rows().is_empty(), "{open:?}");
+        let cut = i128::from(u64::MAX);
+        let sampled = IntDomain::inferred_open(0, &[100, cut]);
+        assert_eq!(sampled.cuts(), [100, cut]);
+        assert_eq!(sampled.rows().last().copied(), Some(cut.saturating_add(1)));
+        let closed = IntDomain::inferred(0, cut, &[1_i128 << 63]);
+        assert_eq!(
+            closed.rows(),
+            [(1_i128 << 63) - 1, 1_i128 << 63, (1_i128 << 63) + 1]
+        );
     }
 }

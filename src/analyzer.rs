@@ -183,9 +183,11 @@ pub struct DeclaredDomain {
     /// Name of the integer parameter.
     pub parameter: String,
     /// Smallest value in the domain.
-    pub min: i64,
+    #[serde(serialize_with = "crate::ir::serialize_int")]
+    pub min: i128,
     /// Largest value in the domain.
-    pub max: i64,
+    #[serde(serialize_with = "crate::ir::serialize_int")]
+    pub max: i128,
 }
 
 /// An integer parameter's inferred domain: the rows the analysis
@@ -199,12 +201,14 @@ pub struct InferredDomain {
     pub parameter: String,
     /// The rows in ascending order: cut points and interval
     /// representatives.
-    pub points: Vec<i64>,
+    #[serde(serialize_with = "crate::ir::serialize_ints")]
+    pub points: Vec<i128>,
     /// The cut points in ascending order. Omitted from JSON when
     /// there are none (no literal was ever compared against the
     /// parameter).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub cut_points: Vec<i64>,
+    #[serde(serialize_with = "crate::ir::serialize_ints")]
+    pub cut_points: Vec<i128>,
 }
 
 /// Target and exploration details needed to interpret the diagnostic guarantees.
@@ -580,6 +584,12 @@ pub fn analyze(
             Check::with_reason(Unknown, RealisabilityEvidence, NOT_CHECKED_INCONSISTENT),
             Check::with_reason(Unknown, None, NO_PASSING),
         )
+    } else if let Some(reason) = unclaimed_bound_reason(signature) {
+        (
+            consistency_verdict(evidence),
+            Check::with_reason(Unsupported, RealisabilityEvidence, reason.clone()),
+            Check::with_reason(Unsupported, None, reason),
+        )
     } else if space.over_cap() {
         let reason = over_cap_reason(space.domain_size());
         (
@@ -655,6 +665,12 @@ pub fn analyze_valued(
             Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
             Check::with_reason(Unknown, RealisabilityEvidence, NOT_CHECKED_INCONSISTENT),
             Check::with_reason(Unknown, None, NO_PASSING),
+        )
+    } else if let Some(reason) = unclaimed_bound_reason(signature) {
+        (
+            consistency_verdict(evidence),
+            Check::with_reason(Unsupported, RealisabilityEvidence, reason.clone()),
+            Check::with_reason(Unsupported, None, reason),
         )
     } else if space.over_cap() {
         let reason = over_cap_reason(space.domain_size());
@@ -794,6 +810,20 @@ fn no_readable_reason(signature: &Signature, skipped: &[SkippedTest]) -> String 
         signature.name(),
         summarize_skipped(skipped)
     )
+}
+
+/// A parameter whose type claims no upper bound and that no guard
+/// or literal bounded. Candidate checks must not treat its empty
+/// row set as a vacuously satisfied domain.
+fn unclaimed_bound_reason(signature: &Signature) -> Option<String> {
+    signature
+        .params()
+        .iter()
+        .zip(signature.param_types())
+        .find_map(|(name, ty)| {
+            ty.unclaimed_type_name()
+                .map(|type_name| crate::ir::unclaimed_bound_reason(name, type_name))
+        })
 }
 
 /// Why realisability and sufficiency cannot run: the domain's

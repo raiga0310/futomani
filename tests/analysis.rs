@@ -566,7 +566,7 @@ fn integer_parameter_without_a_guard_gets_an_inferred_domain() {
         Ty::Int {
             domain: IntDomain::Inferred { cuts, rows },
             ..
-        } if cuts.is_empty() && *rows == [i64::from(i32::MIN), i64::from(i32::MAX)]
+        } if cuts.is_empty() && *rows == [i128::from(i32::MIN), i128::from(i32::MAX)]
     ));
 }
 

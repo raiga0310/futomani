@@ -16,7 +16,7 @@ use syn::{
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
     ArgShape, Arith, ArithOp, Body, CmpOp, Expr, Function, IntDomain, RemKind, Signature, Ty,
-    Value, ValueExpr,
+    Value, ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
 };
 use crate::semantics::eval;
 
@@ -293,7 +293,7 @@ pub struct ParsedImplementation {
     /// domains, kept so `finalize_domains` can rebuild each point
     /// set from the true literal union instead of from a
     /// provisional set that may hold placeholder extremes.
-    pub(crate) body_literals: Vec<Vec<i64>>,
+    pub(crate) body_literals: Vec<Vec<i128>>,
 }
 
 impl ParsedImplementation {
@@ -329,18 +329,18 @@ impl ParsedImplementation {
                 });
             match domain {
                 IntDomain::Stated { min, max, cuts, .. } => {
-                    let mut all: Vec<i64> = std::mem::take(cuts);
+                    let mut all: Vec<i128> = std::mem::take(cuts);
                     all.extend(test_literals);
                     *domain = IntDomain::stated(*min, *max, &all);
                 }
                 IntDomain::Inferred { .. } => {
-                    let Some((type_min, type_max)) = int_type_range(name) else {
+                    let Some(limits) = integer_type_bounds(name) else {
                         continue;
                     };
-                    let mut literals: Vec<i64> =
+                    let mut literals: Vec<i128> =
                         self.body_literals.get(index).cloned().unwrap_or_default();
                     literals.extend(test_literals);
-                    *domain = IntDomain::inferred(type_min, type_max, &literals);
+                    *domain = IntDomain::from_limits(limits, &literals);
                 }
             }
         }
@@ -479,7 +479,7 @@ fn lower_function_with(
     // the signature is built with. There is no other source.
     let (guards, _) = split_guards(function)?;
     let mut bool_atoms: Vec<RustExpr> = Vec::new();
-    let mut guard_domains: Vec<(String, i64, i64)> = Vec::new();
+    let mut guard_domains: Vec<(String, i128, i128)> = Vec::new();
     if !guards.is_empty() {
         let int_params = int_params_of(function);
         let outcome = analyze_guards(&guards, &int_params)?;
@@ -888,7 +888,7 @@ enum Shape {
     Named(String),
     /// An integer suffix or integer type name outside the allowlist.
     BadInt(String),
-    /// A literal that does not fit in `i64`.
+    /// A literal that does not fit in `i128`.
     OutOfRange,
     Unknown,
 }
@@ -987,7 +987,7 @@ fn evidence_of(shape: &Shape) -> Result<Option<Evidence>, FrontendError> {
         Shape::Bool => Ok(Some(Evidence::Fixed("bool".to_owned()))),
         Shape::Str => Ok(Some(Evidence::Fixed("&str".to_owned()))),
         Shape::IntSuffix(suffix) => {
-            if int_type_range(suffix).is_none() {
+            if integer_type_bounds(suffix).is_none() {
                 return Err(unsupported(format!(
                     "integer suffix `{suffix}` is not a supported integer type"
                 )));
@@ -995,11 +995,17 @@ fn evidence_of(shape: &Shape) -> Result<Option<Evidence>, FrontendError> {
             Ok(Some(Evidence::Fixed(suffix.clone())))
         }
         Shape::IntBare(value) => Ok(Some(Evidence::BareInt(*value))),
-        Shape::BadInt(suffix) => Err(unsupported(format!(
-            "integer suffix `{suffix}` is not a supported integer type"
-        ))),
+        Shape::BadInt(suffix) => {
+            if integer_carrier_gap(suffix) {
+                Err(unsupported(integer_carrier_reason(suffix)))
+            } else {
+                Err(unsupported(format!(
+                    "integer suffix `{suffix}` is not a supported integer type"
+                )))
+            }
+        }
         Shape::OutOfRange => Err(unsupported(
-            "an integer literal is outside the range of i64",
+            "an integer literal is outside the range of i128",
         )),
         Shape::Option(inner) => match evidence_of(inner)? {
             Some(Evidence::Fixed(name)) => Ok(Some(Evidence::Fixed(format!("Option<{name}>")))),
@@ -1539,9 +1545,9 @@ fn shape_of_type_path(path: &syn::TypePath, enums: &[String]) -> Shape {
 }
 
 fn plain_type_name(name: &str, enums: &[String]) -> Shape {
-    if int_type_range(name).is_some() {
+    if integer_type_bounds(name).is_some() {
         Shape::IntSuffix(name.to_owned())
-    } else if matches!(name, "u64" | "u128" | "usize" | "i128") {
+    } else if integer_carrier_gap(name) {
         Shape::BadInt(name.to_owned())
     } else if enums.iter().any(|enum_name| enum_name == name) {
         Shape::Enum(name.to_owned())
@@ -1602,7 +1608,7 @@ fn shape_of_lit(lit: &Lit) -> Shape {
                     Err(_) => Shape::OutOfRange,
                 };
             }
-            if int_type_range(suffix).is_none() {
+            if integer_type_bounds(suffix).is_none() {
                 return Shape::BadInt(suffix.to_owned());
             }
             Shape::IntSuffix(suffix.to_owned())
@@ -2005,8 +2011,8 @@ fn lower_signature(
     function: &ItemFn,
     enums: &[Ty],
     structs: &[StructDecl],
-    domains: &[(String, i64, i64)],
-) -> Result<(Signature, Vec<Vec<i64>>), FrontendError> {
+    domains: &[(String, i128, i128)],
+) -> Result<(Signature, Vec<Vec<i128>>), FrontendError> {
     check_function_declaration(function)?;
     if !function.attrs.is_empty() {
         return Err(unsupported(
@@ -2186,8 +2192,8 @@ fn parse_signature(
     function: &ItemFn,
     enums: &[Ty],
     structs: &[StructDecl],
-    domains: &[(String, i64, i64)],
-) -> Result<(Signature, Vec<Vec<i64>>), FrontendError> {
+    domains: &[(String, i128, i128)],
+) -> Result<(Signature, Vec<Vec<i128>>), FrontendError> {
     // The limit counts declared arguments. Expanding a struct into
     // field paths may produce more than four analysis parameters;
     // the candidate row cap handles that product.
@@ -2263,7 +2269,7 @@ fn parse_signature(
 struct ExpandedParam {
     names: Vec<String>,
     types: Vec<Ty>,
-    literals: Vec<Vec<i64>>,
+    literals: Vec<Vec<i128>>,
     shape: ArgShape,
 }
 
@@ -2279,7 +2285,7 @@ fn expand_parameter(
     function: &ItemFn,
     enums: &[Ty],
     structs: &[StructDecl],
-    domains: &[(String, i64, i64)],
+    domains: &[(String, i128, i128)],
 ) -> Result<ExpandedParam, FrontendError> {
     if let Some(decl) = struct_named(ty, structs) {
         let mut stack = Vec::new();
@@ -2373,21 +2379,6 @@ fn plain_type_ident(ty: &Type) -> Option<String> {
     Some(segment.ident.to_string())
 }
 
-/// The value range of a supported integer type name, if it is one.
-/// `u64` and `usize` are excluded: their values can exceed `i64`.
-fn int_type_range(name: &str) -> Option<(i64, i64)> {
-    Some(match name {
-        "i8" => (i64::from(i8::MIN), i64::from(i8::MAX)),
-        "i16" => (i64::from(i16::MIN), i64::from(i16::MAX)),
-        "i32" => (i64::from(i32::MIN), i64::from(i32::MAX)),
-        "i64" | "isize" => (i64::MIN, i64::MAX),
-        "u8" => (0, i64::from(u8::MAX)),
-        "u16" => (0, i64::from(u16::MAX)),
-        "u32" => (0, i64::from(u32::MAX)),
-        _ => return None,
-    })
-}
-
 /// Maps a return type to its descriptor: `bool`, `Option<bool>`, an
 /// enum declared in the same file, or an integer type. An integer
 /// return type carries no domain: candidates draw their constants
@@ -2442,11 +2433,14 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
     {
         return Ok(ty.clone());
     }
-    if let Some((type_min, type_max)) = int_type_range(&name) {
+    if let Some(limits) = integer_type_bounds(&name) {
         return Ok(Ty::Int {
             name,
-            domain: IntDomain::inferred(type_min, type_max, &[]),
+            domain: IntDomain::from_limits(limits, &[]),
         });
+    }
+    if integer_carrier_gap(&name) {
+        return Err(unsupported(integer_carrier_reason(&name)));
     }
     Err(unsupported(
         "expected a bool, Option<bool>, declared enum, or integer return type",
@@ -2461,8 +2455,8 @@ fn parse_type(
     ty: &Type,
     param: &str,
     enums: &[Ty],
-    domains: &[(String, i64, i64)],
-    literals: &[i64],
+    domains: &[(String, i128, i128)],
+    literals: &[i128],
 ) -> Result<Ty, FrontendError> {
     if is_bool(ty) {
         return Ok(Ty::Bool);
@@ -2512,9 +2506,9 @@ fn parse_type(
     {
         return Ok(ty.clone());
     }
-    if let Some((type_min, type_max)) = int_type_range(&name) {
+    if let Some(limits) = integer_type_bounds(&name) {
         if let Some(&(_, min, max)) = domains.iter().find(|(declared, _, _)| declared == param) {
-            if min > max || min < type_min || max > type_max {
+            if min > max || min < limits.min || limits.max.is_some_and(|type_max| max > type_max) {
                 return Err(unsupported(format!(
                     "precondition domain {min}..={max} for parameter `{param}` is outside the range of {name}"
                 )));
@@ -2532,8 +2526,11 @@ fn parse_type(
         // it. The tests' literals join in finalize_domains.
         return Ok(Ty::Int {
             name,
-            domain: IntDomain::inferred(type_min, type_max, literals),
+            domain: IntDomain::from_limits(limits, literals),
         });
+    }
+    if integer_carrier_gap(&name) {
+        return Err(unsupported(integer_carrier_reason(&name)));
     }
     Err(unsupported(
         "expected an unannotated bool, Option<bool>, &str, declared enum, or integer parameter",
@@ -3059,6 +3056,9 @@ fn lit_pattern(
                     "expected an integer literal pattern on a remainder",
                 ));
             };
+            let Ok(residue) = i64::try_from(residue) else {
+                return Err(unsupported("the remainder residue does not fit in i64"));
+            };
             Ok(ArmTest::When(Expr::Rem {
                 param: operand.index,
                 modulus: operand.modulus,
@@ -3115,10 +3115,11 @@ fn param_lit(
     Ok(ArmTest::When(Expr::Is(index, value)))
 }
 
-fn lit_int(lit: &Lit, ty: &Ty) -> Option<i64> {
+fn lit_int(lit: &Lit, ty: &Ty) -> Option<i128> {
     let Ty::Int { name, .. } = ty else {
         return None;
     };
+    let limits = integer_type_bounds(name)?;
     let Lit::Int(value) = lit else {
         return None;
     };
@@ -3126,7 +3127,11 @@ fn lit_int(lit: &Lit, ty: &Ty) -> Option<i64> {
     if !suffix.is_empty() && suffix != name {
         return None;
     }
-    value.base10_parse().ok()
+    let parsed = value.base10_parse::<i128>().ok()?;
+    if !suffix.is_empty() && !limits.contains(parsed) {
+        return None;
+    }
+    accept_carrier(parsed, limits)
 }
 
 fn path_pattern(
@@ -3669,6 +3674,9 @@ fn remainder_from_param(
             "expected a remainder modulus that is an integer literal",
         ));
     };
+    let Ok(modulus) = i64::try_from(modulus) else {
+        return Err(unsupported("the remainder modulus does not fit in i64"));
+    };
     if modulus <= 0 {
         return Err(unsupported("expected a positive remainder modulus"));
     }
@@ -3692,6 +3700,9 @@ fn remainder_predicate(
         return Err(unsupported(
             "expected a remainder compared against an integer literal",
         ));
+    };
+    let Ok(residue) = i64::try_from(residue) else {
+        return Err(unsupported("the remainder residue does not fit in i64"));
     };
     let predicate = Expr::Rem {
         param: operand.index,
@@ -3828,26 +3839,108 @@ fn string_literal(expr: &RustExpr) -> Option<String> {
     }
 }
 
-/// Reads an integer literal, optionally negated, with no suffix or a
-/// suffix naming the parameter's integer type.
-fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i64> {
+/// Reads an integer constant of the parameter's type.
+///
+/// A whole-argument literal suffix must name that type. Arithmetic,
+/// shifts, and `Type::MIN` / `Type::MAX` are evaluated in `i128`.
+/// A value that fits in `i64` is kept even when it sits outside the
+/// type, so the analyzer can still partition it by domain; a wider
+/// value is kept only when the type contains it. `usize::MAX` is
+/// not a value.
+fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i128> {
     let Ty::Int { name, .. } = ty else {
         return None;
     };
-    match expr {
-        RustExpr::Lit(lit) if lit.attrs.is_empty() => {
-            let Lit::Int(value) = &lit.lit else {
-                return None;
-            };
-            let suffix = value.suffix();
-            if !suffix.is_empty() && suffix != name {
-                return None;
-            }
-            value.base10_parse().ok()
+    let limits = integer_type_bounds(name)?;
+    if let RustExpr::Lit(lit) = strip(expr)
+        && lit.attrs.is_empty()
+        && let Lit::Int(value) = &lit.lit
+    {
+        let suffix = value.suffix();
+        if !suffix.is_empty() && suffix != name {
+            return None;
         }
+    }
+    accept_carrier(const_int(expr)?, limits)
+}
+
+/// Keeps `value` when it fits in `i64`, or when `limits` contain it.
+fn accept_carrier(value: i128, limits: crate::ir::IntLimits) -> Option<i128> {
+    if i64::try_from(value).is_ok() || limits.contains(value) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Evaluates a constant integer expression in the `i128` carrier.
+///
+/// A suffixed literal must fit the type its suffix names. `usize::MAX`
+/// has no claimed value and evaluates to nothing.
+fn const_int(expr: &RustExpr) -> Option<i128> {
+    match strip(expr) {
+        RustExpr::Lit(lit) if lit.attrs.is_empty() => literal_int(&lit.lit),
         RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
-            int_literal(&unary.expr, ty)?.checked_neg()
+            const_int(&unary.expr)?.checked_neg()
         }
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => const_int(&paren.expr),
+        RustExpr::Group(group) if group.attrs.is_empty() => const_int(&group.expr),
+        RustExpr::Binary(binary) if binary.attrs.is_empty() => {
+            let left = const_int(&binary.left)?;
+            let right = const_int(&binary.right)?;
+            match &binary.op {
+                BinOp::Add(_) => left.checked_add(right),
+                BinOp::Sub(_) => left.checked_sub(right),
+                BinOp::Mul(_) => left.checked_mul(right),
+                BinOp::Div(_) => left.checked_div(right),
+                BinOp::Rem(_) => left.checked_rem(right),
+                BinOp::Shl(_) => {
+                    let amount = u32::try_from(right).ok()?;
+                    left.checked_shl(amount)
+                }
+                BinOp::Shr(_) => {
+                    let amount = u32::try_from(right).ok()?;
+                    left.checked_shr(amount)
+                }
+                _ => None,
+            }
+        }
+        RustExpr::Path(path) => associated_int(path),
+        _ => None,
+    }
+}
+
+fn literal_int(lit: &Lit) -> Option<i128> {
+    let Lit::Int(value) = lit else {
+        return None;
+    };
+    let parsed = value.base10_parse::<i128>().ok()?;
+    let suffix = value.suffix();
+    if suffix.is_empty() {
+        return Some(parsed);
+    }
+    integer_type_bounds(suffix)?
+        .contains(parsed)
+        .then_some(parsed)
+}
+
+fn associated_int(path: &syn::ExprPath) -> Option<i128> {
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<_> = path.path.segments.iter().collect();
+    let [type_name, assoc] = segments.as_slice() else {
+        return None;
+    };
+    if !matches!(type_name.arguments, PathArguments::None)
+        || !matches!(assoc.arguments, PathArguments::None)
+    {
+        return None;
+    }
+    let limits = integer_type_bounds(&type_name.ident.to_string())?;
+    match assoc.ident.to_string().as_str() {
+        "MIN" => Some(limits.min),
+        "MAX" => limits.max,
         _ => None,
     }
 }
@@ -3856,8 +3949,8 @@ fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i64> {
 /// signature at the syntax level, before any domain is known.
 struct IntParam {
     name: String,
-    type_min: i64,
-    type_max: i64,
+    type_min: i128,
+    type_max: Option<i128>,
 }
 
 /// Finds the target signature's integer parameters at the syntax level.
@@ -3881,13 +3974,13 @@ fn int_params_of(function: &ItemFn) -> Vec<IntParam> {
             continue;
         }
         let type_name = segment.ident.to_string();
-        let Some((type_min, type_max)) = int_type_range(&type_name) else {
+        let Some(limits) = integer_type_bounds(&type_name) else {
             continue;
         };
         params.push(IntParam {
             name: pattern.ident.to_string(),
-            type_min,
-            type_max,
+            type_min: limits.min,
+            type_max: limits.max,
         });
     }
     params
@@ -3936,7 +4029,7 @@ struct Bounds {
 /// What guard analysis extracted: completed integer domains, and the
 /// remaining condition atoms to lower as the Boolean precondition.
 struct GuardOutcome {
-    domains: Vec<(String, i64, i64)>,
+    domains: Vec<(String, i128, i128)>,
     bool_atoms: Vec<RustExpr>,
 }
 
@@ -3980,22 +4073,17 @@ fn analyze_guards(
             bool_atoms.extend(atoms.iter().cloned());
             continue;
         };
-        let min = min.max(i128::from(param.type_min));
-        let max = max.min(i128::from(param.type_max));
+        let min = min.max(param.type_min);
+        let max = match param.type_max {
+            Some(type_max) => max.min(type_max),
+            None => max,
+        };
         if min > max {
             return Err(unsupported(format!(
                 "the precondition of `{}` admits no values",
                 param.name
             )));
         }
-        // Both sides were clamped into the type's own range, which
-        // fits in i64 by construction of the supported integer types.
-        let (Ok(min), Ok(max)) = (i64::try_from(min), i64::try_from(max)) else {
-            return Err(unsupported(format!(
-                "the precondition domain of `{}` does not fit in i64",
-                param.name
-            )));
-        };
         domains.push((param.name.clone(), min, max));
     }
     Ok(GuardOutcome {
@@ -4151,26 +4239,11 @@ fn param_index(expr: &RustExpr, int_params: &[IntParam]) -> Option<usize> {
     int_params.iter().position(|param| param.name == name)
 }
 
-/// Reads an integer literal in a guard, optionally negated. A suffix
-/// naming any supported integer type is accepted.
+/// Reads an integer constant in a guard. A suffix naming any
+/// supported integer type is accepted, and `Type::MIN` / `Type::MAX`
+/// and shifts are evaluated the same way as a test literal.
 fn guard_literal(expr: &RustExpr) -> Option<i128> {
-    match expr {
-        RustExpr::Lit(lit) if lit.attrs.is_empty() => {
-            let Lit::Int(value) = &lit.lit else {
-                return None;
-            };
-            let suffix = value.suffix();
-            if !suffix.is_empty() && int_type_range(suffix).is_none() {
-                return None;
-            }
-            value.base10_parse().ok()
-        }
-        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
-            guard_literal(&unary.expr).and_then(i128::checked_neg)
-        }
-        RustExpr::Paren(paren) => guard_literal(&paren.expr),
-        _ => None,
-    }
+    const_int(expr)
 }
 
 /// Whether an expression mentions the given identifier anywhere in
@@ -4219,7 +4292,7 @@ fn mentions_ident(expr: &RustExpr, name: &str) -> bool {
 /// count, wherever in the body they appear, because a literal the
 /// programmer compared against the parameter marks a boundary of the
 /// behavior whether or not the body itself can be lowered.
-fn body_comparison_literals(function: &ItemFn, param: &str) -> Vec<i64> {
+fn body_comparison_literals(function: &ItemFn, param: &str) -> Vec<i128> {
     let mut literals = Vec::new();
     for stmt in &function.block.stmts {
         collect_stmt_literals(stmt, param, &mut literals);
@@ -4230,7 +4303,7 @@ fn body_comparison_literals(function: &ItemFn, param: &str) -> Vec<i64> {
 }
 
 /// Collects comparison literals from one statement.
-fn collect_stmt_literals(stmt: &Stmt, param: &str, literals: &mut Vec<i64>) {
+fn collect_stmt_literals(stmt: &Stmt, param: &str, literals: &mut Vec<i128>) {
     match stmt {
         Stmt::Expr(expr, _) => collect_expr_literals(expr, param, literals),
         Stmt::Local(local) => {
@@ -4260,7 +4333,7 @@ fn collect_stmt_literals(stmt: &Stmt, param: &str, literals: &mut Vec<i64>) {
 }
 
 /// Collects comparison literals from one expression.
-fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i64>) {
+fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i128>) {
     match expr {
         RustExpr::Binary(binary) => {
             if matches!(
@@ -4274,12 +4347,10 @@ fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i64>) 
             ) {
                 for (side, other) in [(&binary.left, &binary.right), (&binary.right, &binary.left)]
                 {
-                    if is_param_expr(side, param) {
-                        if let Some(value) =
-                            guard_literal(other).and_then(|value| i64::try_from(value).ok())
-                        {
-                            literals.push(value);
-                        }
+                    if is_param_expr(side, param)
+                        && let Some(value) = guard_literal(other)
+                    {
+                        literals.push(value);
                     }
                 }
             }
@@ -4294,11 +4365,7 @@ fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i64>) 
                     .is_some_and(|arg| is_param_expr(arg, param))
             {
                 if let Some((lo, hi)) = range_bounds(&call.receiver) {
-                    for bound in [lo, hi].into_iter().flatten() {
-                        if let Ok(value) = i64::try_from(bound) {
-                            literals.push(value);
-                        }
-                    }
+                    literals.extend([lo, hi].into_iter().flatten());
                 }
             }
             collect_expr_literals(&call.receiver, param, literals);
@@ -4378,12 +4445,17 @@ fn scrutinee_slots(expr: &RustExpr, param: &str) -> Vec<LiteralSlot> {
     }
 }
 
-fn collect_pattern_literals(pat: &Pat, scrutinee: &RustExpr, param: &str, literals: &mut Vec<i64>) {
+fn collect_pattern_literals(
+    pat: &Pat,
+    scrutinee: &RustExpr,
+    param: &str,
+    literals: &mut Vec<i128>,
+) {
     let slots = scrutinee_slots(scrutinee, param);
     collect_pat_literals(pat, &slots, literals);
 }
 
-fn collect_pat_literals(pat: &Pat, slots: &[LiteralSlot], literals: &mut Vec<i64>) {
+fn collect_pat_literals(pat: &Pat, slots: &[LiteralSlot], literals: &mut Vec<i128>) {
     match pat {
         Pat::Ident(ident) => {
             if let Some((_, sub)) = &ident.subpat {
@@ -4423,27 +4495,20 @@ fn collect_pat_literals(pat: &Pat, slots: &[LiteralSlot], literals: &mut Vec<i64
     }
 }
 
-fn push_slot_int(slots: &[LiteralSlot], lit: &Lit, literals: &mut Vec<i64>) {
+fn push_slot_int(slots: &[LiteralSlot], lit: &Lit, literals: &mut Vec<i128>) {
     if slots.len() != 1 || !matches!(slots.first(), Some(LiteralSlot::Param)) {
         return;
     }
-    let Lit::Int(value) = lit else {
-        return;
-    };
-    let suffix = value.suffix();
-    if !suffix.is_empty() && int_type_range(suffix).is_none() {
+    if !matches!(lit, Lit::Int(_)) {
         return;
     }
-    let Ok(parsed) = value.base10_parse::<i128>() else {
-        return;
-    };
-    if let Ok(value) = i64::try_from(parsed) {
-        literals.push(value);
+    if let Some(parsed) = literal_int(lit) {
+        literals.push(parsed);
     }
 }
 
-fn push_expr_int(expr: &RustExpr, literals: &mut Vec<i64>) {
-    if let Some(value) = guard_literal(expr).and_then(|value| i64::try_from(value).ok()) {
+fn push_expr_int(expr: &RustExpr, literals: &mut Vec<i128>) {
+    if let Some(value) = guard_literal(expr) {
         literals.push(value);
     }
 }

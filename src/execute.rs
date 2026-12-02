@@ -745,7 +745,11 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             "false" => Some(Value::Bool(false)),
             _ => None,
         },
-        Ty::Int { .. } => text.parse::<i64>().ok().map(Value::Int),
+        Ty::Int { name, .. } => {
+            let limits = crate::ir::integer_type_bounds(name)?;
+            let value = text.parse::<i128>().ok()?;
+            limits.contains(value).then_some(Value::Int(value))
+        }
         Ty::Option(_) => match text {
             "None" => Some(Value::Option(None)),
             "Some(true)" => Some(Value::Option(Some(true))),
@@ -795,7 +799,7 @@ fn run_self_contained(
     })?;
     write_harness_crate(dir, None)?;
     let call = signature.name().to_owned();
-    let main = harness_main(Some(&absolute), &call, signature, points);
+    let main = harness_main(Some(&absolute), &call, signature, points)?;
     fs::write(dir.join("src").join("main.rs"), main)
         .map_err(|error| format!("could not write the harness source: {error}"))?;
     let binary = build_harness(dir, dir)?;
@@ -841,10 +845,10 @@ fn harness_main(
     call: &str,
     signature: &Signature,
     points: &[Vec<Value>],
-) -> String {
+) -> Result<String, String> {
     let mut arms = String::new();
     for (index, inputs) in points.iter().enumerate() {
-        let rendered = render_call(call, signature, inputs);
+        let rendered = render_call(call, signature, inputs)?;
         // Writing into a String is infallible.
         let _ = writeln!(arms, "            {index} => {rendered},");
     }
@@ -900,21 +904,19 @@ fn harness_main(
          let _ = stdout.flush();\n\
          }\n",
     );
-    main
+    Ok(main)
 }
 
 /// Renders one call of the target as an expression producing the
 /// output's canonical text form, for the harness's point table.
-fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> String {
-    let args = signature
-        .param_types()
-        .iter()
-        .zip(inputs)
-        .map(|(ty, value)| argument_literal(value, ty))
-        .collect::<Vec<_>>()
-        .join(", ");
+fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<String, String> {
+    let mut rendered_args = Vec::new();
+    for (ty, value) in signature.param_types().iter().zip(inputs) {
+        rendered_args.push(argument_literal(value, ty)?);
+    }
+    let args = rendered_args.join(", ");
     let call = format!("{call}({args})");
-    match signature.return_ty() {
+    Ok(match signature.return_ty() {
         Ty::Bool | Ty::Int { .. } => format!("format!(\"{{}}\", {call})"),
         Ty::Option(_) => format!(
             "match {call} {{ None => \"None\".to_string(), Some(value) => format!(\"Some({{value}})\"), }}"
@@ -928,24 +930,39 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> String {
             format!("match {call} {{ {arms} }}")
         }
         Ty::Str => format!("format!(\"{{:?}}\", {call})"),
-    }
+    })
 }
 
 /// Renders a value as a Rust expression of the parameter's type.
-/// Integers go through an `as` cast from a plain literal (or the
-/// `i64` extremes, whose bare literals do not parse), so the
-/// literal always denotes exactly the domain value.
-fn argument_literal(value: &Value, ty: &Ty) -> String {
+///
+/// Values that fit in `i64` keep the `as` cast (the `i64` extremes
+/// are written `i64::MIN` / `i64::MAX`, whose bare literals do not
+/// parse). Wider values take a type suffix. A value outside the
+/// type is refused: a cast would wrap, and the harness must not
+/// emit that.
+fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
     match (value, ty) {
         (Value::Int(value), Ty::Int { name, .. }) => {
-            let core = match *value {
-                i64::MIN => "i64::MIN".to_owned(),
-                i64::MAX => "i64::MAX".to_owned(),
-                _ => value.to_string(),
+            let Some(limits) = crate::ir::integer_type_bounds(name) else {
+                return Err(format!("integer type `{name}` has no harness literal"));
             };
-            format!("({core} as {name})")
+            if !limits.contains(*value) {
+                return Err(format!(
+                    "value {value} is outside the range of `{name}`, so no harness literal is generated"
+                ));
+            }
+            if let Ok(narrow) = i64::try_from(*value) {
+                let core = match narrow {
+                    i64::MIN => "i64::MIN".to_owned(),
+                    i64::MAX => "i64::MAX".to_owned(),
+                    other => other.to_string(),
+                };
+                Ok(format!("({core} as {name})"))
+            } else {
+                Ok(format!("{value}{name}"))
+            }
         }
-        _ => value.render(),
+        _ => Ok(value.render()),
     }
 }
 
@@ -982,7 +999,7 @@ fn run_crate(
     write_harness_crate(dir, Some((&target.lib_name, &target.crate_dir)))?;
     let mut last_error = String::new();
     for call in candidates.iter().take(MAX_PATH_ATTEMPTS) {
-        let main = harness_main(None, call, signature, points);
+        let main = harness_main(None, call, signature, points)?;
         fs::write(dir.join("src").join("main.rs"), main)
             .map_err(|error| format!("could not write the harness source: {error}"))?;
         match build_harness(dir, &target.crate_dir) {
@@ -1257,23 +1274,46 @@ mod tests {
             name: "i32".to_owned(),
             domain: IntDomain::inferred(i32::MIN.into(), i32::MAX.into(), &[]),
         };
-        assert_eq!(argument_literal(&Value::Int(-19), &i32_ty), "(-19 as i32)");
+        assert_eq!(
+            argument_literal(&Value::Int(-19), &i32_ty),
+            Ok("(-19 as i32)".to_owned())
+        );
         let i64_ty = Ty::Int {
             name: "i64".to_owned(),
-            domain: IntDomain::inferred(i64::MIN, i64::MAX, &[]),
+            domain: IntDomain::inferred(i128::from(i64::MIN), i128::from(i64::MAX), &[]),
         };
         assert_eq!(
-            argument_literal(&Value::Int(i64::MIN), &i64_ty),
-            "(i64::MIN as i64)"
+            argument_literal(&Value::Int(i128::from(i64::MIN)), &i64_ty),
+            Ok("(i64::MIN as i64)".to_owned())
         );
         assert_eq!(
-            argument_literal(&Value::Int(i64::MAX), &i64_ty),
-            "(i64::MAX as i64)"
+            argument_literal(&Value::Int(i128::from(i64::MAX)), &i64_ty),
+            Ok("(i64::MAX as i64)".to_owned())
         );
-        assert_eq!(argument_literal(&Value::Bool(true), &Ty::Bool), "true");
+        let u64_ty = Ty::Int {
+            name: "u64".to_owned(),
+            domain: IntDomain::inferred(0, i128::from(u64::MAX), &[]),
+        };
+        assert_eq!(
+            argument_literal(&Value::Int(i128::from(u64::MAX)), &u64_ty),
+            Ok(format!("{}u64", u64::MAX))
+        );
+        let usize_ty = Ty::Int {
+            name: "usize".to_owned(),
+            domain: IntDomain::inferred_open(0, &[100]),
+        };
+        assert_eq!(
+            argument_literal(&Value::Int(10_000), &usize_ty),
+            Ok("(10000 as usize)".to_owned())
+        );
+        assert!(argument_literal(&Value::Int(-1), &usize_ty).is_err());
+        assert_eq!(
+            argument_literal(&Value::Bool(true), &Ty::Bool),
+            Ok("true".to_owned())
+        );
         assert_eq!(
             argument_literal(&Value::Option(Some(false)), &Ty::Option(Box::new(Ty::Bool))),
-            "Some(false)"
+            Ok("Some(false)".to_owned())
         );
     }
 
@@ -1331,7 +1371,7 @@ mod tests {
 
     #[test]
     fn tested_point_agreement_respects_polarity() {
-        let returned = |value: i64| PointOutcome::Returned {
+        let returned = |value: i128| PointOutcome::Returned {
             output: Value::Int(value),
         };
         let positive = TestedPoint {

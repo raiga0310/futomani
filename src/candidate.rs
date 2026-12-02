@@ -172,7 +172,7 @@ enum TypedNode {
     Lit(bool),
     Var(usize),
     Pred(usize, Value),
-    Cmp(usize, CmpOp, i64),
+    Cmp(usize, CmpOp, i128),
     Not(usize),
     And(usize, usize),
     Or(usize, usize),
@@ -209,7 +209,7 @@ fn typed_row_table(rows: &[Vec<Value>], index: usize, expected: &Value) -> u64 {
     })
 }
 
-fn typed_cmp_table(rows: &[Vec<Value>], index: usize, op: CmpOp, expected: i64) -> u64 {
+fn typed_cmp_table(rows: &[Vec<Value>], index: usize, op: CmpOp, expected: i128) -> u64 {
     rows.iter().enumerate().fold(0, |table, (row, input)| {
         let Some(Value::Int(value)) = input.get(index) else {
             panic!("variable index {index} must hold an integer value");
@@ -335,6 +335,18 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
         "parameter count must be at least 1, got {}",
         types.len()
     );
+    if types.iter().any(|ty| ty.unclaimed_type_name().is_some()) {
+        return CandidateSpace {
+            arity: types.len(),
+            max_nodes,
+            max_candidates,
+            domain_size: 0,
+            candidates: Vec::new(),
+            truncated: false,
+            generated_count: 0,
+            over_cap: true,
+        };
+    }
     let product = row_product(types);
     if product.is_none_or(|rows| rows > 64) {
         return CandidateSpace {
@@ -556,6 +568,18 @@ pub fn generate_valued(
         "parameter count must be at least 1, got {}",
         types.len()
     );
+    if types.iter().any(|ty| ty.unclaimed_type_name().is_some()) {
+        return ValuedCandidateSpace {
+            arity: types.len(),
+            max_nodes,
+            max_candidates,
+            domain_size: 0,
+            candidates: Vec::new(),
+            truncated: false,
+            generated_count: 0,
+            over_cap: true,
+        };
+    }
     let product = row_product(types);
     if product.is_none_or(|rows| rows > 64) {
         return ValuedCandidateSpace {

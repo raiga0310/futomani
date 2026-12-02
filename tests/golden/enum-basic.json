@@ -30,7 +30,49 @@
   },
   "decomposition": {
     "complete": true,
-    "cell_count": 3
+    "cell_count": 3,
+    "axes": [
+      {
+        "parameter": "c",
+        "segments": [
+          {
+            "label": "c = Color::Red"
+          },
+          {
+            "label": "c = Color::Green"
+          },
+          {
+            "label": "c = Color::Blue"
+          }
+        ]
+      }
+    ],
+    "cells": [
+      {
+        "segments": [
+          0
+        ],
+        "witnessed": true,
+        "label": "true",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          1
+        ],
+        "witnessed": true,
+        "label": "false",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          2
+        ],
+        "witnessed": true,
+        "label": "false",
+        "suggestion": null
+      }
+    ]
   },
   "implementation_conformance": {
     "status": "Satisfied",

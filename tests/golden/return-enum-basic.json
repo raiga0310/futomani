@@ -25,7 +25,38 @@
   },
   "decomposition": {
     "complete": true,
-    "cell_count": 2
+    "cell_count": 2,
+    "axes": [
+      {
+        "parameter": "l",
+        "segments": [
+          {
+            "label": "l = Light::Red"
+          },
+          {
+            "label": "l = Light::Green"
+          }
+        ]
+      }
+    ],
+    "cells": [
+      {
+        "segments": [
+          0
+        ],
+        "witnessed": true,
+        "label": "Light::Green",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          1
+        ],
+        "witnessed": true,
+        "label": "Light::Red",
+        "suggestion": null
+      }
+    ]
   },
   "implementation_conformance": {
     "status": "Satisfied",

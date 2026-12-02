@@ -25,7 +25,38 @@
   },
   "decomposition": {
     "complete": true,
-    "cell_count": 2
+    "cell_count": 2,
+    "axes": [
+      {
+        "parameter": "n",
+        "segments": [
+          {
+            "label": "n == 0"
+          },
+          {
+            "label": "1 <= n <= 2"
+          }
+        ]
+      }
+    ],
+    "cells": [
+      {
+        "segments": [
+          0
+        ],
+        "witnessed": true,
+        "label": "10",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          1
+        ],
+        "witnessed": true,
+        "label": "20",
+        "suggestion": null
+      }
+    ]
   },
   "implementation_conformance": {
     "status": "Satisfied",

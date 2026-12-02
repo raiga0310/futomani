@@ -37,7 +37,69 @@
   },
   "decomposition": {
     "complete": true,
-    "cell_count": 4
+    "cell_count": 4,
+    "axes": [
+      {
+        "parameter": "a",
+        "segments": [
+          {
+            "label": "a = false"
+          },
+          {
+            "label": "a = true"
+          }
+        ]
+      },
+      {
+        "parameter": "b",
+        "segments": [
+          {
+            "label": "b = false"
+          },
+          {
+            "label": "b = true"
+          }
+        ]
+      }
+    ],
+    "cells": [
+      {
+        "segments": [
+          0,
+          0
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": "both(false, false)"
+      },
+      {
+        "segments": [
+          0,
+          1
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": "both(false, true)"
+      },
+      {
+        "segments": [
+          1,
+          0
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": "both(true, false)"
+      },
+      {
+        "segments": [
+          1,
+          1
+        ],
+        "witnessed": true,
+        "label": "true",
+        "suggestion": null
+      }
+    ]
   },
   "implementation_conformance": {
     "status": "Satisfied",

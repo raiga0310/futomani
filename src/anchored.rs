@@ -52,6 +52,74 @@ pub struct Decomposition {
     /// Factual notes. Empty when extraction finished quietly.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Axes of a model that was fully built.
+    ///
+    /// Absent when extraction stopped before a fixed model, and omitted
+    /// from JSON in that case. Segment labels are the fragments the text
+    /// joins into a cell description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axes: Option<Vec<DecompositionAxis>>,
+    /// Cells of that model, in the same order as the text.
+    ///
+    /// Absent when extraction stopped before a fixed model, and omitted
+    /// from JSON in that case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cells: Option<Vec<DecompositionCell>>,
+}
+
+/// One axis of a fully built decomposition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DecompositionAxis {
+    /// Parameter name as the cell text writes it.
+    pub parameter: String,
+    /// Segments in the order a cell's indices use.
+    pub segments: Vec<DecompositionSegment>,
+}
+
+/// One segment of an axis.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DecompositionSegment {
+    /// Fragment joined into a cell's text description.
+    pub label: String,
+}
+
+/// One cell of a fully built decomposition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DecompositionCell {
+    /// Segment index on each axis, in [`DecompositionAxis`] order.
+    pub segments: Vec<usize>,
+    /// Whether a readable test input falls in this cell.
+    pub witnessed: bool,
+    /// Behavior notation for the cell.
+    ///
+    /// A Boolean cell is `true` or `false`. A valued cell uses the same
+    /// notation as the shape that sits on it. `None` when that shape is
+    /// not determined.
+    pub label: Option<String>,
+    /// Call written on this cell's `Suggested input:` line.
+    ///
+    /// `None` when the report suggests no input for the cell.
+    pub suggestion: Option<String>,
+}
+
+/// Inclusive range of undetermined coordinates.
+///
+/// An open end is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UndeterminedRange {
+    /// Inclusive lower end, or `None` when that end is open.
+    pub from: Option<i64>,
+    /// Inclusive upper end, or `None` when that end is open.
+    pub to: Option<i64>,
+}
+
+/// Undetermined coordinate ranges of one parameter.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UndeterminedParameter {
+    /// Parameter name as the boundary line writes it.
+    pub parameter: String,
+    /// Ranges in the order the boundary lines name them.
+    pub ranges: Vec<UndeterminedRange>,
 }
 
 /// Lines of evidence for one anchored check.
@@ -59,6 +127,12 @@ pub struct Decomposition {
 pub struct AnchoredEvidence {
     /// Report lines, in display order.
     pub lines: Vec<String>,
+    /// Undetermined ranges from coordinate determination.
+    ///
+    /// Empty unless that check ran on a fixed model and found a gap.
+    /// Omitted from JSON when empty, so the other checks stay unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undetermined: Vec<UndeterminedParameter>,
 }
 
 /// Whether the suite can be judged, or a prior check blocks it.
@@ -79,6 +153,7 @@ pub(crate) struct RawCheck {
     pub reason: Option<String>,
     pub reason_tag: Option<ReasonTag>,
     pub lines: Vec<String>,
+    pub undetermined: Vec<UndeterminedParameter>,
 }
 
 /// The anchored checks for one signature.
@@ -128,6 +203,8 @@ fn failed(bool_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
         complete: false,
         cell_count: None,
         notes: vec![format!("{}: {detail}", tag.phrase())],
+        axes: None,
+        cells: None,
     };
     branched(bool_return, decomposition, check.clone(), check)
 }
@@ -175,6 +252,7 @@ impl RawCheck {
             reason: None,
             reason_tag: None,
             lines,
+            undetermined: Vec::new(),
         }
     }
 
@@ -184,6 +262,7 @@ impl RawCheck {
             reason: None,
             reason_tag: None,
             lines,
+            undetermined: Vec::new(),
         }
     }
 
@@ -194,6 +273,7 @@ impl RawCheck {
             reason: Some(format!("{}: {detail}", tag.phrase())),
             reason_tag: Some(tag),
             lines: Vec::new(),
+            undetermined: Vec::new(),
         }
     }
 }
@@ -908,6 +988,17 @@ fn arith_behavior(arith: &Arith, inputs: &[Value], params: &[String]) -> Behavio
     }
 }
 
+/// Whether unwitnessed cells receive a suggested input.
+///
+/// Feasibility has to fix one labeling before a suggestion is meaningful.
+#[derive(Clone, Copy)]
+enum Suggestions {
+    /// The checks did not reach a fixed labeling.
+    Omit,
+    /// Suggest one input for each cell no test visits.
+    Unwitnessed,
+}
+
 fn judge(
     signature: &Signature,
     model: &Model,
@@ -915,34 +1006,46 @@ fn judge(
     gate: SuiteGate,
     bool_return: bool,
 ) -> Diagnosis {
-    let decomposition = Decomposition {
-        complete: true,
-        cell_count: Some(model.cells.len()),
-        notes: Vec::new(),
-    };
-    let located = match locate_tests(model, tests) {
-        Ok(located) => located,
-        Err(detail) => {
-            let check = RawCheck::unknown(ReasonTag::Undetermined, detail);
-            return branched(bool_return, decomposition, check.clone(), check);
-        }
-    };
-    if let SuiteGate::Unreadable { reason } = gate {
-        let check = RawCheck::unknown(ReasonTag::Undetermined, reason);
-        return branched(bool_return, decomposition, check.clone(), check);
-    }
-    if matches!(gate, SuiteGate::Inconsistent) {
+    let placed = place_tests(model, tests);
+    let witnessed = witnessed_of(model.cells.len(), &placed);
+    if placed.iter().any(Option::is_none) {
+        let decomposition = fixed_decomposition(signature, model, &witnessed, Suggestions::Omit);
         let check = RawCheck::unknown(
             ReasonTag::Undetermined,
-            "the tests are inconsistent, so the anchored checks are not meaningful",
+            "a test input did not fall in any cell of the decomposition",
         );
         return branched(bool_return, decomposition, check.clone(), check);
     }
-    let witnessed = witnessed_flags(model, &located);
+    let located = located_tests(tests, &placed);
+    match gate {
+        SuiteGate::Unreadable { reason } => {
+            let decomposition =
+                fixed_decomposition(signature, model, &witnessed, Suggestions::Omit);
+            let check = RawCheck::unknown(ReasonTag::Undetermined, reason);
+            return branched(bool_return, decomposition, check.clone(), check);
+        }
+        SuiteGate::Inconsistent => {
+            let decomposition =
+                fixed_decomposition(signature, model, &witnessed, Suggestions::Omit);
+            let check = RawCheck::unknown(
+                ReasonTag::Undetermined,
+                "the tests are inconsistent, so the anchored checks are not meaningful",
+            );
+            return branched(bool_return, decomposition, check.clone(), check);
+        }
+        SuiteGate::Ready => {}
+    }
     let feasibility = feasibility_check(model, &located, bool_return);
+    let suggestions = if feasibility.status == DiagnosticStatus::Violated {
+        Suggestions::Omit
+    } else {
+        Suggestions::Unwitnessed
+    };
+    let decomposition = fixed_decomposition(signature, model, &witnessed, suggestions);
     let feasibility_violated = feasibility.status == DiagnosticStatus::Violated;
+    let cells = decomposition.cells.as_deref().unwrap_or(&[]);
     if bool_return {
-        let type_determination = type_check(signature, model, &witnessed, feasibility_violated);
+        let type_determination = type_check(model, cells, feasibility_violated);
         let coordinate_determination =
             coordinate_check(signature, model, &located, feasibility_violated);
         Diagnosis {
@@ -953,8 +1056,7 @@ fn judge(
             partition_determination: None,
         }
     } else {
-        let partition =
-            partition_check(signature, model, &located, &witnessed, feasibility_violated);
+        let partition = partition_check(signature, model, &located, cells, feasibility_violated);
         Diagnosis {
             decomposition,
             feasibility,
@@ -965,20 +1067,130 @@ fn judge(
     }
 }
 
-fn locate_tests<'a>(
-    model: &Model,
-    tests: &'a [TestCase],
-) -> Result<Vec<(usize, &'a TestCase)>, String> {
-    let mut located = Vec::new();
-    for test in tests {
-        match locate(model, &test.inputs) {
-            Some(index) => located.push((index, test)),
-            None => {
-                return Err("a test input did not fall in any cell of the decomposition".to_owned());
-            }
+fn place_tests(model: &Model, tests: &[TestCase]) -> Vec<Option<usize>> {
+    tests
+        .iter()
+        .map(|test| locate(model, &test.inputs))
+        .collect()
+}
+
+fn witnessed_of(cell_count: usize, placed: &[Option<usize>]) -> Vec<bool> {
+    let mut witnessed = vec![false; cell_count];
+    for index in placed.iter().flatten() {
+        if let Some(slot) = witnessed.get_mut(*index) {
+            *slot = true;
         }
     }
-    Ok(located)
+    witnessed
+}
+
+fn located_tests<'a>(
+    tests: &'a [TestCase],
+    placed: &[Option<usize>],
+) -> Vec<(usize, &'a TestCase)> {
+    let mut located = Vec::new();
+    for (index, test) in placed.iter().zip(tests) {
+        if let Some(index) = index {
+            located.push((*index, test));
+        }
+    }
+    located
+}
+
+fn fixed_decomposition(
+    signature: &Signature,
+    model: &Model,
+    witnessed: &[bool],
+    suggestions: Suggestions,
+) -> Decomposition {
+    Decomposition {
+        complete: true,
+        cell_count: Some(model.cells.len()),
+        notes: Vec::new(),
+        axes: Some(decomposition_axes(signature, model)),
+        cells: Some(decomposition_cells(
+            signature,
+            model,
+            witnessed,
+            suggestions,
+        )),
+    }
+}
+
+fn decomposition_axes(signature: &Signature, model: &Model) -> Vec<DecompositionAxis> {
+    model
+        .axes
+        .iter()
+        .enumerate()
+        .map(|(index, axis)| DecompositionAxis {
+            parameter: signature
+                .params()
+                .get(index)
+                .map_or("_", String::as_str)
+                .to_owned(),
+            segments: axis
+                .cells
+                .iter()
+                .map(|cell| DecompositionSegment {
+                    label: cell.label.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn decomposition_cells(
+    signature: &Signature,
+    model: &Model,
+    witnessed: &[bool],
+    suggestions: Suggestions,
+) -> Vec<DecompositionCell> {
+    model
+        .cells
+        .iter()
+        .zip(witnessed)
+        .map(|(cell, seen)| DecompositionCell {
+            segments: cell.axis_index.clone(),
+            witnessed: *seen,
+            label: Some(behavior_label(&cell.behavior)),
+            suggestion: cell_suggestion(signature, cell, *seen, suggestions),
+        })
+        .collect()
+}
+
+fn behavior_label(behavior: &Behavior) -> String {
+    match behavior {
+        Behavior::Constant(value) => value.render(),
+        Behavior::Varying(shape) => shape.clone(),
+    }
+}
+
+fn cell_suggestion(
+    signature: &Signature,
+    cell: &ProductCell,
+    witnessed: bool,
+    suggestions: Suggestions,
+) -> Option<String> {
+    match suggestions {
+        Suggestions::Unwitnessed if !witnessed => Some(call_text(signature, &cell.representative)),
+        Suggestions::Omit | Suggestions::Unwitnessed => None,
+    }
+}
+
+/// The `Unwitnessed cell` / `Suggested input` pairs.
+///
+/// The call is the cell's stored suggestion, so the line and the JSON
+/// field cannot drift apart.
+fn unwitnessed_lines(model: &Model, cells: &[DecompositionCell]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (cell, report) in model.cells.iter().zip(cells) {
+        let Some(suggestion) = &report.suggestion else {
+            continue;
+        };
+        lines.push(format!("Unwitnessed cell: {}", cell.label));
+        lines.push(format!("Suggested input: {suggestion}"));
+    }
+    lines
 }
 
 fn locate(model: &Model, inputs: &[Value]) -> Option<usize> {
@@ -1055,16 +1267,6 @@ fn interval_contains(interval: Interval, value: i64, span: crate::ir::IntSpan) -
         return false;
     }
     true
-}
-
-fn witnessed_flags(model: &Model, located: &[(usize, &TestCase)]) -> Vec<bool> {
-    let mut witnessed = vec![false; model.cells.len()];
-    for (index, _) in located {
-        if let Some(slot) = witnessed.get_mut(*index) {
-            *slot = true;
-        }
-    }
-    witnessed
 }
 
 struct Allowance {
@@ -1147,29 +1349,14 @@ fn feasibility_check(model: &Model, located: &[(usize, &TestCase)], bool_return:
     }
 }
 
-fn type_check(
-    signature: &Signature,
-    model: &Model,
-    witnessed: &[bool],
-    feasibility_violated: bool,
-) -> RawCheck {
+fn type_check(model: &Model, cells: &[DecompositionCell], feasibility_violated: bool) -> RawCheck {
     if feasibility_violated {
         return RawCheck::unknown(
             ReasonTag::Undetermined,
             "anchored feasibility failed, so no single labeling of the cells is fixed",
         );
     }
-    let mut lines = Vec::new();
-    for (cell, seen) in model.cells.iter().zip(witnessed) {
-        if *seen {
-            continue;
-        }
-        lines.push(format!("Unwitnessed cell: {}", cell.label));
-        lines.push(format!(
-            "Suggested input: {}",
-            call_text(signature, &cell.representative)
-        ));
-    }
+    let lines = unwitnessed_lines(model, cells);
     if lines.is_empty() {
         RawCheck::satisfied(lines)
     } else {
@@ -1191,36 +1378,29 @@ fn coordinate_check(
     located: &[(usize, &TestCase)],
     feasibility_violated: bool,
 ) -> RawCheck {
-    let boundaries = boundaries(model, located);
-    if feasibility_violated && boundaries.is_empty() {
+    let found = boundaries(model, located);
+    if feasibility_violated && found.is_empty() {
         return RawCheck::unknown(
             ReasonTag::Undetermined,
             "anchored feasibility failed, and no clean boundary has undetermined points",
         );
     }
-    render_boundaries(signature, &boundaries)
+    let mut check = render_boundaries(signature, &found);
+    check.undetermined = undetermined_parameters(signature, &found);
+    check
 }
 
 fn partition_check(
     signature: &Signature,
     model: &Model,
     located: &[(usize, &TestCase)],
-    witnessed: &[bool],
+    cells: &[DecompositionCell],
     feasibility_violated: bool,
 ) -> RawCheck {
     let boundaries = boundaries(model, located);
     let mut lines = Vec::new();
     if !feasibility_violated {
-        for (cell, seen) in model.cells.iter().zip(witnessed) {
-            if *seen {
-                continue;
-            }
-            lines.push(format!("Unwitnessed cell: {}", cell.label));
-            lines.push(format!(
-                "Suggested input: {}",
-                call_text(signature, &cell.representative)
-            ));
-        }
+        lines.extend(unwitnessed_lines(model, cells));
     }
     let mut rendered = render_boundaries(signature, &boundaries);
     lines.append(&mut rendered.lines);
@@ -1282,6 +1462,36 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
     } else {
         RawCheck::violated(lines)
     }
+}
+
+/// The same inclusive ends `point_phrase` describes, grouped by parameter.
+fn undetermined_parameters(
+    signature: &Signature,
+    boundaries: &[Boundary],
+) -> Vec<UndeterminedParameter> {
+    let mut spans: Vec<UndeterminedParameter> = Vec::new();
+    for boundary in boundaries {
+        let parameter = signature
+            .params()
+            .get(boundary.parameter)
+            .map_or("_", String::as_str)
+            .to_owned();
+        let range = UndeterminedRange {
+            from: i64::try_from(boundary.lo).ok(),
+            to: i64::try_from(boundary.hi).ok(),
+        };
+        if let Some(last) = spans.last_mut()
+            && last.parameter == parameter
+        {
+            last.ranges.push(range);
+        } else {
+            spans.push(UndeterminedParameter {
+                parameter,
+                ranges: vec![range],
+            });
+        }
+    }
+    spans
 }
 
 fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {

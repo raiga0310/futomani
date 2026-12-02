@@ -355,7 +355,10 @@ impl Check<AnchoredEvidence> {
             status: raw.status,
             reason: raw.reason,
             reason_tag: raw.reason_tag,
-            evidence: AnchoredEvidence { lines: raw.lines },
+            evidence: AnchoredEvidence {
+                lines: raw.lines,
+                undetermined: raw.undetermined,
+            },
         }
     }
 }

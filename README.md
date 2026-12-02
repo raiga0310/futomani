@@ -161,6 +161,17 @@ the target metadata. Text output supports `--color auto|always|never`. In
 `auto` mode, ANSI styling is used for terminals when `NO_COLOR` is absent.
 `always` forces styling for text, and JSON is always plain.
 
+When a fixed cell model was built, `decomposition` also carries `axes` and
+`cells`. An axis names its parameter and the segment labels the text joins
+into a cell description. A cell gives those segment indices, whether a test
+witnesses it, the behavior notation (`true`, `false`, or the valued shape;
+`null` when the shape is not determined), and the call from that cell's
+`Suggested input:` line (`null` when that cell has no suggestion).
+Coordinate determination adds `undetermined` to its evidence: for each
+parameter, the inclusive ranges named in the boundary lines, with `null` at
+an open end. Both are omitted when that model or that check was not
+produced. The text report is unchanged.
+
 ## What the decomposition contains
 
 Each parameter is an axis, and a cell is one choice from every axis.

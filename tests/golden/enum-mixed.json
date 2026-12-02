@@ -37,7 +37,90 @@
   },
   "decomposition": {
     "complete": true,
-    "cell_count": 6
+    "cell_count": 6,
+    "axes": [
+      {
+        "parameter": "c",
+        "segments": [
+          {
+            "label": "c = Color::Red"
+          },
+          {
+            "label": "c = Color::Green"
+          },
+          {
+            "label": "c = Color::Blue"
+          }
+        ]
+      },
+      {
+        "parameter": "flag",
+        "segments": [
+          {
+            "label": "flag = false"
+          },
+          {
+            "label": "flag = true"
+          }
+        ]
+      }
+    ],
+    "cells": [
+      {
+        "segments": [
+          0,
+          0
+        ],
+        "witnessed": true,
+        "label": "false",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          0,
+          1
+        ],
+        "witnessed": true,
+        "label": "true",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          1,
+          0
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": "ready(Color::Green, false)"
+      },
+      {
+        "segments": [
+          1,
+          1
+        ],
+        "witnessed": true,
+        "label": "false",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          2,
+          0
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": "ready(Color::Blue, false)"
+      },
+      {
+        "segments": [
+          2,
+          1
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": "ready(Color::Blue, true)"
+      }
+    ]
   },
   "implementation_conformance": {
     "status": "Satisfied",

@@ -43,7 +43,38 @@
   },
   "decomposition": {
     "complete": true,
-    "cell_count": 2
+    "cell_count": 2,
+    "axes": [
+      {
+        "parameter": "a",
+        "segments": [
+          {
+            "label": "a = false"
+          },
+          {
+            "label": "a = true"
+          }
+        ]
+      }
+    ],
+    "cells": [
+      {
+        "segments": [
+          0
+        ],
+        "witnessed": false,
+        "label": "false",
+        "suggestion": null
+      },
+      {
+        "segments": [
+          1
+        ],
+        "witnessed": true,
+        "label": "true",
+        "suggestion": null
+      }
+    ]
   },
   "implementation_conformance": {
     "status": "Violated",

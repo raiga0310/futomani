@@ -447,8 +447,7 @@ fn enum_declaration_restrictions_are_enforced() {
         "enum E { A = 1, B } fn f(e: E) -> bool { true }",
         // No variants at all.
         "enum E {} fn f(e: E) -> bool { true }",
-        // Visibility and generics stay rejected. Attributes do not.
-        "pub enum E { A } fn f(e: E) -> bool { true }",
+        // Generics stay rejected. Visibility and attributes do not.
         "enum E<T> { A } fn f(e: E<bool>) -> bool { true }",
     ] {
         assert!(
@@ -473,6 +472,9 @@ fn derived_enum_declarations_are_accepted() {
     )
     .expect("a derive on the enum must parse");
     assert!(implementation.body.is_ok(), "{:?}", implementation.body);
+
+    parse_implementation("pub enum E { A } fn f(e: E) -> bool { true }", "f")
+        .expect("visibility on an enum is ignored");
 }
 
 #[test]

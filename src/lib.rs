@@ -8,6 +8,13 @@
 //! `&str` is compared only with string literals. The return type may be
 //! `bool`, `Option<bool>`, a declared enum, or an integer type.
 //!
+//! A type parameter on the target is instantiated from the tests before
+//! those checks run: a turbofish, else a type ascription on the
+//! argument, else the argument's literal shape. An unsuffixed integer
+//! defaults to `i32`, or to `i64` when one of the literals is outside
+//! `i32`. The calls must agree. The report keeps the generic declaration
+//! and states the concrete signature that was diagnosed.
+//!
 //! The default verdict has five checks. Consistency asks whether the
 //! tests contradict each other or leave the precondition domain.
 //! Anchored feasibility asks whether those tests contradict a cell whose

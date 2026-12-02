@@ -213,7 +213,16 @@ pub struct Metadata {
     /// Identifier of the implementation under analysis.
     pub function_name: String,
     /// Rendered target declaration used in reported witnesses.
+    ///
+    /// For a generic target this is the source declaration, type
+    /// parameters included. [`Self::concrete_signature`] is what the
+    /// checks ran on.
     pub signature: String,
+    /// Signature after type parameters were replaced by types inferred
+    /// from the tests. Absent for a non-generic target, and omitted
+    /// from JSON in that case so earlier reports are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concrete_signature: Option<String>,
     /// Parameter names in signature order.
     pub parameters: Vec<String>,
     /// Domains of integer parameters, in signature order, as read
@@ -457,6 +466,7 @@ impl Metadata {
         Self {
             function_name: signature.name().to_owned(),
             signature: signature.rust_source(),
+            concrete_signature: None,
             parameters: signature.params().to_vec(),
             domains,
             inferred_domains,

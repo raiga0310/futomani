@@ -8,8 +8,9 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
-    BinOp, Expr as RustExpr, ExprCall, Fields, FnArg, Item, ItemEnum, ItemFn, Lit, Macro, Pat,
-    ReturnType, Stmt, Token, Type, UnOp, Visibility,
+    BinOp, Expr as RustExpr, ExprCall, Fields, FnArg, GenericArgument, GenericParam, Item,
+    ItemEnum, ItemFn, Lit, Macro, Pat, PathArguments, ReturnType, Stmt, Token, Type,
+    TypeParamBound, UnOp, WherePredicate,
 };
 
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
@@ -360,7 +361,98 @@ pub fn parse_implementation(
 ) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
     let enums = file_enums(&file)?;
-    let functions = file_functions(&file)?;
+    let function = find_target(&file, target)?;
+    lower_function_with(function, &enums)
+}
+
+/// The concrete signature diagnosed for a generic target.
+///
+/// The checks run on [`Self::concrete_signature`]. [`Self::generic_signature`]
+/// is the declaration the tests were written against, type parameters included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instantiation {
+    /// Source declaration, including type parameters.
+    pub generic_signature: String,
+    /// Signature after those parameters were replaced.
+    pub concrete_signature: String,
+}
+
+/// A lowered target, plus the instantiation when the target was generic.
+#[derive(Debug)]
+pub struct Instantiated {
+    /// Signature and body passed to the ordinary pipeline.
+    ///
+    /// Type parameters have already been replaced. A target without
+    /// type parameters is lowered exactly as [`parse_implementation`] lowers it.
+    pub implementation: ParsedImplementation,
+    /// Present only when the target declared type parameters.
+    pub instantiation: Option<Instantiation>,
+}
+
+/// Lower `target`, instantiating type parameters from `tests` when it has any.
+///
+/// This is a pre-pass in front of [`parse_implementation`]. A target
+/// with no type parameters takes that path unchanged, and
+/// [`Instantiated::instantiation`] is `None`, so its report is unchanged.
+/// Lifetime parameters and const generics are rejected with a reason.
+/// A `where` clause that does not mention a lifetime is ignored.
+///
+/// `tests` is the `--tests` source. `#[cfg(test)]` modules and `#[test]`
+/// functions in `implementation` are read as well. Calls of the target
+/// in those sources supply the concrete types: a turbofish, then a
+/// type ascription on a `let` (or on the parameter of a helper), then
+/// the shape of a literal. Every call must agree. An unsuffixed integer
+/// literal defaults to `i32`, or to `i64` when one of the literals for
+/// that parameter is outside `i32`.
+///
+/// # Errors
+///
+/// Returns the same failures as [`parse_implementation`] for a
+/// non-generic target. A generic target is [`FrontendError::Unsupported`]
+/// when a parameter cannot be instantiated, the calls disagree, or the
+/// concrete types fall outside the signature allowlist.
+pub fn parse_instantiated(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+) -> Result<Instantiated, FrontendError> {
+    let original = match parse_implementation(implementation, target) {
+        Ok(parsed) => {
+            return Ok(Instantiated {
+                implementation: parsed,
+                instantiation: None,
+            });
+        }
+        Err(error) => error,
+    };
+    let Ok(file) = parse_file(implementation) else {
+        return Err(original);
+    };
+    let Ok(enums) = file_enums(&file) else {
+        return Err(original);
+    };
+    let Some(function) = find_target(&file, target).ok() else {
+        return Err(original);
+    };
+    match classify_generics(&function.sig) {
+        GenericsClass::Plain => Err(original),
+        GenericsClass::Rejected(error) => Err(error),
+        GenericsClass::WhereOnly => {
+            let mut function = function.clone();
+            function.sig.generics = syn::Generics::default();
+            Ok(Instantiated {
+                implementation: lower_function_with(&function, &enums)?,
+                instantiation: None,
+            })
+        }
+        GenericsClass::Params(names) => {
+            instantiate(function, tests, implementation, &names, &enums)
+        }
+    }
+}
+
+fn find_target<'a>(file: &'a syn::File, target: &str) -> Result<&'a ItemFn, FrontendError> {
+    let functions = file_functions(file)?;
     let mut matches = functions
         .into_iter()
         .filter(|function| same_name(&function.sig.ident.to_string(), target));
@@ -369,6 +461,13 @@ pub fn parse_implementation(
             "expected exactly one definition of `{target}`"
         )));
     };
+    Ok(function)
+}
+
+fn lower_function_with(
+    function: &ItemFn,
+    enums: &[Ty],
+) -> Result<ParsedImplementation, FrontendError> {
     // Integer domains come from the body's precondition guards: the
     // guards are read first, and the domains they determine are what
     // the signature is built with. There is no other source.
@@ -381,7 +480,7 @@ pub fn parse_implementation(
         bool_atoms = outcome.bool_atoms;
         guard_domains = outcome.domains;
     }
-    let (mut signature, body_literals) = lower_signature(function, &enums, &guard_domains)?;
+    let (mut signature, body_literals) = lower_signature(function, enums, &guard_domains)?;
     if let Some((first, rest)) = bool_atoms.split_first() {
         let lower = |atom: &RustExpr| {
             parse_condition(atom, &signature, true).map_err(|error| match error {
@@ -408,6 +507,1284 @@ pub fn parse_implementation(
         body,
         body_literals,
     })
+}
+
+/// What `parse_instantiated` should do with a signature `parse_implementation` rejected.
+enum GenericsClass {
+    /// No generic syntax. The original error stands.
+    Plain,
+    /// Lifetime parameters, const generics, qualifiers, or a lifetime in a where clause.
+    Rejected(FrontendError),
+    /// A where clause and nothing else. Drop it and lower the function as written.
+    WhereOnly,
+    /// Type-parameter names in declaration order. Bounds are ignored.
+    Params(Vec<String>),
+}
+
+fn classify_generics(signature: &syn::Signature) -> GenericsClass {
+    let generics = &signature.generics;
+    let has_generic_syntax = !generics.params.is_empty()
+        || generics.where_clause.is_some()
+        || generics.lt_token.is_some();
+    if !has_generic_syntax {
+        return GenericsClass::Plain;
+    }
+    if signature.constness.is_some()
+        || signature.asyncness.is_some()
+        || signature.unsafety.is_some()
+        || signature.abi.is_some()
+        || signature.variadic.is_some()
+    {
+        return GenericsClass::Rejected(unsupported(
+            "expected a plain function without qualifiers or generics",
+        ));
+    }
+    let mut names = Vec::new();
+    for param in &generics.params {
+        match param {
+            GenericParam::Lifetime(_) => {
+                return GenericsClass::Rejected(unsupported("lifetime parameters are unsupported"));
+            }
+            GenericParam::Const(_) => {
+                return GenericsClass::Rejected(unsupported("const generics are unsupported"));
+            }
+            GenericParam::Type(param) => names.push(param.ident.to_string()),
+        }
+    }
+    if generics
+        .where_clause
+        .as_ref()
+        .is_some_and(where_mentions_lifetime)
+    {
+        return GenericsClass::Rejected(unsupported(
+            "where clauses that mention lifetimes are unsupported",
+        ));
+    }
+    if names.is_empty() {
+        GenericsClass::WhereOnly
+    } else {
+        GenericsClass::Params(names)
+    }
+}
+
+fn where_mentions_lifetime(clause: &syn::WhereClause) -> bool {
+    clause.predicates.iter().any(|predicate| match predicate {
+        WherePredicate::Lifetime(_) => true,
+        WherePredicate::Type(predicate) => {
+            predicate.lifetimes.is_some() || predicate.bounds.iter().any(bound_mentions_lifetime)
+        }
+        _ => false,
+    })
+}
+
+fn bound_mentions_lifetime(bound: &TypeParamBound) -> bool {
+    match bound {
+        TypeParamBound::Lifetime(_) => true,
+        TypeParamBound::Trait(trait_bound) => {
+            trait_bound.lifetimes.is_some() || path_mentions_lifetime(&trait_bound.path)
+        }
+        _ => false,
+    }
+}
+
+fn path_mentions_lifetime(path: &syn::Path) -> bool {
+    path.segments
+        .iter()
+        .any(|segment| match &segment.arguments {
+            PathArguments::AngleBracketed(args) => {
+                args.args.iter().any(generic_arg_mentions_lifetime)
+            }
+            PathArguments::Parenthesized(args) => {
+                args.inputs.iter().any(type_mentions_lifetime)
+                    || match &args.output {
+                        ReturnType::Type(_, ty) => type_mentions_lifetime(ty),
+                        ReturnType::Default => false,
+                    }
+            }
+            PathArguments::None => false,
+        })
+}
+
+fn generic_arg_mentions_lifetime(arg: &GenericArgument) -> bool {
+    match arg {
+        GenericArgument::Lifetime(_) => true,
+        GenericArgument::Type(ty) => type_mentions_lifetime(ty),
+        GenericArgument::Constraint(constraint) => {
+            constraint.bounds.iter().any(bound_mentions_lifetime)
+        }
+        _ => false,
+    }
+}
+
+fn type_mentions_lifetime(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(reference) => {
+            reference.lifetime.is_some() || type_mentions_lifetime(&reference.elem)
+        }
+        Type::Path(path) => path_mentions_lifetime(&path.path),
+        Type::Paren(inner) => type_mentions_lifetime(&inner.elem),
+        Type::Tuple(tuple) => tuple.elems.iter().any(type_mentions_lifetime),
+        Type::Slice(slice) => type_mentions_lifetime(&slice.elem),
+        _ => false,
+    }
+}
+
+fn instantiate(
+    function: &ItemFn,
+    tests: &str,
+    implementation: &str,
+    names: &[String],
+    enums: &[Ty],
+) -> Result<Instantiated, FrontendError> {
+    let enum_names = enum_names(enums);
+    let open_params = open_parameters(function, names);
+    let target_name = function.sig.ident.to_string();
+    let mut infer = Infer {
+        target: &target_name,
+        names,
+        open_params: &open_params,
+        enums: &enum_names,
+        evidence: vec![Vec::new(); names.len()],
+    };
+    infer.scan(tests, Scan::Tests)?;
+    infer.scan(implementation, Scan::Embedded)?;
+    let mut substitution = HashMap::new();
+    for (name, evidence) in names.iter().zip(&infer.evidence) {
+        substitution.insert(
+            name.clone(),
+            parse_canonical(&resolve_param(name, evidence)?)?,
+        );
+    }
+    let generic_signature = render_signature(&function.sig);
+    let mut concrete = function.clone();
+    apply_substitution(&mut concrete, &substitution);
+    let parsed = lower_function_with(&concrete, enums).map_err(|error| match error {
+        FrontendError::Unsupported(reason) => unsupported(format!(
+            "instantiated type is outside the supported subset: {reason}"
+        )),
+        parse @ FrontendError::Parse(_) => parse,
+    })?;
+    let concrete_signature = parsed.signature.rust_source();
+    Ok(Instantiated {
+        implementation: parsed,
+        instantiation: Some(Instantiation {
+            generic_signature,
+            concrete_signature,
+        }),
+    })
+}
+
+fn enum_names(enums: &[Ty]) -> Vec<String> {
+    enums
+        .iter()
+        .filter_map(|ty| match ty {
+            Ty::Enum { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_canonical(name: &str) -> Result<Type, FrontendError> {
+    syn::parse_str(name)
+        .map_err(|_| unsupported(format!("instantiated type `{name}` could not be parsed")))
+}
+
+/// A type in the signature before type parameters are replaced.
+enum OpenTy {
+    /// This position is a type parameter.
+    Param(String),
+    /// `Option<inner>`.
+    Option(Box<OpenTy>),
+    /// No type parameter here.
+    Concrete,
+    /// A type parameter under a constructor the argument shapes do not open
+    /// (`Vec<T>`, for example). A turbofish can still instantiate it.
+    Opaque,
+}
+
+fn open_parameters(function: &ItemFn, names: &[String]) -> Vec<OpenTy> {
+    function
+        .sig
+        .inputs
+        .iter()
+        .map(|arg| match arg {
+            FnArg::Typed(arg) => open_ty(&arg.ty, names),
+            FnArg::Receiver(_) => OpenTy::Concrete,
+        })
+        .collect()
+}
+
+fn open_ty(ty: &Type, names: &[String]) -> OpenTy {
+    match ty {
+        Type::Paren(inner) => open_ty(&inner.elem, names),
+        Type::Group(group) => open_ty(&group.elem, names),
+        Type::Path(path) => open_path(path, names),
+        _ => {
+            if type_contains_param(ty, names) {
+                OpenTy::Opaque
+            } else {
+                OpenTy::Concrete
+            }
+        }
+    }
+}
+
+fn open_path(path: &syn::TypePath, names: &[String]) -> OpenTy {
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return if path_contains_param(&path.path, names) {
+            OpenTy::Opaque
+        } else {
+            OpenTy::Concrete
+        };
+    }
+    let Some(segment) = path.path.segments.last() else {
+        return OpenTy::Concrete;
+    };
+    let name = segment.ident.to_string();
+    if names.iter().any(|param| param == &name) && matches!(segment.arguments, PathArguments::None)
+    {
+        return OpenTy::Param(name);
+    }
+    if segment.ident == "Option"
+        && let PathArguments::AngleBracketed(args) = &segment.arguments
+        && args.args.len() == 1
+        && let Some(GenericArgument::Type(inner)) = args.args.first()
+    {
+        return OpenTy::Option(Box::new(open_ty(inner, names)));
+    }
+    if path_contains_param(&path.path, names) {
+        OpenTy::Opaque
+    } else {
+        OpenTy::Concrete
+    }
+}
+
+fn path_contains_param(path: &syn::Path, names: &[String]) -> bool {
+    path.segments.iter().any(|segment| {
+        names.iter().any(|name| segment.ident == name)
+            || match &segment.arguments {
+                PathArguments::AngleBracketed(args) => args.args.iter().any(|arg| match arg {
+                    GenericArgument::Type(ty) => type_contains_param(ty, names),
+                    _ => false,
+                }),
+                PathArguments::Parenthesized(args) => {
+                    args.inputs.iter().any(|ty| type_contains_param(ty, names))
+                        || match &args.output {
+                            ReturnType::Type(_, ty) => type_contains_param(ty, names),
+                            ReturnType::Default => false,
+                        }
+                }
+                PathArguments::None => false,
+            }
+    })
+}
+
+fn type_contains_param(ty: &Type, names: &[String]) -> bool {
+    struct Find<'a> {
+        names: &'a [String],
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Find<'_> {
+        fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+            if path.qself.is_none()
+                && let Some(ident) = path.path.get_ident()
+                && self.names.iter().any(|name| ident == name)
+            {
+                self.found = true;
+            }
+            syn::visit::visit_type_path(self, path);
+        }
+    }
+    let mut find = Find {
+        names,
+        found: false,
+    };
+    find.visit_type(ty);
+    find.found
+}
+
+/// One piece of evidence that a call gave for one type parameter.
+#[derive(Clone)]
+enum Evidence {
+    /// A type written out, such as `i64`, `bool`, `&str`, or `Tier`.
+    Fixed(String),
+    /// An unsuffixed integer literal, negation included.
+    BareInt(i128),
+    /// `Option` of an unsuffixed integer literal.
+    OptionBareInt(i128),
+}
+
+/// The shape of one argument, before it is matched against the signature.
+#[derive(Clone)]
+enum Shape {
+    Bool,
+    /// `&str`.
+    Str,
+    /// A supported integer suffix, such as `u8`.
+    IntSuffix(String),
+    /// An unsuffixed integer, negation included.
+    IntBare(i128),
+    /// `Some` or an `Option<...>` ascription.
+    Option(Box<Shape>),
+    /// `None`. The inner type is not determined.
+    None,
+    Enum(String),
+    /// Some other name (`String`, a type parameter of a helper).
+    Named(String),
+    /// An integer suffix or integer type name outside the allowlist.
+    BadInt(String),
+    /// A literal that does not fit in `i64`.
+    OutOfRange,
+    Unknown,
+}
+
+fn resolve_param(name: &str, evidence: &[Evidence]) -> Result<String, FrontendError> {
+    if evidence.is_empty() {
+        return Err(unsupported(format!(
+            "type parameter `{name}` is not determined by the tests"
+        )));
+    }
+    let mut bare = Vec::new();
+    let mut option_bare = Vec::new();
+    for item in evidence {
+        match item {
+            Evidence::BareInt(value) => bare.push(*value),
+            Evidence::OptionBareInt(value) => option_bare.push(*value),
+            Evidence::Fixed(_) => {}
+        }
+    }
+    let bare_ty = widen(name, &bare)?;
+    let option_ty = widen(name, &option_bare)?.map(|ty| format!("Option<{ty}>"));
+    let mut types = Vec::new();
+    let mut push = |ty: &str| {
+        if !types.iter().any(|seen: &String| seen == ty) {
+            types.push(ty.to_owned());
+        }
+    };
+    let mut bare_emitted = false;
+    let mut option_emitted = false;
+    for item in evidence {
+        match item {
+            Evidence::Fixed(ty) => push(ty),
+            Evidence::BareInt(_) => {
+                if !bare_emitted {
+                    if let Some(ty) = &bare_ty {
+                        push(ty);
+                    }
+                    bare_emitted = true;
+                }
+            }
+            Evidence::OptionBareInt(_) => {
+                if !option_emitted {
+                    if let Some(ty) = &option_ty {
+                        push(ty);
+                    }
+                    option_emitted = true;
+                }
+            }
+        }
+    }
+    match types.as_slice() {
+        [ty] => Ok(ty.clone()),
+        [] => Err(unsupported(format!(
+            "type parameter `{name}` is not determined by the tests"
+        ))),
+        _ => Err(unsupported(format!(
+            "type parameter `{name}` has multiple instantiations ({})",
+            types.join(" and ")
+        ))),
+    }
+}
+
+/// Default an unsuffixed integer to `i32`, widening to `i64` when any
+/// value for this parameter sits outside `i32`.
+fn widen(name: &str, values: &[i128]) -> Result<Option<String>, FrontendError> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let i64_min = i128::from(i64::MIN);
+    let i64_max = i128::from(i64::MAX);
+    if values
+        .iter()
+        .any(|value| *value < i64_min || *value > i64_max)
+    {
+        return Err(unsupported(format!(
+            "an integer literal for type parameter `{name}` is outside the range of i64"
+        )));
+    }
+    let i32_min = i128::from(i32::MIN);
+    let i32_max = i128::from(i32::MAX);
+    let widened = if values
+        .iter()
+        .any(|value| *value < i32_min || *value > i32_max)
+    {
+        "i64"
+    } else {
+        "i32"
+    };
+    Ok(Some(widened.to_owned()))
+}
+
+fn evidence_of(shape: &Shape) -> Result<Option<Evidence>, FrontendError> {
+    match shape {
+        Shape::Unknown | Shape::None => Ok(None),
+        Shape::Named(name) | Shape::Enum(name) => Ok(Some(Evidence::Fixed(name.clone()))),
+        Shape::Bool => Ok(Some(Evidence::Fixed("bool".to_owned()))),
+        Shape::Str => Ok(Some(Evidence::Fixed("&str".to_owned()))),
+        Shape::IntSuffix(suffix) => {
+            if int_type_range(suffix).is_none() {
+                return Err(unsupported(format!(
+                    "integer suffix `{suffix}` is not a supported integer type"
+                )));
+            }
+            Ok(Some(Evidence::Fixed(suffix.clone())))
+        }
+        Shape::IntBare(value) => Ok(Some(Evidence::BareInt(*value))),
+        Shape::BadInt(suffix) => Err(unsupported(format!(
+            "integer suffix `{suffix}` is not a supported integer type"
+        ))),
+        Shape::OutOfRange => Err(unsupported(
+            "an integer literal is outside the range of i64",
+        )),
+        Shape::Option(inner) => match evidence_of(inner)? {
+            Some(Evidence::Fixed(name)) => Ok(Some(Evidence::Fixed(format!("Option<{name}>")))),
+            Some(Evidence::BareInt(value)) => Ok(Some(Evidence::OptionBareInt(value))),
+            Some(Evidence::OptionBareInt(_)) | None => Ok(None),
+        },
+    }
+}
+
+/// Drops a named type that is one of the target's own parameters.
+/// `let x: T = ...` does not determine `T`.
+fn noted(shape: &Shape, names: &[String]) -> Result<Option<Evidence>, FrontendError> {
+    if let Shape::Named(name) = shape
+        && names.iter().any(|param| param == name)
+    {
+        return Ok(None);
+    }
+    evidence_of(shape)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    /// Every function is test code (the `--tests` file, or a `#[cfg(test)]` module).
+    Tests,
+    /// Only `#[test]` functions and `#[cfg(test)]` modules.
+    Embedded,
+}
+
+struct Infer<'a> {
+    target: &'a str,
+    names: &'a [String],
+    open_params: &'a [OpenTy],
+    enums: &'a [String],
+    evidence: Vec<Vec<Evidence>>,
+}
+
+#[derive(Clone)]
+struct Binding {
+    /// Present when the `let` or parameter carried a type ascription.
+    annotation: Option<Shape>,
+    expr: Option<RustExpr>,
+}
+
+impl Infer<'_> {
+    fn scan(&mut self, source: &str, scan: Scan) -> Result<(), FrontendError> {
+        let file = parse_file(source)?;
+        self.scan_items(&file.items, scan)
+    }
+
+    fn scan_items(&mut self, items: &[Item], scan: Scan) -> Result<(), FrontendError> {
+        let mut scope = Scope::default();
+        for item in items {
+            if let Item::Use(import) = item {
+                collect_aliases(&import.tree, &mut scope.aliases);
+            }
+        }
+        for item in items {
+            match item {
+                Item::Fn(function) if scan == Scan::Tests || is_test_like(function) => {
+                    self.scan_function(function, &scope)?;
+                }
+                Item::Mod(module) => {
+                    let Some((_, inner)) = &module.content else {
+                        continue;
+                    };
+                    let inner_scan = if scan == Scan::Tests || is_test_module(module) {
+                        Scan::Tests
+                    } else {
+                        Scan::Embedded
+                    };
+                    self.scan_items(inner, inner_scan)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_function(&mut self, function: &ItemFn, scope: &Scope) -> Result<(), FrontendError> {
+        let mut env = param_bindings(function, self.enums);
+        self.walk_block(&function.block, &mut env, scope)
+    }
+
+    fn walk_block(
+        &mut self,
+        block: &syn::Block,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        for statement in &block.stmts {
+            self.walk_stmt(statement, env, scope)?;
+        }
+        Ok(())
+    }
+
+    fn walk_stmt(
+        &mut self,
+        statement: &Stmt,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        match statement {
+            Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    self.walk_expr(&init.expr, env, scope)?;
+                }
+                bind_local(local, env, self.enums);
+                Ok(())
+            }
+            Stmt::Expr(expr, _) => self.walk_expr(expr, env, scope),
+            Stmt::Macro(statement) if statement.attrs.is_empty() => {
+                self.walk_macro(&statement.mac, env, scope)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn walk_expr(
+        &mut self,
+        expr: &RustExpr,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        let expr = strip(expr);
+        match expr {
+            RustExpr::Call(call) => {
+                if target_call(call, scope, self.target) {
+                    self.note_call(call, env)?;
+                }
+                for arg in &call.args {
+                    self.walk_expr(arg, env, scope)?;
+                }
+                Ok(())
+            }
+            RustExpr::Macro(invocation) if invocation.attrs.is_empty() => {
+                self.walk_macro(&invocation.mac, env, scope)
+            }
+            RustExpr::Unary(unary) => self.walk_expr(&unary.expr, env, scope),
+            RustExpr::Binary(binary) => {
+                self.walk_expr(&binary.left, env, scope)?;
+                self.walk_expr(&binary.right, env, scope)
+            }
+            RustExpr::Assign(assign) => {
+                self.walk_expr(&assign.left, env, scope)?;
+                self.walk_expr(&assign.right, env, scope)
+            }
+            RustExpr::Reference(reference) => self.walk_expr(&reference.expr, env, scope),
+            RustExpr::Cast(cast) => self.walk_expr(&cast.expr, env, scope),
+            RustExpr::Block(block) if block.label.is_none() => {
+                let mut inner = env.clone();
+                self.walk_block(&block.block, &mut inner, scope)
+            }
+            RustExpr::If(if_expr) => self.walk_if(if_expr, env, scope),
+            RustExpr::While(while_expr) => self.walk_while(while_expr, env, scope),
+            RustExpr::Loop(loop_expr) => self.walk_loop(loop_expr, env, scope),
+            RustExpr::ForLoop(for_loop) => self.walk_for(for_loop, env, scope),
+            RustExpr::Match(match_expr) => self.walk_match(match_expr, env, scope),
+            RustExpr::Array(array) => {
+                for element in &array.elems {
+                    self.walk_expr(element, env, scope)?;
+                }
+                Ok(())
+            }
+            RustExpr::Tuple(tuple) => {
+                for element in &tuple.elems {
+                    self.walk_expr(element, env, scope)?;
+                }
+                Ok(())
+            }
+            RustExpr::Index(index) => {
+                self.walk_expr(&index.expr, env, scope)?;
+                self.walk_expr(&index.index, env, scope)
+            }
+            RustExpr::Field(field) => self.walk_expr(&field.base, env, scope),
+            RustExpr::MethodCall(call) => {
+                self.walk_expr(&call.receiver, env, scope)?;
+                for arg in &call.args {
+                    self.walk_expr(arg, env, scope)?;
+                }
+                Ok(())
+            }
+            RustExpr::Range(range) => {
+                if let Some(start) = &range.start {
+                    self.walk_expr(start, env, scope)?;
+                }
+                if let Some(end) = &range.end {
+                    self.walk_expr(end, env, scope)?;
+                }
+                Ok(())
+            }
+            RustExpr::Closure(closure) => self.walk_expr(&closure.body, env, scope),
+            RustExpr::Let(let_expr) => self.walk_expr(&let_expr.expr, env, scope),
+            RustExpr::Repeat(repeat) => self.walk_expr(&repeat.expr, env, scope),
+            RustExpr::Return(ret) => {
+                if let Some(value) = &ret.expr {
+                    self.walk_expr(value, env, scope)?;
+                }
+                Ok(())
+            }
+            RustExpr::Struct(expr) => {
+                for field in &expr.fields {
+                    self.walk_expr(&field.expr, env, scope)?;
+                }
+                if let Some(rest) = &expr.rest {
+                    self.walk_expr(rest, env, scope)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn walk_if(
+        &mut self,
+        if_expr: &syn::ExprIf,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&if_expr.cond, env, scope)?;
+        let mut then_env = env.clone();
+        self.walk_block(&if_expr.then_branch, &mut then_env, scope)?;
+        if let Some((_, else_branch)) = &if_expr.else_branch {
+            let mut else_env = env.clone();
+            self.walk_expr(else_branch, &mut else_env, scope)?;
+        }
+        Ok(())
+    }
+
+    fn walk_while(
+        &mut self,
+        while_expr: &syn::ExprWhile,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&while_expr.cond, env, scope)?;
+        let mut inner = env.clone();
+        self.walk_block(&while_expr.body, &mut inner, scope)
+    }
+
+    fn walk_loop(
+        &mut self,
+        loop_expr: &syn::ExprLoop,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        let mut inner = env.clone();
+        self.walk_block(&loop_expr.body, &mut inner, scope)
+    }
+
+    fn walk_match(
+        &mut self,
+        match_expr: &syn::ExprMatch,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&match_expr.expr, env, scope)?;
+        for arm in &match_expr.arms {
+            if let Some((_, guard)) = &arm.guard {
+                self.walk_expr(guard, env, scope)?;
+            }
+            self.walk_expr(&arm.body, env, scope)?;
+        }
+        Ok(())
+    }
+
+    fn walk_for(
+        &mut self,
+        for_loop: &syn::ExprForLoop,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&for_loop.expr, env, scope)?;
+        let Some(rows) = literal_rows(&for_loop.expr, env, 0) else {
+            let mut inner = env.clone();
+            return self.walk_block(&for_loop.body, &mut inner, scope);
+        };
+        for row in rows {
+            let mut inner = env.clone();
+            bind_pattern(&for_loop.pat, &row, None, &mut inner);
+            self.walk_block(&for_loop.body, &mut inner, scope)?;
+        }
+        Ok(())
+    }
+
+    fn walk_macro(
+        &mut self,
+        mac: &Macro,
+        env: &mut HashMap<String, Binding>,
+        scope: &Scope,
+    ) -> Result<(), FrontendError> {
+        let Ok(parsed) =
+            Punctuated::<RustExpr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+        else {
+            return Ok(());
+        };
+        for expr in parsed {
+            self.walk_expr(&expr, env, scope)?;
+        }
+        Ok(())
+    }
+
+    fn note_call(
+        &mut self,
+        call: &ExprCall,
+        env: &HashMap<String, Binding>,
+    ) -> Result<(), FrontendError> {
+        let mut decided = vec![false; self.names.len()];
+        if let Some(slots) = turbofish(&call.func, self.names.len(), self.enums)? {
+            for (index, slot) in slots.into_iter().enumerate() {
+                let Some(shape) = slot else {
+                    continue;
+                };
+                let Some(evidence) = noted(&shape, self.names)? else {
+                    continue;
+                };
+                if let Some(bucket) = self.evidence.get_mut(index) {
+                    bucket.push(evidence);
+                }
+                if let Some(flag) = decided.get_mut(index) {
+                    *flag = true;
+                }
+            }
+        }
+        for (arg, open) in call.args.iter().zip(self.open_params.iter()) {
+            let shape = shape_of_expr(arg, env, self.enums, 0)?;
+            self.constrain(open, &shape, &decided)?;
+        }
+        Ok(())
+    }
+
+    fn constrain(
+        &mut self,
+        open: &OpenTy,
+        shape: &Shape,
+        decided: &[bool],
+    ) -> Result<(), FrontendError> {
+        match open {
+            OpenTy::Concrete | OpenTy::Opaque => Ok(()),
+            OpenTy::Param(name) => {
+                let Some(index) = self.names.iter().position(|param| param == name) else {
+                    return Ok(());
+                };
+                if decided.get(index).copied().unwrap_or(false) {
+                    return Ok(());
+                }
+                if let Some(evidence) = noted(shape, self.names)?
+                    && let Some(bucket) = self.evidence.get_mut(index)
+                {
+                    bucket.push(evidence);
+                }
+                Ok(())
+            }
+            OpenTy::Option(inner) => match shape {
+                Shape::Option(inner_shape) => self.constrain(inner, inner_shape, decided),
+                // `None`, and anything that is not an `Option` value, does not
+                // determine the inner type.
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
+fn target_call(call: &ExprCall, scope: &Scope, target: &str) -> bool {
+    if !call.attrs.is_empty() {
+        return false;
+    }
+    callee_name(&call.func).is_some_and(|name| resolves_to_target(&name, scope, target))
+}
+
+fn param_bindings(function: &ItemFn, enums: &[String]) -> HashMap<String, Binding> {
+    let mut env = HashMap::new();
+    for arg in &function.sig.inputs {
+        let FnArg::Typed(arg) = arg else {
+            continue;
+        };
+        let Pat::Ident(pat) = arg.pat.as_ref() else {
+            continue;
+        };
+        let shape = shape_of_type(&arg.ty, enums);
+        if matches!(shape, Shape::Unknown) {
+            continue;
+        }
+        env.insert(
+            pat.ident.to_string(),
+            Binding {
+                annotation: Some(shape),
+                expr: None,
+            },
+        );
+    }
+    env
+}
+
+fn bind_local(local: &syn::Local, env: &mut HashMap<String, Binding>, enums: &[String]) {
+    let Some(init) = &local.init else {
+        return;
+    };
+    let (pat, annotation) = match &local.pat {
+        Pat::Type(pat_ty) => {
+            let shape = shape_of_type(&pat_ty.ty, enums);
+            let annotation = if matches!(shape, Shape::Unknown) {
+                None
+            } else {
+                Some(shape)
+            };
+            (pat_ty.pat.as_ref(), annotation)
+        }
+        other => (other, None),
+    };
+    bind_pattern(pat, &init.expr, annotation, env);
+}
+
+fn bind_pattern(
+    pat: &Pat,
+    expr: &RustExpr,
+    annotation: Option<Shape>,
+    env: &mut HashMap<String, Binding>,
+) {
+    let pat = peel_ref(peel_group(pat));
+    if let Some(name) = plain_ident(pat) {
+        env.insert(
+            name.to_string(),
+            Binding {
+                annotation,
+                expr: Some(expr.clone()),
+            },
+        );
+        return;
+    }
+    if let Pat::Tuple(tuple) = pat
+        && let RustExpr::Tuple(rhs) = strip(expr)
+        && tuple.elems.len() == rhs.elems.len()
+    {
+        for (element_pat, element) in tuple.elems.iter().zip(rhs.elems.iter()) {
+            bind_pattern(element_pat, element, None, env);
+        }
+    }
+}
+
+fn literal_rows(
+    expr: &RustExpr,
+    env: &HashMap<String, Binding>,
+    depth: usize,
+) -> Option<Vec<RustExpr>> {
+    if depth > 8 {
+        return None;
+    }
+    let expr = strip(expr);
+    if let Some(rows) = owned_literal_rows(expr) {
+        return Some(rows);
+    }
+    if let Some(inner) = iter_receiver(expr) {
+        return literal_rows(inner, env, depth.saturating_add(1));
+    }
+    let name = simple_ident(expr)?;
+    let bound = env.get(&name)?.expr.as_ref()?;
+    literal_rows(bound, env, depth.saturating_add(1))
+}
+
+fn turbofish(
+    func: &RustExpr,
+    param_count: usize,
+    enums: &[String],
+) -> Result<Option<Vec<Option<Shape>>>, FrontendError> {
+    let RustExpr::Path(path) = strip(func) else {
+        return Ok(None);
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return Ok(None);
+    };
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return Ok(None);
+    };
+    if args.args.len() > param_count {
+        return Err(unsupported(
+            "turbofish supplies more type arguments than the function has type parameters",
+        ));
+    }
+    let mut slots = Vec::new();
+    for arg in &args.args {
+        match arg {
+            GenericArgument::Lifetime(_) => {
+                return Err(unsupported("lifetime arguments are unsupported"));
+            }
+            GenericArgument::Const(_) => {
+                return Err(unsupported("const generic arguments are unsupported"));
+            }
+            GenericArgument::Type(ty) => {
+                let shape = shape_of_type(ty, enums);
+                slots.push(if matches!(shape, Shape::Unknown) {
+                    None
+                } else {
+                    Some(shape)
+                });
+            }
+            _ => return Err(unsupported("this turbofish argument is unsupported")),
+        }
+    }
+    Ok(Some(slots))
+}
+
+fn shape_of_type(ty: &Type, enums: &[String]) -> Shape {
+    if is_bool(ty) {
+        return Shape::Bool;
+    }
+    if is_str_ref(ty) {
+        return Shape::Str;
+    }
+    match ty {
+        Type::Paren(inner) => shape_of_type(&inner.elem, enums),
+        Type::Group(group) => shape_of_type(&group.elem, enums),
+        Type::Path(path) => shape_of_type_path(path, enums),
+        _ => Shape::Unknown,
+    }
+}
+
+fn shape_of_type_path(path: &syn::TypePath, enums: &[String]) -> Shape {
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Shape::Unknown;
+    }
+    let Some(segment) = path.path.segments.last() else {
+        return Shape::Unknown;
+    };
+    let name = segment.ident.to_string();
+    match &segment.arguments {
+        PathArguments::None => plain_type_name(&name, enums),
+        PathArguments::AngleBracketed(args)
+            if segment.ident == "Option" && args.args.len() == 1 =>
+        {
+            let Some(GenericArgument::Type(inner)) = args.args.first() else {
+                return Shape::Unknown;
+            };
+            Shape::Option(Box::new(shape_of_type(inner, enums)))
+        }
+        _ => Shape::Unknown,
+    }
+}
+
+fn plain_type_name(name: &str, enums: &[String]) -> Shape {
+    if int_type_range(name).is_some() {
+        Shape::IntSuffix(name.to_owned())
+    } else if matches!(name, "u64" | "u128" | "usize" | "i128") {
+        Shape::BadInt(name.to_owned())
+    } else if enums.iter().any(|enum_name| enum_name == name) {
+        Shape::Enum(name.to_owned())
+    } else {
+        Shape::Named(name.to_owned())
+    }
+}
+
+fn shape_of_expr(
+    expr: &RustExpr,
+    env: &HashMap<String, Binding>,
+    enums: &[String],
+    depth: usize,
+) -> Result<Shape, FrontendError> {
+    if depth > 16 {
+        return Ok(Shape::Unknown);
+    }
+    let expr = strip(expr);
+    if let Some(name) = simple_ident(expr) {
+        let Some(binding) = env.get(&name) else {
+            return Ok(Shape::Unknown);
+        };
+        if let Some(shape) = &binding.annotation {
+            return Ok(shape.clone());
+        }
+        let Some(bound) = &binding.expr else {
+            return Ok(Shape::Unknown);
+        };
+        return shape_of_expr(bound, env, enums, depth.saturating_add(1));
+    }
+    match expr {
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
+            let inner = shape_of_expr(&unary.expr, env, enums, depth.saturating_add(1))?;
+            match inner {
+                Shape::IntBare(value) => match value.checked_neg() {
+                    Some(negated) => Ok(Shape::IntBare(negated)),
+                    None => Ok(Shape::OutOfRange),
+                },
+                other => Ok(other),
+            }
+        }
+        RustExpr::Lit(lit) if lit.attrs.is_empty() => Ok(shape_of_lit(&lit.lit)),
+        RustExpr::Path(path) => Ok(shape_of_path_expr(path, enums)),
+        RustExpr::Call(call) => shape_of_some(call, env, enums, depth),
+        _ => Ok(Shape::Unknown),
+    }
+}
+
+fn shape_of_lit(lit: &Lit) -> Shape {
+    match lit {
+        Lit::Bool(_) => Shape::Bool,
+        Lit::Str(_) => Shape::Str,
+        Lit::Int(value) => {
+            let suffix = value.suffix();
+            if suffix.is_empty() {
+                return match value.base10_parse::<i128>() {
+                    Ok(parsed) => Shape::IntBare(parsed),
+                    Err(_) => Shape::OutOfRange,
+                };
+            }
+            if int_type_range(suffix).is_none() {
+                return Shape::BadInt(suffix.to_owned());
+            }
+            Shape::IntSuffix(suffix.to_owned())
+        }
+        _ => Shape::Unknown,
+    }
+}
+
+fn shape_of_path_expr(path: &syn::ExprPath, enums: &[String]) -> Shape {
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return Shape::Unknown;
+    }
+    if path.path.is_ident("None") {
+        return Shape::None;
+    }
+    if !path
+        .path
+        .segments
+        .iter()
+        .all(|segment| matches!(segment.arguments, PathArguments::None))
+    {
+        return Shape::Unknown;
+    }
+    let mut reversed = path.path.segments.iter().rev();
+    let (Some(variant), Some(qualifier)) = (reversed.next(), reversed.next()) else {
+        return Shape::Unknown;
+    };
+    let qualifier = qualifier.ident.to_string();
+    if qualifier == "Option" && variant.ident == "None" {
+        return Shape::None;
+    }
+    if enums.iter().any(|name| name == &qualifier) {
+        return Shape::Enum(qualifier);
+    }
+    Shape::Unknown
+}
+
+fn shape_of_some(
+    call: &ExprCall,
+    env: &HashMap<String, Binding>,
+    enums: &[String],
+    depth: usize,
+) -> Result<Shape, FrontendError> {
+    if !call.attrs.is_empty() {
+        return Ok(Shape::Unknown);
+    }
+    let RustExpr::Path(callee) = call.func.as_ref() else {
+        return Ok(Shape::Unknown);
+    };
+    if callee.qself.is_some() || !callee.path.is_ident("Some") || call.args.len() != 1 {
+        return Ok(Shape::Unknown);
+    }
+    let Some(arg) = call.args.first() else {
+        return Ok(Shape::Unknown);
+    };
+    Ok(Shape::Option(Box::new(shape_of_expr(
+        arg,
+        env,
+        enums,
+        depth.saturating_add(1),
+    )?)))
+}
+
+struct ReplaceParams<'a> {
+    types: &'a HashMap<String, Type>,
+}
+
+impl VisitMut for ReplaceParams<'_> {
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Type::Path(path) = &ty
+            && path.qself.is_none()
+            && let Some(ident) = path.path.get_ident()
+            && let Some(replacement) = self.types.get(&ident.to_string())
+        {
+            *ty = replacement.clone();
+            return;
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
+}
+
+fn apply_substitution(function: &mut ItemFn, types: &HashMap<String, Type>) {
+    let mut replacer = ReplaceParams { types };
+    for arg in &mut function.sig.inputs {
+        replacer.visit_fn_arg_mut(arg);
+    }
+    replacer.visit_return_type_mut(&mut function.sig.output);
+    function.sig.generics = syn::Generics::default();
+}
+
+fn render_signature(signature: &syn::Signature) -> String {
+    let generics = render_generics(&signature.generics);
+    let params = signature
+        .inputs
+        .iter()
+        .map(render_arg)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let output = match &signature.output {
+        ReturnType::Default => String::new(),
+        ReturnType::Type(_, ty) => format!(" -> {}", render_type(ty)),
+    };
+    format!("fn {}{generics}({params}){output}", signature.ident)
+}
+
+fn render_generics(generics: &syn::Generics) -> String {
+    if generics.params.is_empty() {
+        return String::new();
+    }
+    let params = generics
+        .params
+        .iter()
+        .map(render_generic_param)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("<{params}>")
+}
+
+fn render_generic_param(param: &GenericParam) -> String {
+    match param {
+        GenericParam::Type(param) => {
+            let mut text = param.ident.to_string();
+            if !param.bounds.is_empty() {
+                let bounds = param
+                    .bounds
+                    .iter()
+                    .map(render_bound)
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                text = format!("{text}: {bounds}");
+            }
+            text
+        }
+        GenericParam::Lifetime(param) => format!("'{}", param.lifetime.ident),
+        GenericParam::Const(param) => format!("const {}: {}", param.ident, render_type(&param.ty)),
+    }
+}
+
+fn render_bound(bound: &TypeParamBound) -> String {
+    match bound {
+        TypeParamBound::Trait(trait_bound) => render_path(&trait_bound.path),
+        TypeParamBound::Lifetime(lifetime) => format!("'{}", lifetime.ident),
+        _ => "_".to_owned(),
+    }
+}
+
+fn render_arg(arg: &FnArg) -> String {
+    match arg {
+        FnArg::Receiver(receiver) => if receiver.reference.is_some() {
+            if receiver.mutability.is_some() {
+                "&mut self"
+            } else {
+                "&self"
+            }
+        } else if receiver.mutability.is_some() {
+            "mut self"
+        } else {
+            "self"
+        }
+        .to_owned(),
+        FnArg::Typed(pat_ty) => format!("{}: {}", render_pat(&pat_ty.pat), render_type(&pat_ty.ty)),
+    }
+}
+
+fn render_pat(pat: &Pat) -> String {
+    match pat {
+        Pat::Ident(ident) => {
+            if ident.mutability.is_some() {
+                format!("mut {}", ident.ident)
+            } else {
+                ident.ident.to_string()
+            }
+        }
+        Pat::Type(pat_ty) => render_pat(&pat_ty.pat),
+        _ => "_".to_owned(),
+    }
+}
+
+fn render_type(ty: &Type) -> String {
+    match ty {
+        Type::Path(path) => render_path(&path.path),
+        Type::Reference(reference) => {
+            let mut text = String::from("&");
+            if let Some(lifetime) = &reference.lifetime {
+                text.push('\'');
+                text.push_str(&lifetime.ident.to_string());
+                text.push(' ');
+            }
+            if reference.mutability.is_some() {
+                text.push_str("mut ");
+            }
+            text.push_str(&render_type(&reference.elem));
+            text
+        }
+        Type::Paren(inner) => format!("({})", render_type(&inner.elem)),
+        Type::Tuple(tuple) => {
+            let parts = tuple.elems.iter().map(render_type).collect::<Vec<_>>();
+            if parts.len() == 1 {
+                format!("({},)", parts.first().map_or("", String::as_str))
+            } else {
+                format!("({})", parts.join(", "))
+            }
+        }
+        _ => "_".to_owned(),
+    }
+}
+
+fn render_path(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(render_segment)
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn render_segment(segment: &syn::PathSegment) -> String {
+    let mut text = segment.ident.to_string();
+    if let PathArguments::AngleBracketed(args) = &segment.arguments {
+        let rendered = args
+            .args
+            .iter()
+            .map(render_generic_arg)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push('<');
+        text.push_str(&rendered);
+        text.push('>');
+    }
+    text
+}
+
+fn render_generic_arg(arg: &GenericArgument) -> String {
+    match arg {
+        GenericArgument::Type(ty) => render_type(ty),
+        GenericArgument::Lifetime(lifetime) => format!("'{}", lifetime.ident),
+        _ => "_".to_owned(),
+    }
 }
 
 fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
@@ -439,10 +1816,11 @@ fn is_test_module(module: &syn::ItemMod) -> bool {
 
 /// Collects the file's enum declarations as type descriptors.
 ///
-/// Only plain enums qualify: no visibility, generics, or
-/// discriminants, and one to eight unit variants in declaration
-/// order. Attributes such as `#[derive(...)]` are kept; they do not
-/// change the variant set.
+/// Only plain enums qualify: no generics or discriminants, and one
+/// to eight unit variants in declaration order. Visibility is
+/// ignored, because the tool does not model privacy across files.
+/// Attributes such as `#[derive(...)]` are kept; they do not change
+/// the variant set.
 fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
     let mut enums: Vec<Ty> = Vec::new();
     for item in &file.items {
@@ -465,13 +1843,8 @@ fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
 }
 
 fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
-    if !matches!(declaration.vis, Visibility::Inherited)
-        || !declaration.generics.params.is_empty()
-        || declaration.generics.where_clause.is_some()
-    {
-        return Err(unsupported(
-            "expected a plain enum declaration without visibility or generics",
-        ));
+    if !declaration.generics.params.is_empty() || declaration.generics.where_clause.is_some() {
+        return Err(unsupported("expected an enum declaration without generics"));
     }
     if declaration.variants.is_empty() || declaration.variants.len() > 8 {
         return Err(unsupported("expected an enum with one to eight variants"));
@@ -3994,8 +5367,9 @@ fn resolves_to_target(name: &str, scope: &Scope, target: &str) -> bool {
 }
 
 /// The callee name of a direct call: the single identifier of the
-/// path, or its last segment for qualified spellings such as
-/// `super::f`. Turbofish and qualified-self paths do not resolve.
+/// path, or its last segment for a qualified spelling such as
+/// `super::f` or a turbofish spelling such as `f::<i64>`.
+/// Parenthesized arguments and qualified-self paths do not resolve.
 fn callee_name(func: &RustExpr) -> Option<String> {
     let RustExpr::Path(path) = func else {
         return None;
@@ -4007,7 +5381,9 @@ fn callee_name(func: &RustExpr) -> Option<String> {
         return Some(ident.to_string());
     }
     let segment = path.path.segments.last()?;
-    if !matches!(segment.arguments, syn::PathArguments::None) {
+    // `f::<T>(...)` is a call of `f`. Parenthesized arguments are a
+    // `Fn(...)` type, not a turbofish, and do not name a function.
+    if matches!(segment.arguments, PathArguments::Parenthesized(_)) {
         return None;
     }
     Some(segment.ident.to_string())

@@ -16,7 +16,7 @@ use contract_lens::{
     contract::{SkippedTest, TestCase},
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{
-        FrontendError, parse_embedded_tests, parse_implementation, parse_tests, return_constants,
+        FrontendError, parse_embedded_tests, parse_instantiated, parse_tests, return_constants,
     },
     ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
@@ -202,14 +202,16 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     };
     let implementation_source = read(&args.implementation)?;
     let tests_source = read(&args.tests)?;
-    let mut implementation = parse_implementation(&implementation_source, &args.function);
+    let mut parsed = parse_instantiated(&implementation_source, &tests_source, &args.function);
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
 
-    let (signature, reason) = match &mut implementation {
-        Ok(implementation) => {
+    let (signature, reason) = match &mut parsed {
+        Ok(instantiated) => {
+            let instantiation = instantiated.instantiation.clone();
+            let implementation = &mut instantiated.implementation;
             match parse_tests(&tests_source, &implementation.signature) {
-                Ok(mut parsed) => {
+                Ok(mut parsed_tests) => {
                     // The implementation file's own #[cfg(test)]
                     // tests join the --tests file's: union of both
                     // sources, the file's cases first. The source
@@ -218,11 +220,11 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                     if let Ok(embedded) =
                         parse_embedded_tests(&implementation_source, &implementation.signature)
                     {
-                        parsed.cases.extend(embedded.cases);
-                        parsed.skipped.extend(embedded.skipped);
+                        parsed_tests.cases.extend(embedded.cases);
+                        parsed_tests.skipped.extend(embedded.skipped);
                     }
-                    let tests = parsed.cases;
-                    let skipped = parsed.skipped;
+                    let tests = parsed_tests.cases;
+                    let skipped = parsed_tests.skipped;
                     // Test literals complete any inferred domains
                     // before candidates are generated over them.
                     match implementation.finalize_domains(&tests) {
@@ -238,6 +240,11 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                                 &tests,
                                 &skipped,
                             );
+                            if let Some(instantiation) = instantiation {
+                                analysis.metadata.signature = instantiation.generic_signature;
+                                analysis.metadata.concrete_signature =
+                                    Some(instantiation.concrete_signature);
+                            }
                             if args.execute {
                                 attach_execution(
                                     args,

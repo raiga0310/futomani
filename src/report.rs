@@ -543,6 +543,9 @@ fn write_analysis_header(
     let meta = &analysis.metadata;
     writeln!(out, "{} {}", style.label("Target:"), meta.function_name)?;
     writeln!(out, "{} {}", style.label("Signature:"), meta.signature)?;
+    if let Some(concrete) = &meta.concrete_signature {
+        writeln!(out, "{} {concrete}", style.label("Concrete signature:"))?;
+    }
     writeln!(
         out,
         "{}",

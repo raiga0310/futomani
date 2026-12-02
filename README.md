@@ -202,9 +202,19 @@ The frontend accepts a plain function with one to four named parameters of
 type `bool`, `Option<bool>`, an enum declared in the implementation file,
 an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), or `&str`, and a return
 type of `bool`, `Option<bool>`, a declared enum, or an integer type. An
-enum declaration may carry attributes. It may not have visibility,
+enum declaration may carry attributes and a visibility. It may not have
 generics, discriminants, or a payload, and it has one to eight unit
 variants. `&str` is not a return type.
+
+A type parameter is instantiated from the tests before the checks run.
+A turbofish takes priority over a type ascription on the argument, which
+takes priority over the argument's literal shape. An unsuffixed integer
+is `i32`, or `i64` when any unsuffixed literal for that parameter is
+outside `i32`. Unsigned types are used only when a suffix, ascription,
+or turbofish names one. The calls must agree on a single instantiation.
+The report shows the generic declaration and the concrete signature that
+was diagnosed. Lifetime parameters, const generics, and a `where` clause
+that mentions a lifetime stay unsupported.
 
 An integer parameter's domain is read from the `assert!` and
 `debug_assert!` statements at the head of the body. Their conditions may

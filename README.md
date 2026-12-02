@@ -2,10 +2,12 @@
 
 contract-lens diagnoses tests for a small Rust function from the cell
 decomposition its implementation already draws. Parameters may be `bool`,
-`Option<bool>`, `Option` of an integer, `Result<T, E>` whose payloads are
+`Option<bool>`, `Option` of an integer, `Option<Option<integer>>`, a
+finite `Option` of `bool`, `()`, a same-file enum, or `Option` of those
+(at most three layers), `Result<T, E>` whose payloads are
 `bool`, an integer, `Option<bool>`, a declared enum, or `()`, an enum
 declared in the same file, an integer type,
-`&str`, a named-field struct declared in the same file, a tuple of
+`&str`, `String`, `char`, a named-field struct declared in the same file, a tuple of
 those scalars, a shared reference `&T`, a fixed-length array
 `[T; N]` of `bool`, an integer, or an enum (`N` from 1 to 4), or a
 shared slice `&[T]` of `bool` or an integer. A struct, tuple, or
@@ -22,9 +24,13 @@ on length cells that contain that index. A variable index, a
 comparison of two slice elements, `windows`, `first`, `last`,
 `filter`, `map`, and any other scan of the slice are extraction
 limits. The signature line
-keeps the declaration. The return type may be `bool`,
-`Option<bool>`, an enum declared in the same file, or an integer
-type. A slice is not a return type. The absence of a
+keeps the declaration. `&str` and `String` are compared only with
+string literals, on one string axis. Any other observation of a
+`String` is an extraction limit. `char` is lowered onto the integer
+axis by code point; equality is a degenerate interval, and an interval
+with no Unicode scalar is dropped. The return type may be `bool`,
+`Option<bool>`, an enum declared in the same file, an integer
+type, or `char`. A slice is not a return type. The absence of a
 specification is intentional. Tests are the only statement of intended
 behavior. The implementation supplies the predicates that cut the input
 space into cells, and the tool asks what those tests fix about that

@@ -2,10 +2,12 @@
 //! implementation already draws.
 //!
 //! Parameters may be `bool`, `Option<bool>`, `Option` of an integer,
+//! `Option<Option<integer>>`, a finite `Option` of `bool`, `()`, a
+//! same-file enum, or `Option` of those (at most three layers),
 //! `Result<T, E>` whose payloads are `bool`, an integer, `Option<bool>`,
 //! a declared enum, or `()`, an enum declared in the
 //! same file (attributes such as `#[derive]` are allowed), an integer
-//! type, `&str`, a named-field struct declared in the same file, a
+//! type, `&str`, `String`, `char`, a named-field struct declared in the same file, a
 //! tuple of scalars (tuples may nest), a shared reference `&T`, or a
 //! fixed-length array `[T; N]` with `N` from 1 to 4 whose elements are
 //! `bool`, an integer, or an enum, or a shared slice `&[T]` whose
@@ -35,9 +37,13 @@
 //! or from literals. `u128` and `i128` are rejected because the
 //! successor of a cut at their maximum does not fit in the `i128`
 //! carrier. A struct field's integer domain is inferred from those
-//! comparisons and the tests. `&str` is compared only with string
-//! literals. The return type may be `bool`, `Option<bool>`, a declared
-//! enum, or an integer type.
+//! comparisons and the tests. `&str` and `String` are compared only
+//! with string literals, on one string axis. Any other observation of
+//! a `String` (`len`, `starts_with`, `chars`) is an extraction limit.
+//! `char` is lowered onto the integer axis by code point. Equality is
+//! a degenerate interval on that same axis, and an interval that holds
+//! no Unicode scalar is dropped. The return type may be `bool`,
+//! `Option<bool>`, a declared enum, an integer type, or `char`.
 //!
 //! A type parameter on the target is instantiated from the tests before
 //! those checks run: a turbofish, else a type ascription on the

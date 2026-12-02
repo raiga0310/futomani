@@ -609,7 +609,7 @@ fn other_index_forms_stay_extraction_limits() {
 
 #[test]
 fn string_parameters_keep_the_fallthrough_message() {
-    let reason = unsupported("fn f(a: String) -> bool { true }", "f");
+    let reason = unsupported("fn f(a: HashMap) -> bool { true }", "f");
     assert!(
         reason.contains(
             "expected an unannotated bool, Option<bool>, &str, declared enum, or integer parameter"

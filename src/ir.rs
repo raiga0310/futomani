@@ -9,14 +9,19 @@ use serde::Serialize;
 /// is built. Parameters may be `bool`, `Option<bool>`, `Option` of an
 /// integer, `Result<T, E>` whose payloads are `bool`, an integer,
 /// `Option<bool>`, a same-file enum, or `()`, an enum declared in the
-/// same file, an integer type, or `&str`. A named-field struct, a
-/// tuple, and a fixed-length array are expanded into those types, one
-/// per field path, before the signature exists; `Ty` has no struct,
-/// tuple, or array variant. A shared reference `&T` is peeled to `T`
-/// first (`&str` stays the string axis). A shared slice `&[T]` stays
-/// one parameter: the checks range over the projections the body
-/// reads, and `T` is `bool` or an integer. The return type may be
-/// `bool`, `Option<bool>`, a declared enum, or an integer type.
+/// same file, an integer type, `&str`, `String`, or `char`. A
+/// named-field struct, a tuple, and a fixed-length array are expanded
+/// into those types, one per field path, before the signature exists;
+/// `Ty` has no struct, tuple, or array variant. A shared reference
+/// `&T` is peeled to `T` first (`&str` stays the string axis). A
+/// shared slice `&[T]` stays one parameter: the checks range over the
+/// projections the body reads, and `T` is `bool` or an integer.
+/// `Option<Option<integer>>` is two dependent sums. A finite `Option`
+/// other than `Option<bool>`, at most three layers of `bool`, `()`,
+/// a same-file enum, or `Option` of those, is one discrete axis.
+/// `char` is lowered onto the integer axis by code point. The return
+/// type may be `bool`, `Option<bool>`, a declared enum, an integer
+/// type, or `char`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
@@ -64,6 +69,18 @@ pub enum Ty {
     },
     /// The unit type `()`.
     Unit,
+    /// A Unicode scalar value (`char`).
+    ///
+    /// Lowered onto the integer axis by code point. Surrogate code
+    /// points are not values of this type. The domain is not
+    /// enumerated.
+    Char,
+    /// An owned string (`String`).
+    ///
+    /// Equality with a string literal is the only supported
+    /// predicate, on the same axis as [`Ty::Str`]. The domain is
+    /// not enumerated.
+    String,
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
@@ -124,6 +141,117 @@ pub(crate) fn integer_type_bounds(name: &str) -> Option<IntLimits> {
         "usize" => IntLimits { min: 0, max: None },
         _ => return None,
     })
+}
+
+/// Lowest code point of `char` (U+0000).
+pub(crate) const CHAR_MIN: i128 = 0;
+
+/// Highest code point of `char` (U+10FFFF).
+pub(crate) const CHAR_MAX: i128 = 0x10_FFFF;
+
+/// First UTF-16 surrogate code point. Not a `char`.
+pub(crate) const SURROGATE_START: i128 = 0xD800;
+
+/// Last UTF-16 surrogate code point. Not a `char`.
+pub(crate) const SURROGATE_END: i128 = 0xDFFF;
+
+/// Deepest `Option` nest flattened onto one discrete axis.
+pub(crate) const MAX_OPTION_DEPTH: u8 = 3;
+
+/// The unstated span of `char`: `U+0000..=U+10FFFF`.
+#[must_use]
+pub(crate) fn char_span() -> IntSpan {
+    IntSpan {
+        min: CHAR_MIN,
+        max: Some(CHAR_MAX),
+        stated: false,
+    }
+}
+
+/// The scalar value at `code`, when `code` is a `char`.
+#[must_use]
+pub(crate) fn scalar_char(code: i128) -> Option<char> {
+    let code = u32::try_from(code).ok()?;
+    char::from_u32(code)
+}
+
+/// The code point of `ch` in the integer carrier.
+#[must_use]
+pub(crate) fn code_point(ch: char) -> i128 {
+    i128::from(u32::from(ch))
+}
+
+/// Whether `[lo, hi]` contains at least one Unicode scalar.
+///
+/// The surrogate block is the only hole inside `char`'s span, so
+/// this does not scan the range.
+#[must_use]
+pub(crate) fn scalar_between(lo: i128, hi: i128) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let lo = lo.max(CHAR_MIN);
+    let hi = hi.min(CHAR_MAX);
+    if lo > hi {
+        return false;
+    }
+    !(lo >= SURROGATE_START && hi <= SURROGATE_END)
+}
+
+/// A Unicode scalar inside `[lo, hi]`, preferring `preferred` and
+/// then the nearest scalar. `None` when the interval holds none.
+#[must_use]
+pub(crate) fn nearest_scalar(preferred: i128, lo: i128, hi: i128) -> Option<char> {
+    if lo > hi {
+        return None;
+    }
+    let mut delta = 0_i128;
+    loop {
+        let mut found = None;
+        if let Some(left) = preferred.checked_sub(delta)
+            && (lo..=hi).contains(&left)
+            && let Some(ch) = scalar_char(left)
+        {
+            found = Some(ch);
+        }
+        if delta != 0
+            && let Some(right) = preferred.checked_add(delta)
+            && (lo..=hi).contains(&right)
+            && let Some(ch) = scalar_char(right)
+            && found.is_none()
+        {
+            found = Some(ch);
+        }
+        if let Some(ch) = found {
+            return Some(ch);
+        }
+        let covered_below = preferred.saturating_sub(delta) <= lo;
+        let covered_above = preferred.saturating_add(delta) >= hi;
+        if covered_below && covered_above {
+            return None;
+        }
+        delta = delta.checked_add(1)?;
+    }
+}
+
+/// The first scalar at or above `start`, inside `char`'s span.
+#[must_use]
+pub(crate) fn first_scalar_from(start: i128) -> Option<char> {
+    let start = start.max(CHAR_MIN);
+    if start > CHAR_MAX {
+        return None;
+    }
+    nearest_scalar(start, start, CHAR_MAX)
+}
+
+/// The last scalar at or below `end`, inside `char`'s span.
+#[must_use]
+pub(crate) fn last_scalar_through(end: i128) -> Option<char> {
+    let end = end.min(CHAR_MAX);
+    if end < CHAR_MIN {
+        return None;
+    }
+    nearest_scalar(end, CHAR_MIN, end)
 }
 
 /// `u128` and `i128` cannot be carried: a cut at the maximum has no
@@ -344,7 +472,11 @@ impl Ty {
     #[must_use]
     pub fn same_type(&self, other: &Ty) -> bool {
         match (self, other) {
-            (Ty::Bool, Ty::Bool) | (Ty::Str, Ty::Str) | (Ty::Unit, Ty::Unit) => true,
+            (Ty::Bool, Ty::Bool)
+            | (Ty::Str, Ty::Str)
+            | (Ty::String, Ty::String)
+            | (Ty::Char, Ty::Char)
+            | (Ty::Unit, Ty::Unit) => true,
             (Ty::Option(left), Ty::Option(right))
             | (Ty::Slice { elem: left }, Ty::Slice { elem: right }) => left.same_type(right),
             (
@@ -370,6 +502,66 @@ impl Ty {
         matches!(self, Self::Option(inner) if inner.is_bool())
     }
 
+    /// Whether this is `Option` of an integer, one dependent sum.
+    #[must_use]
+    pub(crate) fn is_option_int(&self) -> bool {
+        matches!(self, Self::Option(inner) if inner.is_int())
+    }
+
+    /// Whether this is `Option<Option<integer>>`, two dependent sums.
+    #[must_use]
+    pub(crate) fn is_nested_option_int(&self) -> bool {
+        matches!(self, Self::Option(inner) if inner.is_option_int())
+    }
+
+    /// How many `Option` wrappers this type has. A bare payload is 0.
+    #[must_use]
+    pub(crate) fn option_depth(&self) -> u8 {
+        match self {
+            Self::Option(inner) => inner.option_depth().saturating_add(1),
+            _ => 0,
+        }
+    }
+
+    /// A payload a finite `Option` may wrap: `bool`, `()`, a same-file
+    /// enum, or an `Option` of those.
+    #[must_use]
+    pub(crate) fn is_flat_payload(&self) -> bool {
+        match self {
+            Self::Bool | Self::Unit | Self::Enum { .. } => true,
+            Self::Option(inner) => inner.is_flat_payload(),
+            _ => false,
+        }
+    }
+
+    /// An `Option` of a finite payload other than bare `Option<bool>`,
+    /// at most [`MAX_OPTION_DEPTH`] wrappers deep.
+    ///
+    /// `Option<bool>` keeps [`Value::Option`]. Deeper finite nests use
+    /// [`Value::Fin`].
+    #[must_use]
+    pub(crate) fn is_flat_option(&self) -> bool {
+        let Self::Option(inner) = self else {
+            return false;
+        };
+        if inner.is_bool() {
+            return false;
+        }
+        inner.is_flat_payload() && self.option_depth() <= MAX_OPTION_DEPTH
+    }
+
+    /// Whether this type is `char`.
+    #[must_use]
+    pub(crate) fn is_char(&self) -> bool {
+        matches!(self, Self::Char)
+    }
+
+    /// Whether this type is an owned `String`.
+    #[must_use]
+    pub(crate) fn is_string(&self) -> bool {
+        matches!(self, Self::String)
+    }
+
     /// Renders this type as it is written in a Rust signature.
     #[must_use]
     pub fn rust_source(&self) -> String {
@@ -378,6 +570,8 @@ impl Ty {
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
             Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
             Self::Str => "&str".to_owned(),
+            Self::String => "String".to_owned(),
+            Self::Char => "char".to_owned(),
             Self::Slice { elem } => format!("&[{}]", elem.rust_source()),
             Self::Result { ok, err } => {
                 format!("Result<{}, {}>", ok.rust_source(), err.rust_source())
@@ -395,12 +589,18 @@ impl Ty {
             Self::Bool => 2,
             Self::Unit => 1,
             Self::Option(inner) if inner.is_bool() => 3,
+            Self::Option(_) if self.is_flat_option() => self.flat_point_count(),
             Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
             Self::Int { domain, .. } => u64::try_from(domain.rows().len()).unwrap_or(u64::MAX),
-            // Strings, slices, integer options, and results are not
-            // row-enumerated. `u64::MAX` makes the candidate product
+            // Strings, `char`, slices, integer options, and results are
+            // not row-enumerated. `u64::MAX` makes the candidate product
             // exceed the row cap before any value list is built.
-            Self::Str | Self::Slice { .. } | Self::Option(_) | Self::Result { .. } => u64::MAX,
+            Self::Str
+            | Self::String
+            | Self::Char
+            | Self::Slice { .. }
+            | Self::Option(_)
+            | Self::Result { .. } => u64::MAX,
         }
     }
 
@@ -412,20 +612,25 @@ impl Ty {
     /// # Panics
     ///
     /// Panics for a nesting the frontend allowlist never builds, such
-    /// as `Option<Option<bool>>`, whose values [`Value`] cannot hold.
+    /// as `Option` of an integer, whose values are not a finite list.
     #[must_use]
     pub fn values(&self) -> Vec<Value> {
         match self {
             Self::Bool => vec![Value::Bool(false), Value::Bool(true)],
-            Self::Option(inner) => {
-                let Self::Bool = **inner else {
-                    panic!("only Option<bool> values can be enumerated");
-                };
-                vec![
-                    Value::Option(None),
-                    Value::Option(Some(false)),
-                    Value::Option(Some(true)),
-                ]
+            Self::Option(inner) if inner.is_bool() => vec![
+                Value::Option(None),
+                Value::Option(Some(false)),
+                Value::Option(Some(true)),
+            ],
+            Self::Option(inner) if self.is_flat_option() => {
+                let mut values = vec![Value::Fin(None)];
+                for payload in inner.values() {
+                    values.push(Value::Fin(Some(Box::new(payload))));
+                }
+                values
+            }
+            Self::Option(_) => {
+                panic!("only Option<bool> and finite Option nests can be enumerated");
             }
             Self::Enum { name, variants } => variants
                 .iter()
@@ -433,7 +638,30 @@ impl Ty {
                 .collect(),
             Self::Int { domain, .. } => domain.rows().iter().copied().map(Value::Int).collect(),
             Self::Unit => vec![Value::Unit],
-            Self::Str | Self::Slice { .. } | Self::Result { .. } => Vec::new(),
+            Self::Str | Self::String | Self::Char | Self::Slice { .. } | Self::Result { .. } => {
+                Vec::new()
+            }
+        }
+    }
+
+    /// How many points a finite type has. Integer options and other
+    /// open carriers are not finite.
+    fn flat_point_count(&self) -> u64 {
+        match self {
+            Self::Bool => 2,
+            Self::Unit => 1,
+            Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
+            Self::Option(inner) if inner.is_bool() => 3,
+            Self::Option(inner) if self.is_flat_option() => {
+                1_u64.saturating_add(inner.flat_point_count())
+            }
+            Self::Int { .. }
+            | Self::Str
+            | Self::String
+            | Self::Char
+            | Self::Slice { .. }
+            | Self::Option(_)
+            | Self::Result { .. } => u64::MAX,
         }
     }
 
@@ -448,7 +676,10 @@ impl Ty {
     pub fn predicate_constants(&self) -> Vec<Value> {
         match self {
             Self::Int { domain, .. } => domain.cuts().iter().copied().map(Value::Int).collect(),
-            Self::Str | Self::Slice { .. } | Self::Result { .. } => Vec::new(),
+            Self::Str | Self::String | Self::Char | Self::Slice { .. } | Self::Result { .. } => {
+                Vec::new()
+            }
+            Self::Option(_) if self.is_flat_option() => self.values(),
             Self::Option(inner) if !inner.is_bool() => Vec::new(),
             _ => self.values(),
         }
@@ -461,9 +692,33 @@ impl Ty {
     pub fn contains_value(&self, value: &Value) -> bool {
         match (self, value) {
             (Self::Bool, Value::Bool(_))
-            | (Self::Str, Value::Str(_))
+            | (Self::Str | Self::String, Value::Str(_))
+            | (Self::Char, Value::Char(_))
             | (Self::Unit, Value::Unit) => true,
             (Self::Option(inner), Value::Option(_)) => inner.is_bool(),
+            (Self::Option(inner), Value::Fin(None)) => {
+                self.is_flat_option() && inner.is_flat_payload()
+            }
+            (Self::Option(inner), Value::Fin(Some(payload))) => {
+                self.is_flat_option() && inner.contains_value(payload)
+            }
+            (Self::Option(inner), Value::NestInt(None | Some(None))) => {
+                self.is_nested_option_int() && inner.is_option_int()
+            }
+            (Self::Option(inner), Value::NestInt(Some(Some(value)))) => {
+                let Self::Option(payload) = inner.as_ref() else {
+                    return false;
+                };
+                // Same rule as `Option<integer>`: an inferred domain's
+                // rows are samples, and any integer inside the type
+                // still belongs to the parameter.
+                match payload.as_ref() {
+                    Self::Int { name, .. } => {
+                        integer_type_bounds(name).is_some_and(|limits| limits.contains(*value))
+                    }
+                    _ => false,
+                }
+            }
             (Self::Option(inner), Value::OptionInt(None)) => inner.is_int(),
             (Self::Option(inner), Value::OptionInt(Some(value))) => match inner.as_ref() {
                 Self::Int { name, .. } => {
@@ -503,7 +758,12 @@ impl Ty {
     /// are projections, and the slice is not enumerated.
     #[must_use]
     pub fn supports_point_predicates(&self) -> bool {
-        self.is_option_bool() || matches!(self, Self::Enum { .. } | Self::Int { .. } | Self::Str)
+        self.is_option_bool()
+            || self.is_flat_option()
+            || matches!(
+                self,
+                Self::Enum { .. } | Self::Int { .. } | Self::Str | Self::String | Self::Char
+            )
     }
 
     /// The constants a valued candidate may use for this return
@@ -514,7 +774,13 @@ impl Ty {
     #[must_use]
     pub fn enumerated_constants(&self) -> Option<Vec<Value>> {
         match self {
-            Self::Int { .. } | Self::Str | Self::Slice { .. } | Self::Result { .. } => None,
+            Self::Int { .. }
+            | Self::Str
+            | Self::String
+            | Self::Char
+            | Self::Slice { .. }
+            | Self::Result { .. } => None,
+            Self::Option(_) if self.is_flat_option() => Some(self.values()),
             Self::Option(inner) if !inner.is_bool() => None,
             _ => Some(self.values()),
         }
@@ -693,6 +959,14 @@ pub enum Value {
     Err(Box<Value>),
     /// The unit value `()`.
     Unit,
+    /// A `char` argument, rendered as a character literal.
+    Char(char),
+    /// A finite `Option` other than `Option<bool>`: `None`, or
+    /// `Some` of a payload this value can already hold.
+    Fin(Option<Box<Value>>),
+    /// `Option<Option<integer>>`. The outer and inner `None` stay
+    /// distinct, which [`Value::OptionInt`] cannot express.
+    NestInt(Option<Option<i128>>),
 }
 
 impl Value {
@@ -701,11 +975,17 @@ impl Value {
     pub fn render(&self) -> String {
         match self {
             Self::Bool(value) => value.to_string(),
-            Self::Option(None) | Self::OptionInt(None) => "None".to_owned(),
+            Self::Option(None) | Self::OptionInt(None) | Self::Fin(None) | Self::NestInt(None) => {
+                "None".to_owned()
+            }
             Self::Option(Some(value)) => format!("Some({value})"),
             Self::OptionInt(Some(value)) => format!("Some({value})"),
+            Self::Fin(Some(value)) => format!("Some({})", value.render()),
+            Self::NestInt(Some(None)) => "Some(None)".to_owned(),
+            Self::NestInt(Some(Some(value))) => format!("Some(Some({value}))"),
             Self::Variant(path) => path.clone(),
             Self::Int(value) => value.to_string(),
+            Self::Char(value) => format!("{value:?}"),
             Self::Str(value) => format!("{value:?}"),
             Self::Slice(elements) => render_slice(elements),
             Self::Ok(value) => format!("Ok({})", value.render()),
@@ -754,7 +1034,10 @@ impl Serialize for Value {
             | Self::OptionInt(_)
             | Self::Ok(_)
             | Self::Err(_)
-            | Self::Unit => serializer.serialize_str(&self.render()),
+            | Self::Unit
+            | Self::Char(_)
+            | Self::Fin(_)
+            | Self::NestInt(_) => serializer.serialize_str(&self.render()),
         }
     }
 }

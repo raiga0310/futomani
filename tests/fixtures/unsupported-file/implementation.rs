@@ -1,3 +1,3 @@
-fn f(a: String) -> bool {
+fn f(a: HashMap) -> bool {
     true
 }

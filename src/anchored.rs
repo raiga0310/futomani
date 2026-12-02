@@ -401,6 +401,15 @@ enum AxisSource {
         param: usize,
         index: u32,
     },
+    /// The inner `Option` of `Option<Option<integer>>`.
+    ///
+    /// Projects to [`Value::OptionInt`] so the tag axis can tell
+    /// `Some(None)` from `Some(Some(_))`. Live only under the outer
+    /// `Some` cell.
+    Inner {
+        /// Parameter index in signature order.
+        param: usize,
+    },
 }
 
 /// An earlier axis's cells on which this axis is part of the sum.
@@ -512,6 +521,13 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
     match expr {
         Expr::Is(index, Value::Int(value)) => {
             let bound = *value;
+            collected.flips.push((*index, bound));
+            if let Some(next) = bound.checked_add(1) {
+                collected.flips.push((*index, next));
+            }
+        }
+        Expr::Is(index, Value::Char(ch)) => {
+            let bound = crate::ir::code_point(*ch);
             collected.flips.push((*index, bound));
             if let Some(next) = bound.checked_add(1) {
                 collected.flips.push((*index, next));
@@ -691,25 +707,120 @@ fn build_axes(
 }
 
 fn is_sum_param(ty: &Ty) -> bool {
-    matches!(ty, Ty::Option(inner) if inner.is_int()) || matches!(ty, Ty::Result { .. })
+    ty.is_option_int() || ty.is_nested_option_int() || matches!(ty, Ty::Result { .. })
 }
 
 fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Result<Axis, Limit> {
     match ty {
         Ty::Bool | Ty::Enum { .. } | Ty::Unit => Ok(discrete_axis(index, name, ty.values())),
-        Ty::Option(inner) if inner.is_bool() => Ok(discrete_axis(index, name, ty.values())),
+        Ty::Option(inner) if inner.is_bool() || ty.is_flat_option() => {
+            Ok(discrete_axis(index, name, ty.values()))
+        }
         Ty::Option(_) | Ty::Result { .. } => Err(Limit::Extraction(
             "Option and Result arguments are lowered through the dependent sum".into(),
         )),
-        Ty::Str => Ok(string_axis(
+        Ty::Str | Ty::String => Ok(string_axis(
             index,
             name,
             collected.strings.get(&index).cloned().unwrap_or_default(),
         )),
+        Ty::Char => build_char_axis(index, name, collected),
         Ty::Int { .. } => build_int_axis(index, name, ty, collected),
         Ty::Slice { .. } => Err(Limit::Extraction(
             "slice arguments are lowered through projections".into(),
         )),
+    }
+}
+
+/// `char` on the integer axis. Equality is a degenerate interval.
+/// An interval with no Unicode scalar is dropped, and the remaining
+/// cells are renumbered so they stay adjacent.
+fn build_char_axis(index: usize, name: &str, collected: &Collected) -> Result<Axis, Limit> {
+    let span = crate::ir::char_span();
+    let mut flips: Vec<i128> = collected
+        .flips
+        .iter()
+        .filter(|(param, _)| *param == index)
+        .map(|(_, flip)| *flip)
+        .collect();
+    flips.sort_unstable();
+    flips.dedup();
+    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let mut cells = Vec::new();
+    for interval in intervals {
+        let Some(representative) = char_representative(interval, span) else {
+            continue;
+        };
+        let order_index = cells.len();
+        cells.push(AxisCell {
+            label: render_char_interval(name, interval),
+            representative: Value::Char(representative),
+            kind: AxisKind::Integer {
+                interval,
+                order_index,
+                rem_vector: None,
+            },
+        });
+    }
+    if cells.is_empty() {
+        return Err(Limit::Extraction(
+            "the char decomposition contained no Unicode scalar".into(),
+        ));
+    }
+    Ok(Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
+        cells,
+        rem_atoms: Vec::new(),
+        span: Some(span),
+        guard: None,
+    })
+}
+
+fn char_representative(interval: Interval, span: crate::ir::IntSpan) -> Option<char> {
+    let (lo, hi) = closed_bounds(interval, span)?;
+    let preferred = interval.lo.or(interval.hi).unwrap_or(0).clamp(lo, hi);
+    crate::ir::nearest_scalar(preferred, lo, hi)
+}
+
+fn closed_bounds(interval: Interval, span: crate::ir::IntSpan) -> Option<(i128, i128)> {
+    let lo = interval.lo.unwrap_or(span.min).max(span.min);
+    let hi = match (interval.hi, span.max) {
+        (Some(hi), Some(max)) => hi.min(max),
+        (Some(hi), None) => hi,
+        (None, Some(max)) => max,
+        (None, None) => return None,
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn render_char_interval(name: &str, interval: Interval) -> String {
+    let show = |ch: char| format!("{ch:?}");
+    match (interval.lo, interval.hi) {
+        (None, None) => format!("{name} (any)"),
+        (None, Some(hi)) => {
+            if let Some(next) = hi.checked_add(1).and_then(crate::ir::first_scalar_from) {
+                format!("{name} < {}", show(next))
+            } else if let Some(ch) = crate::ir::last_scalar_through(hi) {
+                format!("{name} <= {}", show(ch))
+            } else {
+                format!("{name} (any)")
+            }
+        }
+        (Some(lo), None) => match crate::ir::first_scalar_from(lo) {
+            Some(ch) => format!("{name} >= {}", show(ch)),
+            None => format!("{name} (any)"),
+        },
+        (Some(lo), Some(hi)) => match (
+            crate::ir::first_scalar_from(lo),
+            crate::ir::last_scalar_through(hi),
+        ) {
+            (Some(lo_ch), Some(hi_ch)) if lo_ch == hi_ch => format!("{name} == {}", show(lo_ch)),
+            (Some(lo_ch), Some(hi_ch)) => {
+                format!("{} <= {name} <= {}", show(lo_ch), show(hi_ch))
+            }
+            _ => format!("{name} (any)"),
+        },
     }
 }
 
@@ -1501,6 +1612,9 @@ fn build_sum_axes(
     if !observed {
         return Ok(vec![whole_axis(index, name, ty)]);
     }
+    if ty.is_nested_option_int() {
+        return build_nested_int_axes(origin, index, name, ty, collected);
+    }
     let (kinds, err_unit) = match ty {
         Ty::Option(_) => (vec![TagKind::None, TagKind::Some], false),
         Ty::Result { err, .. } => (
@@ -1562,6 +1676,81 @@ fn build_sum_axes(
         _ => {}
     }
     Ok(axes)
+}
+
+/// Outer tag, then the inner tag guarded by outer `Some`, then the
+/// integer payload guarded by inner `Some`. The inner tag exists
+/// only when the body reads the payload: a tag-only body keeps one
+/// `Some(_)` cell.
+fn build_nested_int_axes(
+    origin: usize,
+    index: usize,
+    name: &str,
+    ty: &Ty,
+    collected: &Collected,
+) -> Result<Vec<Axis>, Limit> {
+    let kinds = [TagKind::None, TagKind::Some];
+    let mut axes = vec![tag_axis(index, name, ty, &kinds, false)];
+    if !payload_observed(collected, index, PayloadSide::Some) {
+        return Ok(axes);
+    }
+    let inner_at = origin.saturating_add(1);
+    axes.push(inner_tag_axis(
+        index,
+        name,
+        AxisGuard {
+            axis: origin,
+            cells: vec![1],
+        },
+    ));
+    let Ty::Option(mid) = ty else {
+        return Err(Limit::Extraction(
+            "Option<Option<integer>> is the only nested integer option".into(),
+        ));
+    };
+    let Ty::Option(payload) = mid.as_ref() else {
+        return Err(Limit::Extraction(
+            "Option<Option<integer>> is the only nested integer option".into(),
+        ));
+    };
+    axes.push(integer_payload_axis(
+        index,
+        name,
+        payload,
+        PayloadSide::Some,
+        AxisGuard {
+            axis: inner_at,
+            cells: vec![1],
+        },
+        collected,
+    )?);
+    Ok(axes)
+}
+
+fn inner_tag_axis(index: usize, name: &str, guard: AxisGuard) -> Axis {
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Inner { param: index },
+        cells: vec![
+            AxisCell {
+                label: format!("{name} = Some(None)"),
+                representative: Value::OptionInt(None),
+                kind: AxisKind::Tag {
+                    kind: TagKind::None,
+                },
+            },
+            AxisCell {
+                label: format!("{name} = Some(Some(_))"),
+                representative: Value::OptionInt(Some(0)),
+                kind: AxisKind::Tag {
+                    kind: TagKind::Some,
+                },
+            },
+        ],
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: Some(guard),
+    }
 }
 
 fn sum_observed(collected: &Collected, index: usize) -> bool {
@@ -1699,6 +1888,12 @@ fn finite_payload_axis(
 }
 
 fn default_sum(ty: &Ty, kind: Option<TagKind>) -> Value {
+    if ty.is_nested_option_int() {
+        return match kind {
+            Some(TagKind::Some) => Value::NestInt(Some(None)),
+            _ => Value::NestInt(None),
+        };
+    }
     match (ty, kind) {
         (Ty::Option(_), Some(TagKind::None) | None) => Value::OptionInt(None),
         (Ty::Option(inner), Some(TagKind::Some)) => Value::OptionInt(Some(default_integer(inner))),
@@ -1719,7 +1914,8 @@ fn default_payload(ty: &Ty) -> Value {
             let variant = variants.first().map_or("_", String::as_str);
             Value::Variant(format!("{name}::{variant}"))
         }
-        Ty::Str => Value::Str(String::new()),
+        Ty::Str | Ty::String => Value::Str(String::new()),
+        Ty::Char => Value::Char('\0'),
         Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } => Value::Unit,
     }
 }
@@ -1734,7 +1930,15 @@ fn default_integer(ty: &Ty) -> i128 {
     if limits.contains(0) { 0 } else { limits.min }
 }
 
-fn wrap_payload(side: PayloadSide, value: &Value) -> Value {
+/// Wraps a payload representative. `Option<Option<integer>>` keeps
+/// both layers; a bare integer option stays [`Value::OptionInt`].
+fn wrap_payload_for(ty: Option<&Ty>, side: PayloadSide, value: &Value) -> Value {
+    if matches!(side, PayloadSide::Some) && ty.is_some_and(Ty::is_nested_option_int) {
+        let Value::Int(number) = value else {
+            return Value::NestInt(Some(None));
+        };
+        return Value::NestInt(Some(Some(*number)));
+    }
     match side {
         PayloadSide::Some => match value {
             Value::Int(number) => Value::OptionInt(Some(*number)),
@@ -1962,9 +2166,22 @@ fn realize(
                     *slot = Some(cell.representative.clone());
                 }
             }
+            AxisSource::Inner { param } => {
+                if let Some(slot) = slots.get_mut(*param) {
+                    let inner = match &cell.representative {
+                        Value::OptionInt(inner) => *inner,
+                        _ => None,
+                    };
+                    *slot = Some(Value::NestInt(Some(inner)));
+                }
+            }
             AxisSource::Payload { param, side } => {
                 if let Some(slot) = slots.get_mut(*param) {
-                    *slot = Some(wrap_payload(*side, &cell.representative));
+                    *slot = Some(wrap_payload_for(
+                        signature.param_types().get(*param),
+                        *side,
+                        &cell.representative,
+                    ));
                 }
             }
             AxisSource::Length(_)
@@ -2066,7 +2283,8 @@ fn projection_of(axes: &[Axis], axis_index: &[usize], param: usize) -> SliceProj
             | AxisSource::Quant { .. }
             | AxisSource::Relation { .. }
             | AxisSource::Payload { .. }
-            | AxisSource::Index { .. } => {}
+            | AxisSource::Index { .. }
+            | AxisSource::Inner { .. } => {}
         }
     }
     projection
@@ -2162,6 +2380,8 @@ fn relation_key_value(ty: &Ty, hit: bool) -> Option<Value> {
         Ty::Option(_)
         | Ty::Enum { .. }
         | Ty::Str
+        | Ty::String
+        | Ty::Char
         | Ty::Slice { .. }
         | Ty::Result { .. }
         | Ty::Unit => None,
@@ -2219,6 +2439,8 @@ fn zero_fill(elem: &Ty) -> Value {
         Ty::Option(_)
         | Ty::Enum { .. }
         | Ty::Str
+        | Ty::String
+        | Ty::Char
         | Ty::Slice { .. }
         | Ty::Result { .. }
         | Ty::Unit => Value::Int(0),
@@ -2516,6 +2738,22 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
     match &axis.source {
         AxisSource::Param(index) => inputs.get(*index).cloned(),
         AxisSource::Payload { param, side } => payload_projection(inputs.get(*param)?, *side),
+        AxisSource::Inner { param } => match inputs.get(*param)? {
+            Value::NestInt(Some(inner)) => Some(Value::OptionInt(*inner)),
+            Value::Bool(_)
+            | Value::Option(_)
+            | Value::OptionInt(_)
+            | Value::Ok(_)
+            | Value::Err(_)
+            | Value::Unit
+            | Value::Variant(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Slice(_)
+            | Value::Char(_)
+            | Value::Fin(_)
+            | Value::NestInt(_) => None,
+        },
         AxisSource::Index { param, index } => {
             let Value::Slice(elements) = inputs.get(*param)? else {
                 return None;
@@ -2559,7 +2797,10 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
 
 fn payload_projection(value: &Value, side: PayloadSide) -> Option<Value> {
     match (side, value) {
-        (PayloadSide::Some, Value::OptionInt(Some(number))) => Some(Value::Int(*number)),
+        (
+            PayloadSide::Some,
+            Value::OptionInt(Some(number)) | Value::NestInt(Some(Some(number))),
+        ) => Some(Value::Int(*number)),
         (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
             Some(payload.as_ref().clone())
         }
@@ -2571,6 +2812,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
     match &axis.source {
         AxisSource::Param(index) => match inputs.get(*index)? {
             Value::Int(value) => Some(*value),
+            Value::Char(ch) => Some(crate::ir::code_point(*ch)),
             Value::Bool(_)
             | Value::Option(_)
             | Value::OptionInt(_)
@@ -2579,7 +2821,9 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Unit
             | Value::Variant(_)
             | Value::Str(_)
-            | Value::Slice(_) => None,
+            | Value::Slice(_)
+            | Value::Fin(_)
+            | Value::NestInt(_) => None,
         },
         AxisSource::Payload { param, side } => {
             let Value::Int(number) = payload_projection(inputs.get(*param)?, *side)? else {
@@ -2594,6 +2838,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             let position = usize::try_from(*index).ok()?;
             match elements.get(position)? {
                 Value::Int(number) => Some(*number),
+                Value::Char(ch) => Some(crate::ir::code_point(*ch)),
                 Value::Bool(_)
                 | Value::Option(_)
                 | Value::OptionInt(_)
@@ -2602,7 +2847,9 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
                 | Value::Unit
                 | Value::Variant(_)
                 | Value::Str(_)
-                | Value::Slice(_) => None,
+                | Value::Slice(_)
+                | Value::Fin(_)
+                | Value::NestInt(_) => None,
             }
         }
         AxisSource::Length(index) => match inputs.get(*index)? {
@@ -2615,9 +2862,13 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Unit
             | Value::Variant(_)
             | Value::Int(_)
-            | Value::Str(_) => None,
+            | Value::Str(_)
+            | Value::Char(_)
+            | Value::Fin(_)
+            | Value::NestInt(_) => None,
         },
-        AxisSource::Sorted(_)
+        AxisSource::Inner { .. }
+        | AxisSource::Sorted(_)
         | AxisSource::Contains { .. }
         | AxisSource::Quant { .. }
         | AxisSource::Relation { .. } => None,
@@ -2636,13 +2887,25 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
             rem_vector,
             ..
         } => {
-            let Value::Int(number) = value else {
-                return false;
+            let number = match value {
+                Value::Int(number) => *number,
+                Value::Char(ch) => crate::ir::code_point(*ch),
+                Value::Bool(_)
+                | Value::Option(_)
+                | Value::OptionInt(_)
+                | Value::Ok(_)
+                | Value::Err(_)
+                | Value::Unit
+                | Value::Variant(_)
+                | Value::Str(_)
+                | Value::Slice(_)
+                | Value::Fin(_)
+                | Value::NestInt(_) => return false,
             };
             let Some(span) = axis.span else {
                 return false;
             };
-            if !interval_contains(*interval, *number, span) {
+            if !interval_contains(*interval, number, span) {
                 return false;
             }
             match rem_vector {
@@ -2651,7 +2914,7 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
                     let actual: Vec<bool> = axis
                         .rem_atoms
                         .iter()
-                        .map(|atom| holds(*number, atom))
+                        .map(|atom| holds(number, atom))
                         .collect();
                     actual == *vector
                 }
@@ -2665,12 +2928,16 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
 fn tag_matches(value: &Value, kind: TagKind) -> bool {
     matches!(
         (value, kind),
-        (Value::Option(None) | Value::OptionInt(None), TagKind::None)
-            | (
-                Value::Option(Some(_)) | Value::OptionInt(Some(_)),
-                TagKind::Some
-            )
-            | (Value::Ok(_), TagKind::Ok)
+        (
+            Value::Option(None) | Value::OptionInt(None) | Value::NestInt(None) | Value::Fin(None),
+            TagKind::None
+        ) | (
+            Value::Option(Some(_))
+                | Value::OptionInt(Some(_))
+                | Value::NestInt(Some(_))
+                | Value::Fin(Some(_)),
+            TagKind::Some
+        ) | (Value::Ok(_), TagKind::Ok)
             | (Value::Err(_), TagKind::Err)
     )
 }
@@ -2877,7 +3144,7 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
     for boundary in boundaries {
         lines.push(format!(
             "Boundary at {} on {}: {}.",
-            boundary.pivot,
+            format_pivot(boundary),
             boundary.name,
             point_phrase(boundary.lo, boundary.hi)
         ));
@@ -2904,12 +3171,26 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
     }
 }
 
+fn format_pivot(boundary: &Boundary) -> String {
+    if boundary
+        .template
+        .iter()
+        .any(|value| matches!(value, Value::Char(_)))
+        && let Some(ch) = crate::ir::scalar_char(boundary.pivot)
+    {
+        return format!("{ch:?}");
+    }
+    boundary.pivot.to_string()
+}
+
 fn suggestion_text(signature: &Signature, boundary: &Boundary, age: i128) -> Option<String> {
     match &boundary.write {
         SuggestWrite::IntSlot(index) => {
             let mut inputs = boundary.template.clone();
-            if let Some(Value::Int(slot)) = inputs.get_mut(*index) {
-                *slot = age;
+            match inputs.get_mut(*index) {
+                Some(Value::Int(slot)) => *slot = age,
+                Some(Value::Char(slot)) => *slot = crate::ir::scalar_char(age)?,
+                _ => return None,
             }
             Some(call_text(signature, &inputs))
         }
@@ -2929,7 +3210,7 @@ fn suggestion_text(signature: &Signature, boundary: &Boundary, age: i128) -> Opt
         SuggestWrite::Payload { param, side } => {
             let mut inputs = boundary.template.clone();
             let slot = inputs.get_mut(*param)?;
-            *slot = wrap_payload(*side, &Value::Int(age));
+            *slot = wrap_payload_for(signature.param_types().get(*param), *side, &Value::Int(age));
             Some(call_text(signature, &inputs))
         }
         SuggestWrite::Index { param, index } => {
@@ -3083,6 +3364,11 @@ fn one_boundary(
     let pivot = pivot?;
     let template = template?;
     let axis = model.axes.get(param)?;
+    // A numeric gap that holds no `char` (the surrogate block) is
+    // already pinned: nothing in the gap is a value of the type.
+    if axis_is_char(axis) && !crate::ir::scalar_between(lo, hi) {
+        return None;
+    }
     let write = suggest_write(model, axis, &template)?;
     Some(Boundary {
         name: axis.name.clone(),
@@ -3092,6 +3378,12 @@ fn one_boundary(
         template,
         write,
     })
+}
+
+fn axis_is_char(axis: &Axis) -> bool {
+    axis.cells
+        .iter()
+        .any(|cell| matches!(cell.representative, Value::Char(_)))
 }
 
 fn suggest_write(model: &Model, axis: &Axis, template: &[Value]) -> Option<SuggestWrite> {
@@ -3119,7 +3411,8 @@ fn suggest_write(model: &Model, axis: &Axis, template: &[Value]) -> Option<Sugge
                 base,
             })
         }
-        AxisSource::Sorted(_)
+        AxisSource::Inner { .. }
+        | AxisSource::Sorted(_)
         | AxisSource::Contains { .. }
         | AxisSource::Quant { .. }
         | AxisSource::Relation { .. } => None,
@@ -3515,31 +3808,40 @@ fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i128> {
     ages
 }
 
+fn input_text(ty: &Ty, value: &Value) -> String {
+    if ty.is_string()
+        && let Value::Str(text) = value
+    {
+        return format!("String::from({text:?})");
+    }
+    value.render()
+}
+
 fn call_text(signature: &Signature, inputs: &[Value]) -> String {
     // Field paths and array indices are not positional slots. Name
     // them so a suggestion for `p.x` or `p[0]` is not printed as a
     // bare integer in argument order. A signature without either
     // keeps the positional form, so existing reports stay
-    // byte-for-byte the same.
+    // byte-for-byte the same. Owned strings are written
+    // `String::from(...)`; other values keep [`Value::render`].
     let named = signature
         .params()
         .iter()
         .any(|name| name.contains('.') || name.contains('['));
-    let rendered = if named {
-        signature
-            .params()
-            .iter()
-            .zip(inputs)
-            .map(|(name, value)| format!("{name}: {}", value.render()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        inputs
-            .iter()
-            .map(Value::render)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let mut parts = Vec::new();
+    for (index, value) in inputs.iter().enumerate() {
+        let text = signature
+            .param_types()
+            .get(index)
+            .map_or_else(|| value.render(), |ty| input_text(ty, value));
+        if named {
+            let name = signature.params().get(index).map_or("_", String::as_str);
+            parts.push(format!("{name}: {text}"));
+        } else {
+            parts.push(text);
+        }
+    }
+    let rendered = parts.join(", ");
     format!("{}({rendered})", signature.name())
 }
 

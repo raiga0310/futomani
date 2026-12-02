@@ -289,8 +289,10 @@ pub fn candidate_outputs(
 
 fn row_enumerated(ty: &Ty) -> bool {
     match ty {
-        Ty::Option(inner) => inner.is_bool(),
-        Ty::Result { .. } | Ty::Str | Ty::Slice { .. } => false,
+        Ty::Option(inner) if inner.is_bool() || ty.is_flat_option() => true,
+        Ty::Option(_) | Ty::Result { .. } | Ty::Str | Ty::String | Ty::Char | Ty::Slice { .. } => {
+            false
+        }
         Ty::Bool | Ty::Int { .. } | Ty::Enum { .. } | Ty::Unit => true,
     }
 }
@@ -797,10 +799,23 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .iter()
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
+        Ty::Char => parse_char_output(text),
         // These are parameter types. A return of one of them is rejected
         // before a harness is built.
-        Ty::Str | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
+        Ty::Str | Ty::String | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
     }
+}
+
+/// Reads a `char` literal printed with `{:?}`.
+fn parse_char_output(text: &str) -> Option<Value> {
+    let parsed: syn::Expr = syn::parse_str(text).ok()?;
+    let syn::Expr::Lit(literal) = parsed else {
+        return None;
+    };
+    let syn::Lit::Char(ch) = &literal.lit else {
+        return None;
+    };
+    Some(Value::Char(ch.value()))
 }
 
 /// Runs every point through an already-built harness binary.
@@ -1006,7 +1021,10 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
                 .join(", ");
             format!("match {call} {{ {arms} }}")
         }
-        Ty::Str => format!("format!(\"{{:?}}\", {call})"),
+        Ty::Str | Ty::Char => format!("format!(\"{{:?}}\", {call})"),
+        Ty::String => {
+            return Err("String return types have no harness output form".to_owned());
+        }
         Ty::Slice { .. } => {
             return Err("slice return types have no harness output form".to_owned());
         }
@@ -1113,6 +1131,7 @@ fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
             Ok(format!("Err({})", argument_literal(payload, err)?))
         }
         (Value::Unit, Ty::Unit) => Ok("()".to_owned()),
+        (Value::Str(text), Ty::String) => Ok(format!("String::from({text:?})")),
         _ => Ok(value.render()),
     }
 }
@@ -1209,7 +1228,7 @@ fn enum_in_signature(signature: &Signature) -> Option<String> {
             Ty::Enum { name, .. } => Some(name.clone()),
             Ty::Option(inner) | Ty::Slice { elem: inner } => enum_name(inner),
             Ty::Result { ok, err } => enum_name(ok).or_else(|| enum_name(err)),
-            Ty::Bool | Ty::Int { .. } | Ty::Str | Ty::Unit => None,
+            Ty::Bool | Ty::Int { .. } | Ty::Str | Ty::String | Ty::Char | Ty::Unit => None,
         }
     }
     signature

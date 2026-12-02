@@ -42,10 +42,10 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
                     inputs.len()
                 );
             };
-            let Value::Int(value) = value else {
-                panic!("variable index {index} must hold an integer value");
+            let Some(value) = integer_or_char(value) else {
+                panic!("variable index {index} must hold an integer or char value");
             };
-            op.apply(*value, *expected)
+            op.apply(value, *expected)
         }
         Expr::Rem {
             param,
@@ -100,6 +100,25 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
         Expr::Or(left, right) => eval(left, inputs) || eval(right, inputs),
+    }
+}
+
+/// The code point of a `char`, or the integer itself.
+fn integer_or_char(value: &Value) -> Option<i128> {
+    match value {
+        Value::Int(value) => Some(*value),
+        Value::Char(ch) => Some(crate::ir::code_point(*ch)),
+        Value::Bool(_)
+        | Value::Option(_)
+        | Value::OptionInt(_)
+        | Value::Ok(_)
+        | Value::Err(_)
+        | Value::Unit
+        | Value::Variant(_)
+        | Value::Str(_)
+        | Value::Slice(_)
+        | Value::Fin(_)
+        | Value::NestInt(_) => None,
     }
 }
 
@@ -192,12 +211,16 @@ fn tag_holds(inputs: &[Value], param: usize, kind: TagKind) -> bool {
     };
     matches!(
         (value, kind),
-        (Value::Option(None) | Value::OptionInt(None), TagKind::None)
-            | (
-                Value::Option(Some(_)) | Value::OptionInt(Some(_)),
-                TagKind::Some
-            )
-            | (Value::Ok(_), TagKind::Ok)
+        (
+            Value::Option(None) | Value::OptionInt(None) | Value::NestInt(None) | Value::Fin(None),
+            TagKind::None
+        ) | (
+            Value::Option(Some(_))
+                | Value::OptionInt(Some(_))
+                | Value::NestInt(Some(_))
+                | Value::Fin(Some(_)),
+            TagKind::Some
+        ) | (Value::Ok(_), TagKind::Ok)
             | (Value::Err(_), TagKind::Err)
     )
 }
@@ -215,7 +238,10 @@ fn payload_int(inputs: &[Value], param: usize, side: PayloadSide) -> Option<i128
         );
     };
     match (side, value) {
-        (PayloadSide::Some, Value::OptionInt(Some(payload))) => Some(*payload),
+        (
+            PayloadSide::Some,
+            Value::OptionInt(Some(payload)) | Value::NestInt(Some(Some(payload))),
+        ) => Some(*payload),
         (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
             match payload.as_ref() {
                 Value::Int(payload) => Some(*payload),

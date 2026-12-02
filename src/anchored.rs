@@ -1,21 +1,25 @@
 //! Cell decomposition read from the implementation's own predicates.
 //!
-//! Each parameter is an axis. Integer order and remainder predicates
-//! split that axis; finite parameters contribute one cell per value;
-//! `&str` contributes one cell per equality literal plus an "other"
-//! cell. The diagnosis is about that decomposition: whether the tests
-//! contradict a constant cell, whether every cell is witnessed, and
-//! whether shared cut positions are pinned. It does not enumerate
-//! candidate expressions.
+//! Each plain parameter is an axis. Integer order and remainder
+//! predicates split that axis; finite parameters contribute one cell
+//! per value; `&str` contributes one cell per equality literal plus
+//! an "other" cell. A shared slice contributes one axis per
+//! projection the body reads (length, sortedness, containment, or a
+//! quantifier), and a key absorbed into `xs.contains(&key)`
+//! contributes none. The diagnosis is about that decomposition:
+//! whether the tests contradict a constant cell, whether every cell
+//! is witnessed, and whether shared cut positions are pinned. It
+//! does not enumerate candidate expressions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::{DiagnosticStatus, TestCase};
 use crate::ir::{
-    Arith, Body, CmpOp, Expr, RemKind, Signature, Ty, Value, ValueExpr, arith_is_constant,
-    render_arith,
+    Arith, Body, CmpOp, ElementPred, Expr, QuantKind, RemKind, Signature, Ty, Value, ValueExpr,
+    arith_is_constant, render_arith, render_element_pred,
 };
 use crate::semantics::eval;
+use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
 
 /// Upper bound on the product of axis lengths. A larger product is
 /// reported as undetermined instead of being materialised.
@@ -70,7 +74,10 @@ pub struct Decomposition {
 /// One axis of a fully built decomposition.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DecompositionAxis {
-    /// Parameter name as the cell text writes it.
+    /// Name the cell text writes for this axis.
+    ///
+    /// A plain parameter uses its declared name. A slice projection
+    /// uses the observation, such as `xs.len()`.
     pub parameter: String,
     /// Segments in the order a cell's indices use.
     pub segments: Vec<DecompositionSegment>,
@@ -337,7 +344,32 @@ struct AxisCell {
     kind: AxisKind,
 }
 
+/// Where an axis reads its coordinate. A plain parameter stays one
+/// axis. A slice contributes one axis per projection the body reads.
+#[derive(Clone)]
+enum AxisSource {
+    Param(usize),
+    Length(usize),
+    Sorted(usize),
+    Contains {
+        param: usize,
+        key: Value,
+    },
+    Quant {
+        param: usize,
+        kind: QuantKind,
+        pred: ElementPred,
+    },
+    Relation {
+        slice: usize,
+        key: usize,
+    },
+}
+
 struct Axis {
+    /// Name printed as the decomposition parameter.
+    name: String,
+    source: AxisSource,
     cells: Vec<AxisCell>,
     rem_atoms: Vec<RemAtom>,
     span: Option<crate::ir::IntSpan>,
@@ -365,6 +397,11 @@ struct Collected {
     flips: Vec<(usize, i128)>,
     rems: Vec<(usize, RemAtom)>,
     strings: BTreeMap<usize, Vec<String>>,
+    lengths: Vec<(usize, i128)>,
+    sorted: BTreeSet<usize>,
+    contains: BTreeMap<usize, Vec<Value>>,
+    quants: Vec<(usize, QuantKind, ElementPred)>,
+    relations: Vec<(usize, usize)>,
 }
 
 fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
@@ -372,6 +409,11 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         flips: Vec::new(),
         rems: Vec::new(),
         strings: BTreeMap::new(),
+        lengths: Vec::new(),
+        sorted: BTreeSet::new(),
+        contains: BTreeMap::new(),
+        quants: Vec::new(),
+        relations: Vec::new(),
     };
     if let Some(precondition) = signature.precondition() {
         collect_expr(precondition, &mut collected);
@@ -430,6 +472,39 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
                 kind: *kind,
             },
         )),
+        Expr::LenCmp { param, op, value } => {
+            for flip in cmp_flips(*op, *value) {
+                collected.lengths.push((*param, flip));
+            }
+        }
+        Expr::LenEq { param, value } => {
+            collected.lengths.push((*param, *value));
+            if let Some(next) = value.checked_add(1) {
+                collected.lengths.push((*param, next));
+            }
+        }
+        Expr::Sorted(param) => {
+            collected.sorted.insert(*param);
+        }
+        Expr::Contains { param, key } => {
+            collected
+                .contains
+                .entry(*param)
+                .or_default()
+                .push(key.clone());
+        }
+        Expr::ContainsParam { slice, key } => collected.relations.push((*slice, *key)),
+        Expr::Quant { param, kind, pred } => {
+            let known = collected
+                .quants
+                .iter()
+                .any(|(index, seen_kind, seen_pred)| {
+                    *index == *param && seen_kind == kind && seen_pred == pred
+                });
+            if !known {
+                collected.quants.push((*param, *kind, pred.clone()));
+            }
+        }
         Expr::Lit(_) | Expr::Var(_) | Expr::Is(_, _) => {}
         Expr::Not(inner) => collect_expr(inner, collected),
         Expr::And(left, right) | Expr::Or(left, right) => {
@@ -450,24 +525,35 @@ fn cmp_flips(op: CmpOp, value: i128) -> Vec<i128> {
 fn build_axes(signature: &Signature, collected: &Collected) -> Result<Vec<Axis>, Limit> {
     let mut axes = Vec::new();
     for (index, ty) in signature.param_types().iter().enumerate() {
+        if signature.absorbed.contains(&index) {
+            continue;
+        }
         let name = signature.params().get(index).map_or("_", String::as_str);
-        axes.push(build_axis(index, name, ty, collected)?);
+        if matches!(ty, Ty::Slice { .. }) {
+            axes.extend(slice_axes(signature, index, name, collected)?);
+        } else {
+            axes.push(build_axis(index, name, ty, collected)?);
+        }
     }
     Ok(axes)
 }
 
 fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Result<Axis, Limit> {
     match ty {
-        Ty::Bool | Ty::Option(_) | Ty::Enum { .. } => Ok(discrete_axis(name, ty.values())),
+        Ty::Bool | Ty::Option(_) | Ty::Enum { .. } => Ok(discrete_axis(index, name, ty.values())),
         Ty::Str => Ok(string_axis(
+            index,
             name,
             collected.strings.get(&index).cloned().unwrap_or_default(),
         )),
         Ty::Int { .. } => build_int_axis(index, name, ty, collected),
+        Ty::Slice { .. } => Err(Limit::Extraction(
+            "slice arguments are lowered through projections".into(),
+        )),
     }
 }
 
-fn discrete_axis(name: &str, values: Vec<Value>) -> Axis {
+fn discrete_axis(index: usize, name: &str, values: Vec<Value>) -> Axis {
     let cells = values
         .into_iter()
         .map(|value| AxisCell {
@@ -477,17 +563,21 @@ fn discrete_axis(name: &str, values: Vec<Value>) -> Axis {
         })
         .collect();
     Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
         cells,
         rem_atoms: Vec::new(),
         span: None,
     }
 }
 
-fn string_axis(name: &str, mut literals: Vec<String>) -> Axis {
+fn string_axis(index: usize, name: &str, mut literals: Vec<String>) -> Axis {
     let mut seen = BTreeSet::new();
     literals.retain(|literal| seen.insert(literal.clone()));
     if literals.is_empty() {
         return Axis {
+            name: name.to_owned(),
+            source: AxisSource::Param(index),
             cells: vec![AxisCell {
                 label: format!("{name} (any)"),
                 representative: Value::Str(String::from("other")),
@@ -514,6 +604,8 @@ fn string_axis(name: &str, mut literals: Vec<String>) -> Axis {
         kind: AxisKind::StringOther { excluded: literals },
     });
     Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
         cells,
         rem_atoms: Vec::new(),
         span: None,
@@ -574,6 +666,8 @@ fn build_int_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> R
     let intervals = clip_intervals(&intervals_from_flips(&flips), span);
     let cells = int_cells(name, span, &intervals, &atoms, &classes)?;
     Ok(Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
         cells,
         rem_atoms: atoms,
         span: Some(span),
@@ -925,7 +1019,165 @@ fn gcd(mut left: i64, mut right: i64) -> i64 {
     left
 }
 
+fn slice_axes(
+    signature: &Signature,
+    index: usize,
+    name: &str,
+    collected: &Collected,
+) -> Result<Vec<Axis>, Limit> {
+    let mut axes = Vec::new();
+    if let Some(axis) = length_axis(index, name, collected)? {
+        axes.push(axis);
+    }
+    if collected.sorted.contains(&index) {
+        let label = format!("{name}.is_sorted()");
+        axes.push(bool_factor(
+            label.clone(),
+            AxisSource::Sorted(index),
+            &label,
+        ));
+    }
+    let mut keys = collected.contains.get(&index).cloned().unwrap_or_default();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        let label = format!("{name}.contains(&{})", key.render());
+        axes.push(bool_factor(
+            label.clone(),
+            AxisSource::Contains { param: index, key },
+            &label,
+        ));
+    }
+    for (param, kind, pred) in &collected.quants {
+        if *param == index {
+            axes.push(quant_axis(name, index, *kind, pred));
+        }
+    }
+    let mut relations: Vec<usize> = collected
+        .relations
+        .iter()
+        .filter(|(slice, _)| *slice == index)
+        .map(|(_, key)| *key)
+        .collect();
+    relations.sort_unstable();
+    relations.dedup();
+    for key in relations {
+        let key_name = signature.params().get(key).map_or("_", String::as_str);
+        let label = format!("{name}.contains(&{key_name})");
+        axes.push(bool_factor(
+            label.clone(),
+            AxisSource::Relation { slice: index, key },
+            &label,
+        ));
+    }
+    Ok(axes)
+}
+
+fn length_axis(index: usize, name: &str, collected: &Collected) -> Result<Option<Axis>, Limit> {
+    let mut flips: Vec<i128> = collected
+        .lengths
+        .iter()
+        .filter(|(param, _)| *param == index)
+        .map(|(_, flip)| *flip)
+        .collect();
+    if flips.is_empty() {
+        return Ok(None);
+    }
+    flips.sort_unstable();
+    flips.dedup();
+    let span = crate::ir::IntSpan {
+        min: 0,
+        max: None,
+        stated: false,
+    };
+    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let axis_name = format!("{name}.len()");
+    let cells = int_cells(&axis_name, span, &intervals, &[], &[])?;
+    Ok(Some(Axis {
+        name: axis_name,
+        source: AxisSource::Length(index),
+        cells,
+        rem_atoms: Vec::new(),
+        span: Some(span),
+    }))
+}
+
+fn bool_factor(name: String, source: AxisSource, positive: &str) -> Axis {
+    Axis {
+        name,
+        source,
+        cells: vec![
+            AxisCell {
+                label: format!("!{positive}"),
+                representative: Value::Bool(false),
+                kind: AxisKind::Discrete,
+            },
+            AxisCell {
+                label: positive.to_owned(),
+                representative: Value::Bool(true),
+                kind: AxisKind::Discrete,
+            },
+        ],
+        rem_atoms: Vec::new(),
+        span: None,
+    }
+}
+
+fn quant_axis(slice_name: &str, index: usize, kind: QuantKind, pred: &ElementPred) -> Axis {
+    let word = match kind {
+        QuantKind::All => "all",
+        QuantKind::Any => "any",
+    };
+    let name = format!(
+        "{slice_name}.iter().{word}(|x| {})",
+        render_element_pred(pred)
+    );
+    let (empty, positive, negative) = match kind {
+        QuantKind::All => (
+            format!("{name} is empty"),
+            format!("{name} holds for every element"),
+            format!("{name} fails for an element"),
+        ),
+        QuantKind::Any => (
+            format!("{name} is empty"),
+            format!("{name} holds for an element"),
+            format!("{name} fails for every element"),
+        ),
+    };
+    Axis {
+        name,
+        source: AxisSource::Quant {
+            param: index,
+            kind,
+            pred: pred.clone(),
+        },
+        cells: vec![
+            discrete_code(empty, QuantState::Empty),
+            discrete_code(positive, QuantState::Positive),
+            discrete_code(negative, QuantState::Negative),
+        ],
+        rem_atoms: Vec::new(),
+        span: None,
+    }
+}
+
+fn discrete_code(label: String, state: QuantState) -> AxisCell {
+    AxisCell {
+        label,
+        representative: Value::Int(state.code()),
+        kind: AxisKind::Discrete,
+    }
+}
+
 fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<ProductCell>, Limit> {
+    let sliced = signature
+        .param_types()
+        .iter()
+        .any(|ty| matches!(ty, Ty::Slice { .. }))
+        || !signature.absorbed.is_empty();
+    if sliced {
+        return project_product(signature, body, axes);
+    }
     let mut count: usize = 1;
     for axis in axes {
         count = count
@@ -970,6 +1222,320 @@ fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<Prod
         });
     }
     Ok(cells)
+}
+
+fn project_product(
+    signature: &Signature,
+    body: &Body,
+    axes: &[Axis],
+) -> Result<Vec<ProductCell>, Limit> {
+    let mut count: usize = 1;
+    for axis in axes {
+        count = count
+            .checked_mul(axis.cells.len())
+            .filter(|count| *count <= CELL_CAP)
+            .ok_or_else(|| {
+                Limit::Undetermined(format!(
+                    "the cell product exceeds {CELL_CAP}, so the cells were not built"
+                ))
+            })?;
+    }
+    let mut partials: Vec<Vec<usize>> = vec![Vec::new()];
+    for axis in axes {
+        let mut next = Vec::new();
+        for indices in &partials {
+            for index in 0..axis.cells.len() {
+                let mut indices = indices.clone();
+                indices.push(index);
+                next.push(indices);
+            }
+        }
+        partials = next;
+    }
+    let mut cells = Vec::new();
+    for axis_index in partials {
+        let Some(representative) = realize(signature, axes, &axis_index)? else {
+            continue;
+        };
+        if let Some(precondition) = signature.precondition()
+            && !eval(precondition, &representative)
+        {
+            continue;
+        }
+        let behavior = behavior_at(body, &representative, signature.params());
+        cells.push(ProductCell {
+            label: cell_labels(axes, &axis_index).join(", "),
+            representative,
+            axis_index,
+            behavior,
+        });
+    }
+    Ok(cells)
+}
+
+fn cell_labels(axes: &[Axis], axis_index: &[usize]) -> Vec<String> {
+    let mut labels = Vec::new();
+    for (position, index) in axis_index.iter().enumerate() {
+        let Some(label) = axes
+            .get(position)
+            .and_then(|axis| axis.cells.get(*index))
+            .map(|cell| cell.label.clone())
+        else {
+            continue;
+        };
+        labels.push(label);
+    }
+    labels
+}
+
+/// Builds the declared input vector for one product cell.
+///
+/// `Ok(None)` drops a cell that is empty for every length in its
+/// interval. An error means emptiness could not be decided.
+fn realize(
+    signature: &Signature,
+    axes: &[Axis],
+    axis_index: &[usize],
+) -> Result<Option<Vec<Value>>, Limit> {
+    let mut slots = vec![None; signature.arity()];
+    for (position, chosen) in axis_index.iter().enumerate() {
+        let Some(factor) = axes.get(position) else {
+            continue;
+        };
+        let Some(cell) = factor.cells.get(*chosen) else {
+            continue;
+        };
+        if let AxisSource::Param(param) = factor.source {
+            if let Some(slot) = slots.get_mut(param) {
+                *slot = Some(cell.representative.clone());
+            }
+        }
+    }
+    for (param, ty) in signature.param_types().iter().enumerate() {
+        let Ty::Slice { elem } = ty else {
+            continue;
+        };
+        let mut projection = projection_of(axes, axis_index, param);
+        apply_relations(
+            signature,
+            axes,
+            axis_index,
+            param,
+            &mut slots,
+            &mut projection,
+        )?;
+        let witness = slice::witness_slice(elem, &projection).map_err(Limit::Undetermined)?;
+        let Some(mut elements) = witness else {
+            return Ok(None);
+        };
+        polish_relation_miss(elem, &projection, &mut elements);
+        if let Some(slot) = slots.get_mut(param) {
+            *slot = Some(Value::Slice(elements));
+        }
+    }
+    let mut inputs = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let Some(value) = slot else {
+            return Err(Limit::Undetermined(
+                "emptiness did not close for a slice cell".into(),
+            ));
+        };
+        inputs.push(value);
+    }
+    Ok(Some(inputs))
+}
+
+fn projection_of(axes: &[Axis], axis_index: &[usize], param: usize) -> SliceProjection {
+    let mut projection = SliceProjection::unconstrained();
+    for (position, chosen) in axis_index.iter().enumerate() {
+        let Some(factor) = axes.get(position) else {
+            continue;
+        };
+        let Some(cell) = factor.cells.get(*chosen) else {
+            continue;
+        };
+        match &factor.source {
+            AxisSource::Length(source) if *source == param => {
+                if let AxisKind::Integer { interval, .. } = &cell.kind {
+                    projection.length = Some(LenRange {
+                        lo: interval.lo.unwrap_or(0).max(0),
+                        hi: interval.hi,
+                    });
+                }
+            }
+            AxisSource::Sorted(source) if *source == param => {
+                projection.sorted = Some(matches!(cell.representative, Value::Bool(true)));
+            }
+            AxisSource::Contains { param: source, key } if *source == param => {
+                record_contains(&mut projection, key, contains_holds(cell));
+            }
+            AxisSource::Quant {
+                param: source,
+                kind,
+                pred,
+            } if *source == param => {
+                if let Value::Int(code) = &cell.representative
+                    && let Some(state) = QuantState::from_code(*code)
+                {
+                    projection.quant = Some(QuantNeed {
+                        kind: *kind,
+                        pred: pred.clone(),
+                        state,
+                    });
+                }
+            }
+            AxisSource::Param(_)
+            | AxisSource::Length(_)
+            | AxisSource::Sorted(_)
+            | AxisSource::Contains { .. }
+            | AxisSource::Quant { .. }
+            | AxisSource::Relation { .. } => {}
+        }
+    }
+    projection
+}
+
+fn contains_holds(cell: &AxisCell) -> bool {
+    matches!(cell.representative, Value::Bool(true))
+}
+
+fn record_contains(projection: &mut SliceProjection, key: &Value, holds: bool) {
+    let bucket = if holds {
+        &mut projection.contains_true
+    } else {
+        &mut projection.contains_false
+    };
+    if !bucket.contains(key) {
+        bucket.push(key.clone());
+    }
+}
+
+fn apply_relations(
+    signature: &Signature,
+    axes: &[Axis],
+    axis_index: &[usize],
+    param: usize,
+    slots: &mut [Option<Value>],
+    projection: &mut SliceProjection,
+) -> Result<(), Limit> {
+    for (position, chosen) in axis_index.iter().enumerate() {
+        let Some(factor) = axes.get(position) else {
+            continue;
+        };
+        let AxisSource::Relation { slice, key } = factor.source else {
+            continue;
+        };
+        if slice != param {
+            continue;
+        }
+        let Some(cell) = factor.cells.get(*chosen) else {
+            continue;
+        };
+        let Some(key_ty) = signature.param_types().get(key) else {
+            return Err(Limit::Undetermined(
+                "emptiness did not close for a slice cell".into(),
+            ));
+        };
+        let hit = contains_holds(cell);
+        let Some(key_value) = relation_key_value(key_ty, hit) else {
+            return Err(Limit::Undetermined(
+                "emptiness did not close for a slice cell".into(),
+            ));
+        };
+        if let Some(slot) = slots.get_mut(key) {
+            *slot = Some(key_value.clone());
+        }
+        record_contains(projection, &key_value, hit);
+        if !hit && canonical_miss(projection) {
+            projection.length = Some(LenRange { lo: 1, hi: Some(1) });
+        }
+    }
+    Ok(())
+}
+
+/// A relation miss with no other element constraint. The witness is
+/// one element that is not the key, so both sides of `contains` are
+/// a slice a reader can see.
+fn canonical_miss(projection: &SliceProjection) -> bool {
+    projection.sorted.is_none()
+        && projection.quant.is_none()
+        && projection.contains_true.is_empty()
+        && projection.contains_false.len() == 1
+        && projection.length.is_none()
+}
+
+fn relation_key_value(ty: &Ty, hit: bool) -> Option<Value> {
+    match ty {
+        Ty::Bool => Some(Value::Bool(true)),
+        Ty::Int { name, .. } => {
+            let limits = crate::ir::integer_type_bounds(name)?;
+            let hit_key = if limits.contains(1) { 1 } else { limits.min };
+            if hit {
+                return Some(Value::Int(hit_key));
+            }
+            let miss = if hit_key != 2 && limits.contains(2) {
+                2
+            } else {
+                hit_key
+                    .checked_add(1)
+                    .filter(|value| limits.contains(*value))?
+            };
+            Some(Value::Int(miss))
+        }
+        Ty::Option(_) | Ty::Enum { .. } | Ty::Str | Ty::Slice { .. } => None,
+    }
+}
+
+fn polish_relation_miss(elem: &Ty, projection: &SliceProjection, elements: &mut [Value]) {
+    let canonical = projection.sorted.is_none()
+        && projection.quant.is_none()
+        && projection.contains_true.is_empty()
+        && projection.contains_false.len() == 1
+        && projection.length == Some(LenRange { lo: 1, hi: Some(1) });
+    if !canonical || elements.len() != 1 {
+        return;
+    }
+    let Some(key) = projection.contains_false.first() else {
+        return;
+    };
+    let Some(preferred) = preferred_miss_fill(elem, key) else {
+        return;
+    };
+    let Some(slot) = elements.first_mut() else {
+        return;
+    };
+    if slot != key && *slot == zero_fill(elem) {
+        *slot = preferred;
+    }
+}
+
+fn preferred_miss_fill(elem: &Ty, key: &Value) -> Option<Value> {
+    match (elem, key) {
+        (Ty::Bool, Value::Bool(true)) => Some(Value::Bool(false)),
+        (Ty::Bool, Value::Bool(false)) => Some(Value::Bool(true)),
+        (Ty::Int { name, .. }, Value::Int(key_value)) => {
+            let limits = crate::ir::integer_type_bounds(name)?;
+            for candidate in [1_i128, 0, limits.min] {
+                if candidate != *key_value && limits.contains(candidate) {
+                    return Some(Value::Int(candidate));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn zero_fill(elem: &Ty) -> Value {
+    match elem {
+        Ty::Bool => Value::Bool(false),
+        Ty::Int { name, .. } => {
+            let fill = crate::ir::integer_type_bounds(name)
+                .map_or(0, |limits| if limits.contains(0) { 0 } else { limits.min });
+            Value::Int(fill)
+        }
+        Ty::Option(_) | Ty::Enum { .. } | Ty::Str | Ty::Slice { .. } => Value::Int(0),
+    }
 }
 
 fn behavior_at(body: &Body, inputs: &[Value], params: &[String]) -> Behavior {
@@ -1139,17 +1705,12 @@ fn fixed_decomposition(
     }
 }
 
-fn decomposition_axes(signature: &Signature, model: &Model) -> Vec<DecompositionAxis> {
+fn decomposition_axes(_signature: &Signature, model: &Model) -> Vec<DecompositionAxis> {
     model
         .axes
         .iter()
-        .enumerate()
-        .map(|(index, axis)| DecompositionAxis {
-            parameter: signature
-                .params()
-                .get(index)
-                .map_or("_", String::as_str)
-                .to_owned(),
+        .map(|axis| DecompositionAxis {
+            parameter: axis.name.clone(),
             segments: axis
                 .cells
                 .iter()
@@ -1220,19 +1781,81 @@ fn locate(model: &Model, inputs: &[Value]) -> Option<usize> {
         cell.axis_index
             .iter()
             .enumerate()
-            .all(|(param, axis_index)| {
-                let Some(axis) = model.axes.get(param) else {
+            .all(|(position, axis_index)| {
+                let Some(axis) = model.axes.get(position) else {
                     return false;
                 };
                 let Some(axis_cell) = axis.cells.get(*axis_index) else {
                     return false;
                 };
-                let Some(value) = inputs.get(param) else {
+                let Some(value) = project_value(axis, inputs) else {
                     return false;
                 };
-                axis_contains(axis, axis_cell, value)
+                axis_contains(axis, axis_cell, &value)
             })
     })
+}
+
+fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
+    match &axis.source {
+        AxisSource::Param(index) => inputs.get(*index).cloned(),
+        AxisSource::Length(index) => {
+            let Value::Slice(elements) = inputs.get(*index)? else {
+                return None;
+            };
+            Some(Value::Int(i128::try_from(elements.len()).ok()?))
+        }
+        AxisSource::Sorted(index) => {
+            let Value::Slice(elements) = inputs.get(*index)? else {
+                return None;
+            };
+            Some(Value::Bool(slice::is_sorted(elements)))
+        }
+        AxisSource::Contains { param, key } => {
+            let Value::Slice(elements) = inputs.get(*param)? else {
+                return None;
+            };
+            Some(Value::Bool(elements.contains(key)))
+        }
+        AxisSource::Relation { slice, key } => {
+            let Value::Slice(elements) = inputs.get(*slice)? else {
+                return None;
+            };
+            let key_value = inputs.get(*key)?;
+            Some(Value::Bool(elements.contains(key_value)))
+        }
+        AxisSource::Quant { param, kind, pred } => {
+            let Value::Slice(elements) = inputs.get(*param)? else {
+                return None;
+            };
+            Some(Value::Int(slice::quant_code(elements, *kind, pred)))
+        }
+    }
+}
+
+fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
+    match &axis.source {
+        AxisSource::Param(index) => match inputs.get(*index)? {
+            Value::Int(value) => Some(*value),
+            Value::Bool(_)
+            | Value::Option(_)
+            | Value::Variant(_)
+            | Value::Str(_)
+            | Value::Slice(_) => None,
+        },
+        AxisSource::Length(index) => match inputs.get(*index)? {
+            Value::Slice(elements) => i128::try_from(elements.len()).ok(),
+            Value::Bool(_)
+            | Value::Option(_)
+            | Value::Variant(_)
+            | Value::Int(_)
+            | Value::Str(_) => None,
+        },
+        AxisSource::Sorted(_)
+        | AxisSource::Contains { .. }
+        | AxisSource::Quant { .. }
+        | AxisSource::Relation { .. } => None,
+    }
 }
 
 fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
@@ -1386,12 +2009,25 @@ fn type_check(model: &Model, cells: &[DecompositionCell], feasibility_violated: 
     }
 }
 
+/// Where a suggested age is written into a call.
+enum SuggestWrite {
+    /// Replace the integer in this declared slot.
+    IntSlot(usize),
+    /// Rebuild the slice at this declared slot for an exact length.
+    ///
+    /// `base` is the cell's other projections, with the length left open.
+    Length { param: usize, base: SliceProjection },
+    /// Replace the slice with a one-element slice holding the age.
+    Element { param: usize },
+}
+
 struct Boundary {
-    parameter: usize,
+    name: String,
     pivot: i128,
     lo: i128,
     hi: i128,
     template: Vec<Value>,
+    write: SuggestWrite,
 }
 
 fn coordinate_check(
@@ -1400,7 +2036,10 @@ fn coordinate_check(
     located: &[(usize, &TestCase)],
     feasibility_violated: bool,
 ) -> RawCheck {
-    let found = boundaries(model, located);
+    let found = match with_element_boundaries(signature, model, located) {
+        Ok(found) => found,
+        Err(limit) => return RawCheck::unknown(limit.tag(), limit.detail()),
+    };
     if feasibility_violated && found.is_empty() {
         return RawCheck::unknown(
             ReasonTag::Undetermined,
@@ -1408,7 +2047,7 @@ fn coordinate_check(
         );
     }
     let mut check = render_boundaries(signature, &found);
-    check.undetermined = undetermined_parameters(signature, &found);
+    check.undetermined = undetermined_parameters(&found);
     check
 }
 
@@ -1419,7 +2058,10 @@ fn partition_check(
     cells: &[DecompositionCell],
     feasibility_violated: bool,
 ) -> RawCheck {
-    let boundaries = boundaries(model, located);
+    let boundaries = match with_element_boundaries(signature, model, located) {
+        Ok(found) => found,
+        Err(limit) => return RawCheck::unknown(limit.tag(), limit.detail()),
+    };
     let mut lines = Vec::new();
     if !feasibility_violated {
         lines.extend(unwitnessed_lines(model, cells));
@@ -1448,25 +2090,16 @@ fn partition_check(
 fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck {
     let mut lines = Vec::new();
     for boundary in boundaries {
-        let name = signature
-            .params()
-            .get(boundary.parameter)
-            .map_or("_", String::as_str);
         lines.push(format!(
-            "Boundary at {} on {name}: {}.",
+            "Boundary at {} on {}: {}.",
             boundary.pivot,
+            boundary.name,
             point_phrase(boundary.lo, boundary.hi)
         ));
         let suggestions = suggest_ages(boundary.lo, boundary.hi, boundary.pivot);
         let rendered = suggestions
             .iter()
-            .map(|age| {
-                let mut inputs = boundary.template.clone();
-                if let Some(Value::Int(slot)) = inputs.get_mut(boundary.parameter) {
-                    *slot = *age;
-                }
-                call_text(signature, &inputs)
-            })
+            .filter_map(|age| suggestion_text(signature, boundary, *age))
             .collect::<Vec<_>>()
             .join(", ");
         if rendered.is_empty() {
@@ -1486,34 +2119,78 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
     }
 }
 
-/// The same inclusive ends `point_phrase` describes, grouped by parameter.
-fn undetermined_parameters(
+fn suggestion_text(signature: &Signature, boundary: &Boundary, age: i128) -> Option<String> {
+    match &boundary.write {
+        SuggestWrite::IntSlot(index) => {
+            let mut inputs = boundary.template.clone();
+            if let Some(Value::Int(slot)) = inputs.get_mut(*index) {
+                *slot = age;
+            }
+            Some(call_text(signature, &inputs))
+        }
+        SuggestWrite::Length { param, base } => {
+            let elements = length_suggestion(signature, *param, base, age)?;
+            let mut inputs = boundary.template.clone();
+            let slot = inputs.get_mut(*param)?;
+            *slot = Value::Slice(elements);
+            Some(call_text(signature, &inputs))
+        }
+        SuggestWrite::Element { param } => {
+            let mut inputs = boundary.template.clone();
+            let slot = inputs.get_mut(*param)?;
+            *slot = Value::Slice(vec![Value::Int(age)]);
+            Some(call_text(signature, &inputs))
+        }
+    }
+}
+
+fn length_suggestion(
     signature: &Signature,
-    boundaries: &[Boundary],
-) -> Vec<UndeterminedParameter> {
+    param: usize,
+    base: &SliceProjection,
+    age: i128,
+) -> Option<Vec<Value>> {
+    let Ty::Slice { elem } = signature.param_types().get(param)? else {
+        return None;
+    };
+    let len = usize::try_from(age).ok()?;
+    if base.elements_free() {
+        slice::length_fill(elem, len)
+    } else {
+        slice::witness_at_len(elem, base, len)
+    }
+}
+
+/// The same inclusive ends `point_phrase` describes, grouped by parameter.
+fn undetermined_parameters(boundaries: &[Boundary]) -> Vec<UndeterminedParameter> {
     let mut spans: Vec<UndeterminedParameter> = Vec::new();
     for boundary in boundaries {
-        let parameter = signature
-            .params()
-            .get(boundary.parameter)
-            .map_or("_", String::as_str)
-            .to_owned();
         let range = UndeterminedRange {
             from: Some(boundary.lo),
             to: Some(boundary.hi),
         };
         if let Some(last) = spans.last_mut()
-            && last.parameter == parameter
+            && last.parameter == boundary.name
         {
             last.ranges.push(range);
         } else {
             spans.push(UndeterminedParameter {
-                parameter,
+                parameter: boundary.name.clone(),
                 ranges: vec![range],
             });
         }
     }
     spans
+}
+
+fn with_element_boundaries(
+    signature: &Signature,
+    model: &Model,
+    located: &[(usize, &TestCase)],
+) -> Result<Vec<Boundary>, Limit> {
+    let mut found = boundaries(model, located);
+    found.extend(element_boundaries(signature, model, located)?);
+    Ok(found)
 }
 
 fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
@@ -1524,7 +2201,7 @@ fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
             .iter()
             .filter_map(|cell| match &cell.kind {
                 AxisKind::Integer { order_index, .. } => Some(*order_index),
-                _ => None,
+                AxisKind::Discrete | AxisKind::StringOther { .. } => None,
             })
             .max();
         let Some(max_order) = max_order else {
@@ -1564,10 +2241,10 @@ fn one_boundary(
             {
                 continue;
             }
-            let Some(last_left) = extreme(located, left_at, param, true) else {
+            let Some(last_left) = extreme(model, located, left_at, param, true) else {
                 continue;
             };
-            let Some(first_right) = extreme(located, right_at, param, false) else {
+            let Some(first_right) = extreme(model, located, right_at, param, false) else {
                 continue;
             };
             let Some(lo) = last_left.checked_add(1) else {
@@ -1600,13 +2277,69 @@ fn one_boundary(
         return None;
     }
     let pivot = pivot?;
+    let template = template?;
+    let axis = model.axes.get(param)?;
+    let write = suggest_write(model, axis, &template)?;
     Some(Boundary {
-        parameter: param,
+        name: axis.name.clone(),
         pivot,
         lo,
         hi,
-        template: template?,
+        template,
+        write,
     })
+}
+
+fn suggest_write(model: &Model, axis: &Axis, template: &[Value]) -> Option<SuggestWrite> {
+    match &axis.source {
+        AxisSource::Param(index) => Some(SuggestWrite::IntSlot(*index)),
+        AxisSource::Length(param) => {
+            let base = locate(model, template)
+                .and_then(|cell_at| model.cells.get(cell_at))
+                .map_or_else(SliceProjection::unconstrained, |cell| {
+                    let mut base =
+                        projection_with_relations(model, &cell.axis_index, *param, template);
+                    base.length = None;
+                    base
+                });
+            Some(SuggestWrite::Length {
+                param: *param,
+                base,
+            })
+        }
+        AxisSource::Sorted(_)
+        | AxisSource::Contains { .. }
+        | AxisSource::Quant { .. }
+        | AxisSource::Relation { .. } => None,
+    }
+}
+
+fn projection_with_relations(
+    model: &Model,
+    axis_index: &[usize],
+    param: usize,
+    inputs: &[Value],
+) -> SliceProjection {
+    let mut projection = projection_of(&model.axes, axis_index, param);
+    for (position, index) in axis_index.iter().enumerate() {
+        let Some(axis) = model.axes.get(position) else {
+            continue;
+        };
+        let AxisSource::Relation { slice, key } = axis.source else {
+            continue;
+        };
+        if slice != param {
+            continue;
+        }
+        let Some(cell) = axis.cells.get(*index) else {
+            continue;
+        };
+        let Some(key_value) = inputs.get(key) else {
+            continue;
+        };
+        record_contains(&mut projection, key_value, contains_holds(cell));
+    }
+    projection
 }
 
 fn cell_is_clean(index: usize, behavior: &Behavior, located: &[(usize, &TestCase)]) -> bool {
@@ -1684,26 +2417,220 @@ fn right_bound(model: &Model, cell: &ProductCell, param: usize) -> Option<i128> 
 }
 
 fn extreme(
+    model: &Model,
     located: &[(usize, &TestCase)],
     cell: usize,
     param: usize,
     maximum: bool,
 ) -> Option<i128> {
+    let axis = model.axes.get(param)?;
     let mut best: Option<i128> = None;
     for (index, test) in located {
         if *index != cell {
             continue;
         }
-        let Value::Int(value) = test.inputs.get(param)? else {
+        let Some(value) = coordinate_of(axis, &test.inputs) else {
             continue;
         };
         best = Some(match best {
-            None => *value,
-            Some(previous) if maximum => previous.max(*value),
-            Some(previous) => previous.min(*value),
+            None => value,
+            Some(previous) if maximum => previous.max(value),
+            Some(previous) => previous.min(value),
         });
     }
     best
+}
+
+fn element_boundaries(
+    signature: &Signature,
+    model: &Model,
+    located: &[(usize, &TestCase)],
+) -> Result<Vec<Boundary>, Limit> {
+    let mut found = Vec::new();
+    for axis in &model.axes {
+        let AxisSource::Quant { param, kind, pred } = &axis.source else {
+            continue;
+        };
+        let Some(Ty::Slice { elem }) = signature.param_types().get(*param) else {
+            continue;
+        };
+        let Ty::Int { name, .. } = elem.as_ref() else {
+            continue;
+        };
+        let flips = slice::pred_flips(pred);
+        if flips.is_empty() {
+            continue;
+        }
+        let limits = crate::ir::integer_type_bounds(name)
+            .ok_or_else(|| Limit::Undetermined("the element boundary did not close".into()))?;
+        let span = crate::ir::IntSpan {
+            min: limits.min,
+            max: limits.max,
+            stated: false,
+        };
+        let atoms: Vec<RemAtom> = slice::pred_rems(pred)
+            .into_iter()
+            .map(|(modulus, residue, kind)| RemAtom {
+                modulus,
+                residue,
+                kind,
+            })
+            .collect();
+        let classes = if atoms.is_empty() {
+            Vec::new()
+        } else {
+            rem_classes(&atoms)?
+        };
+        let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+        let axis_name = format!("x in {}", axis.name);
+        let cells = int_cells(&axis_name, span, &intervals, &atoms, &classes)?;
+        let synthetic = synthetic_element_model(axis_name, cells, atoms, span, pred);
+        let samples = element_samples(located, *param, *kind, pred);
+        let tests = synthetic_tests(&synthetic, pred, &samples)?;
+        let placed = place_tests(&synthetic, &tests);
+        let located_samples = located_tests(&tests, &placed);
+        let template = element_template(model, located, *param);
+        for mut boundary in boundaries(&synthetic, &located_samples) {
+            boundary.write = SuggestWrite::Element { param: *param };
+            boundary.template.clone_from(&template);
+            found.push(boundary);
+        }
+    }
+    Ok(found)
+}
+
+fn synthetic_element_model(
+    name: String,
+    cells: Vec<AxisCell>,
+    atoms: Vec<RemAtom>,
+    span: crate::ir::IntSpan,
+    pred: &ElementPred,
+) -> Model {
+    let axis = Axis {
+        name,
+        source: AxisSource::Param(0),
+        cells,
+        rem_atoms: atoms,
+        span: Some(span),
+    };
+    let product_cells = axis
+        .cells
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cell)| {
+            let Value::Int(representative) = &cell.representative else {
+                return None;
+            };
+            let holds = slice::pred_holds(pred, &Value::Int(*representative));
+            Some(ProductCell {
+                label: cell.label.clone(),
+                representative: vec![Value::Int(*representative)],
+                axis_index: vec![index],
+                behavior: Behavior::Constant(Value::Bool(holds)),
+            })
+        })
+        .collect();
+    Model {
+        axes: vec![axis],
+        cells: product_cells,
+    }
+}
+
+fn element_samples(
+    located: &[(usize, &TestCase)],
+    param: usize,
+    kind: QuantKind,
+    pred: &ElementPred,
+) -> Vec<i128> {
+    let mut samples = Vec::new();
+    for (_, test) in located {
+        let Some(returned) = observed_bool(test) else {
+            continue;
+        };
+        let Some(Value::Slice(elements)) = test.inputs.get(param) else {
+            continue;
+        };
+        if elements.is_empty() {
+            continue;
+        }
+        for element in elements {
+            let Value::Int(value) = element else {
+                continue;
+            };
+            let holds = slice::pred_holds(pred, element);
+            let keep = match (kind, returned) {
+                (QuantKind::All | QuantKind::Any, true) => holds,
+                (QuantKind::All | QuantKind::Any, false) => !holds,
+            };
+            if keep {
+                samples.push(*value);
+            }
+        }
+    }
+    samples
+}
+
+fn observed_bool(test: &TestCase) -> Option<bool> {
+    let Value::Bool(value) = test.expected else {
+        return None;
+    };
+    Some(if test.negative { !value } else { value })
+}
+
+fn synthetic_tests(
+    model: &Model,
+    pred: &ElementPred,
+    samples: &[i128],
+) -> Result<Vec<TestCase>, Limit> {
+    let mut tests = Vec::new();
+    for sample in samples {
+        let inputs = vec![Value::Int(*sample)];
+        let Some(at) = locate(model, &inputs) else {
+            return Err(Limit::Undetermined(
+                "the element boundary did not close".into(),
+            ));
+        };
+        let Some(cell) = model.cells.get(at) else {
+            return Err(Limit::Undetermined(
+                "the element boundary did not close".into(),
+            ));
+        };
+        let Some(Value::Int(representative)) = cell.representative.first() else {
+            return Err(Limit::Undetermined(
+                "the element boundary did not close".into(),
+            ));
+        };
+        if slice::pred_holds(pred, &Value::Int(*sample))
+            != slice::pred_holds(pred, &Value::Int(*representative))
+        {
+            return Err(Limit::Undetermined(
+                "the element boundary did not close".into(),
+            ));
+        }
+        tests.push(TestCase {
+            inputs,
+            expected: Value::Bool(slice::pred_holds(pred, &Value::Int(*sample))),
+            negative: false,
+        });
+    }
+    Ok(tests)
+}
+
+fn element_template(model: &Model, located: &[(usize, &TestCase)], param: usize) -> Vec<Value> {
+    for (_, test) in located {
+        if test
+            .inputs
+            .get(param)
+            .is_some_and(|value| matches!(value, Value::Slice(_)))
+        {
+            return test.inputs.clone();
+        }
+    }
+    model
+        .cells
+        .first()
+        .map(|cell| cell.representative.clone())
+        .unwrap_or_default()
 }
 
 fn point_phrase(lo: i128, hi: i128) -> String {

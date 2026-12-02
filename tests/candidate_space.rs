@@ -179,9 +179,18 @@ fn interval_space_reaches_the_closed_range() {
 fn representatives_never_become_predicate_constants() {
     fn constants(expr: &Expr, found: &mut Vec<i128>) {
         match expr {
-            Expr::Is(_, Value::Int(value)) | Expr::Cmp(_, _, value) => found.push(*value),
             Expr::Rem { residue, .. } => found.push(i128::from(*residue)),
-            Expr::Is(_, _) | Expr::Lit(_) | Expr::Var(_) => {}
+            Expr::Is(_, Value::Int(value))
+            | Expr::Cmp(_, _, value)
+            | Expr::LenCmp { value, .. }
+            | Expr::LenEq { value, .. } => found.push(*value),
+            Expr::Is(_, _)
+            | Expr::Lit(_)
+            | Expr::Var(_)
+            | Expr::Sorted(_)
+            | Expr::Contains { .. }
+            | Expr::ContainsParam { .. }
+            | Expr::Quant { .. } => {}
             Expr::Not(child) => constants(child, found),
             Expr::And(left, right) | Expr::Or(left, right) => {
                 constants(left, found);

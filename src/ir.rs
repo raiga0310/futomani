@@ -11,7 +11,9 @@ use serde::Serialize;
 /// struct, a tuple, and a fixed-length array are expanded into those
 /// types, one per field path, before the signature exists; `Ty` has
 /// no struct, tuple, or array variant. A shared reference `&T` is
-/// peeled to `T` first (`&str` stays the string axis). The return
+/// peeled to `T` first (`&str` stays the string axis). A shared slice
+/// `&[T]` stays one parameter: the checks range over the projections
+/// the body reads, and `T` is `bool` or an integer. The return
 /// type may be `bool`, `Option<bool>`, a declared enum, or an integer
 /// type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,15 @@ pub enum Ty {
     /// predicate. The domain is not enumerated: candidate checks
     /// treat it as larger than their row cap.
     Str,
+    /// A shared slice `&[T]` of `bool` or an integer element.
+    ///
+    /// The slice itself is not enumerated. Candidate checks treat it
+    /// as larger than their row cap. Cell decomposition uses the
+    /// projections the body actually reads.
+    Slice {
+        /// Element type. `bool` or an integer.
+        elem: Box<Ty>,
+    },
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
@@ -321,7 +332,8 @@ impl Ty {
     pub fn same_type(&self, other: &Ty) -> bool {
         match (self, other) {
             (Ty::Bool, Ty::Bool) | (Ty::Str, Ty::Str) => true,
-            (Ty::Option(left), Ty::Option(right)) => left.same_type(right),
+            (Ty::Option(left), Ty::Option(right))
+            | (Ty::Slice { elem: left }, Ty::Slice { elem: right }) => left.same_type(right),
             (Ty::Enum { name: left, .. }, Ty::Enum { name: right, .. })
             | (Ty::Int { name: left, .. }, Ty::Int { name: right, .. }) => left == right,
             _ => false,
@@ -336,6 +348,7 @@ impl Ty {
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
             Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
             Self::Str => "&str".to_owned(),
+            Self::Slice { elem } => format!("&[{}]", elem.rust_source()),
         }
     }
 
@@ -349,10 +362,10 @@ impl Ty {
             Self::Option(inner) => inner.domain_len().saturating_add(1),
             Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
             Self::Int { domain, .. } => u64::try_from(domain.rows().len()).unwrap_or(u64::MAX),
-            // Strings are not row-enumerated. `u64::MAX` makes the
-            // candidate product exceed the row cap before any value
-            // list is built.
-            Self::Str => u64::MAX,
+            // Strings and slices are not row-enumerated. `u64::MAX`
+            // makes the candidate product exceed the row cap before
+            // any value list is built.
+            Self::Str | Self::Slice { .. } => u64::MAX,
         }
     }
 
@@ -384,7 +397,7 @@ impl Ty {
                 .map(|variant| Value::Variant(format!("{name}::{variant}")))
                 .collect(),
             Self::Int { domain, .. } => domain.rows().iter().copied().map(Value::Int).collect(),
-            Self::Str => Vec::new(),
+            Self::Str | Self::Slice { .. } => Vec::new(),
         }
     }
 
@@ -416,6 +429,9 @@ impl Ty {
                 .iter()
                 .any(|variant| *path == format!("{name}::{variant}")),
             (Self::Int { domain, .. }, Value::Int(value)) => domain.contains(*value),
+            (Self::Slice { elem }, Value::Slice(elements)) => {
+                elements.iter().all(|element| elem_in_limits(elem, element))
+            }
             _ => false,
         }
     }
@@ -434,11 +450,15 @@ impl Ty {
 
     /// Whether parameters of this type take part in the candidate
     /// grammar through `==` / `!=` point predicates against their
-    /// values. Boolean parameters are leaves of the grammar instead,
-    /// so they are the one form without point predicates.
+    /// values. Boolean parameters are leaves of the grammar instead.
+    /// Slices are not point-predicate parameters: their observations
+    /// are projections, and the slice is not enumerated.
     #[must_use]
     pub fn supports_point_predicates(&self) -> bool {
-        !self.is_bool()
+        matches!(
+            self,
+            Self::Option(_) | Self::Enum { .. } | Self::Int { .. } | Self::Str
+        )
     }
 
     /// The constants a valued candidate may use for this return
@@ -449,7 +469,7 @@ impl Ty {
     #[must_use]
     pub fn enumerated_constants(&self) -> Option<Vec<Value>> {
         match self {
-            Self::Int { .. } | Self::Str => None,
+            Self::Int { .. } | Self::Str | Self::Slice { .. } => None,
             _ => Some(self.values()),
         }
     }
@@ -524,6 +544,19 @@ impl Ty {
     }
 }
 
+/// Whether `value` is an element of `elem` over the element's full
+/// carrier, not over an inferred row set. Test slices carry elements
+/// the body never compared against, and those still belong to the type.
+fn elem_in_limits(elem: &Ty, value: &Value) -> bool {
+    match (elem, value) {
+        (Ty::Bool, Value::Bool(_)) => true,
+        (Ty::Int { name, .. }, Value::Int(value)) => {
+            integer_type_bounds(name).is_some_and(|limits| limits.contains(*value))
+        }
+        _ => false,
+    }
+}
+
 /// Writes `value` as a JSON number when it fits in `i64`, and as a
 /// decimal string otherwise. `None` stays JSON null.
 pub(crate) fn serialize_int<S: serde::Serializer>(
@@ -590,6 +623,8 @@ pub enum Value {
     Int(i128),
     /// A string argument.
     Str(String),
+    /// A slice argument, elements in source order.
+    Slice(Vec<Value>),
 }
 
 impl Value {
@@ -603,8 +638,34 @@ impl Value {
             Self::Variant(path) => path.clone(),
             Self::Int(value) => value.to_string(),
             Self::Str(value) => format!("{value:?}"),
+            Self::Slice(elements) => render_slice(elements),
         }
     }
+}
+
+/// Renders a slice the way a test writes it. A repeated element of
+/// length at least two uses `[value; n]`.
+fn render_slice(elements: &[Value]) -> String {
+    if elements.is_empty() {
+        return "&[]".to_owned();
+    }
+    let repeated = elements.len() >= 2
+        && elements
+            .iter()
+            .skip(1)
+            .all(|element| elements.first().is_some_and(|first| first == element));
+    if repeated {
+        let Some(first) = elements.first() else {
+            return "&[]".to_owned();
+        };
+        return format!("&[{}; {}]", first.render(), elements.len());
+    }
+    let inner = elements
+        .iter()
+        .map(Value::render)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("&[{inner}]")
 }
 
 impl Serialize for Value {
@@ -615,7 +676,9 @@ impl Serialize for Value {
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::Int(value) => serialize_int(value, serializer),
             Self::Str(value) => serializer.serialize_str(value),
-            Self::Option(_) | Self::Variant(_) => serializer.serialize_str(&self.render()),
+            Self::Option(_) | Self::Variant(_) | Self::Slice(_) => {
+                serializer.serialize_str(&self.render())
+            }
         }
     }
 }
@@ -648,8 +711,11 @@ pub(crate) enum ArgShape {
     /// A shared reference peeled before analysis.
     ///
     /// The inner shape is the referent. `&str` is a [`Self::Leaf`],
-    /// not a reference wrapper.
+    /// not a reference wrapper. `&[T]` is [`Self::Slice`], not a
+    /// reference wrapped around a slice.
     Ref(Box<ArgShape>),
+    /// A shared slice. One declared argument and one analysis value.
+    Slice,
 }
 
 impl ArgShape {
@@ -660,7 +726,7 @@ impl ArgShape {
     /// rebuilt.
     pub(crate) fn contains_struct(&self) -> bool {
         match self {
-            Self::Leaf => false,
+            Self::Leaf | Self::Slice => false,
             Self::Struct { .. } => true,
             Self::Tuple(elements) | Self::Array(elements) => {
                 elements.iter().any(Self::contains_struct)
@@ -687,6 +753,11 @@ pub struct Signature {
     pub(crate) source_header: Option<String>,
     /// Declared argument shapes. Empty when nothing was expanded.
     pub(crate) arg_shapes: Vec<ArgShape>,
+    /// Parameters absorbed into a whole-input relation (`xs.contains(&key)`).
+    ///
+    /// Each index is omitted from the axis list. The relation axis
+    /// covers that parameter together with the slice.
+    pub(crate) absorbed: Vec<usize>,
 }
 
 impl Signature {
@@ -800,6 +871,97 @@ pub enum Expr {
         /// Which remainder the source wrote.
         kind: RemKind,
     },
+    /// `xs.len()` compared with an integer literal.
+    LenCmp {
+        /// Slice parameter index.
+        param: usize,
+        /// Comparison operator.
+        op: CmpOp,
+        /// Literal length.
+        value: i128,
+    },
+    /// `xs.len() == literal`. `xs.is_empty()` is equality with zero.
+    LenEq {
+        /// Slice parameter index.
+        param: usize,
+        /// Literal length.
+        value: i128,
+    },
+    /// `xs.is_sorted()`, including `is_sorted_by` of the standard order.
+    Sorted(usize),
+    /// `xs.contains(&literal)`.
+    Contains {
+        /// Slice parameter index.
+        param: usize,
+        /// Literal element.
+        key: Value,
+    },
+    /// `xs.contains(&key)` when `key` is another parameter.
+    ///
+    /// Produced only when the body is this atom or its negation and
+    /// `key` is not observed anywhere else.
+    ContainsParam {
+        /// Slice parameter index.
+        slice: usize,
+        /// Key parameter index.
+        key: usize,
+    },
+    /// `xs.iter().all(|x| P)` or `xs.iter().any(|x| P)`.
+    Quant {
+        /// Slice parameter index.
+        param: usize,
+        /// Whether every element or some element is tested.
+        kind: QuantKind,
+        /// Predicate on one element.
+        pred: ElementPred,
+    },
+}
+
+/// Whether a quantifier demands every element or some element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum QuantKind {
+    /// Every element satisfies the predicate. An empty slice does.
+    All,
+    /// Some element satisfies the predicate. An empty slice does not.
+    Any,
+}
+
+/// Whether a Boolean element is used as itself or negated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Polarity {
+    /// The element itself.
+    Positive,
+    /// The element negated.
+    Negative,
+}
+
+/// A predicate on one slice element.
+///
+/// Order, equality, and remainder use an integer literal. A Boolean
+/// element is the element itself. The binder in rendered labels is `x`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ElementPred {
+    /// The Boolean element, or its negation.
+    BoolIdent(Polarity),
+    /// Ordering against an integer literal.
+    Cmp(CmpOp, i128),
+    /// Equality with an integer literal.
+    Eq(i128),
+    /// Remainder against an integer literal.
+    Rem {
+        /// Positive modulus.
+        modulus: i64,
+        /// Expected remainder.
+        residue: i64,
+        /// Which remainder the source wrote.
+        kind: RemKind,
+    },
+    /// Negation of an element predicate.
+    Not(Box<ElementPred>),
+    /// Conjunction of element predicates.
+    And(Box<ElementPred>, Box<ElementPred>),
+    /// Disjunction of element predicates.
+    Or(Box<ElementPred>, Box<ElementPred>),
 }
 
 /// How a remainder predicate divides.
@@ -867,14 +1029,31 @@ impl CmpOp {
 #[must_use]
 pub fn node_count(expr: &Expr) -> usize {
     match expr {
-        Expr::Lit(_) | Expr::Var(_) => 1,
-        // Parameter, literal, and the equality itself: three nodes.
-        Expr::Is(..) | Expr::Cmp(..) => 3,
+        Expr::Lit(_) | Expr::Var(_) | Expr::Sorted(_) => 1,
+        // Parameter, literal, and the comparison or equality itself.
+        Expr::Is(..)
+        | Expr::Cmp(..)
+        | Expr::LenCmp { .. }
+        | Expr::LenEq { .. }
+        | Expr::Contains { .. }
+        | Expr::ContainsParam { .. } => 3,
         // Parameter, modulus, remainder operator, residue, equality.
         Expr::Rem { .. } => 5,
+        Expr::Quant { pred, .. } => element_node_count(pred).saturating_add(2),
         Expr::Not(child) => node_count(child).saturating_add(1),
         Expr::And(left, right) | Expr::Or(left, right) => node_count(left)
             .saturating_add(node_count(right))
+            .saturating_add(1),
+    }
+}
+
+fn element_node_count(pred: &ElementPred) -> usize {
+    match pred {
+        ElementPred::BoolIdent(_) | ElementPred::Cmp(..) | ElementPred::Eq(_) => 1,
+        ElementPred::Rem { .. } => 3,
+        ElementPred::Not(inner) => element_node_count(inner).saturating_add(1),
+        ElementPred::And(left, right) | ElementPred::Or(left, right) => element_node_count(left)
+            .saturating_add(element_node_count(right))
             .saturating_add(1),
     }
 }
@@ -886,89 +1065,174 @@ pub fn node_count(expr: &Expr) -> usize {
 /// Panics if a variable index is outside the supplied parameter names.
 #[must_use]
 pub fn render_expr(expr: &Expr, params: &[String]) -> String {
-    fn write_expr(out: &mut String, expr: &Expr, params: &[String]) {
-        match expr {
-            Expr::Lit(value) => out.push_str(if *value { "true" } else { "false" }),
-            Expr::Var(index) => {
-                let Some(name) = params.get(*index) else {
-                    panic!(
-                        "variable index {index} must be below parameter count {}",
-                        params.len()
-                    );
-                };
-                out.push_str(name);
-            }
-            Expr::Is(index, value) => {
-                let Some(name) = params.get(*index) else {
-                    panic!(
-                        "variable index {index} must be below parameter count {}",
-                        params.len()
-                    );
-                };
-                out.push('(');
-                out.push_str(name);
-                out.push_str(" == ");
-                out.push_str(&value.render());
-                out.push(')');
-            }
-            Expr::Cmp(index, op, value) => {
-                let Some(name) = params.get(*index) else {
-                    panic!(
-                        "variable index {index} must be below parameter count {}",
-                        params.len()
-                    );
-                };
-                out.push('(');
-                out.push_str(name);
-                out.push(' ');
-                out.push_str(op.rust_source());
-                out.push(' ');
-                out.push_str(&value.to_string());
-                out.push(')');
-            }
-            Expr::Rem {
-                param,
-                modulus,
-                residue,
-                kind,
-            } => {
-                let Some(name) = params.get(*param) else {
-                    panic!(
-                        "variable index {param} must be below parameter count {}",
-                        params.len()
-                    );
-                };
-                let head = match kind {
-                    RemKind::Trunc => format!("{name} % {modulus}"),
-                    RemKind::Euclid => format!("{name}.rem_euclid({modulus})"),
-                };
-                out.push('(');
-                out.push_str(&head);
-                out.push_str(" == ");
-                out.push_str(&residue.to_string());
-                out.push(')');
-            }
-            Expr::Not(child) => {
-                out.push('!');
-                write_expr(out, child, params);
-            }
-            Expr::And(left, right) | Expr::Or(left, right) => {
-                out.push('(');
-                write_expr(out, left, params);
-                out.push_str(if matches!(expr, Expr::And(..)) {
-                    " && "
-                } else {
-                    " || "
-                });
-                write_expr(out, right, params);
-                out.push(')');
-            }
-        }
-    }
-
     let mut body = String::new();
     write_expr(&mut body, expr, params);
     body
+}
+
+fn write_expr(out: &mut String, expr: &Expr, params: &[String]) {
+    match expr {
+        Expr::Lit(value) => out.push_str(if *value { "true" } else { "false" }),
+        Expr::Var(index) => out.push_str(param_name(params, *index)),
+        Expr::Is(index, value) => write_eq(out, param_name(params, *index), &value.render()),
+        Expr::Cmp(index, op, value) => {
+            write_order(out, param_name(params, *index), *op, *value);
+        }
+        Expr::Rem {
+            param,
+            modulus,
+            residue,
+            kind,
+        } => write_rem(out, param_name(params, *param), *modulus, *residue, *kind),
+        Expr::LenCmp { .. }
+        | Expr::LenEq { .. }
+        | Expr::Sorted(_)
+        | Expr::Contains { .. }
+        | Expr::ContainsParam { .. }
+        | Expr::Quant { .. } => write_projection(out, expr, params),
+        Expr::Not(child) => {
+            out.push('!');
+            write_expr(out, child, params);
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            let joiner = if matches!(expr, Expr::And(..)) {
+                " && "
+            } else {
+                " || "
+            };
+            out.push('(');
+            write_expr(out, left, params);
+            out.push_str(joiner);
+            write_expr(out, right, params);
+            out.push(')');
+        }
+    }
+}
+
+fn write_eq(out: &mut String, name: &str, right: &str) {
+    out.push('(');
+    out.push_str(name);
+    out.push_str(" == ");
+    out.push_str(right);
+    out.push(')');
+}
+
+fn write_order(out: &mut String, name: &str, op: CmpOp, value: i128) {
+    out.push('(');
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(op.rust_source());
+    out.push(' ');
+    out.push_str(&value.to_string());
+    out.push(')');
+}
+
+fn write_rem(out: &mut String, name: &str, modulus: i64, residue: i64, kind: RemKind) {
+    let head = match kind {
+        RemKind::Trunc => format!("{name} % {modulus}"),
+        RemKind::Euclid => format!("{name}.rem_euclid({modulus})"),
+    };
+    write_eq(out, &head, &residue.to_string());
+}
+
+fn write_projection(out: &mut String, expr: &Expr, params: &[String]) {
+    match expr {
+        Expr::LenCmp { param, op, value } => {
+            let head = format!("{}.len()", param_name(params, *param));
+            write_order(out, &head, *op, *value);
+        }
+        Expr::LenEq { param, value } => {
+            let head = format!("{}.len()", param_name(params, *param));
+            write_eq(out, &head, &value.to_string());
+        }
+        Expr::Sorted(param) => {
+            out.push_str(param_name(params, *param));
+            out.push_str(".is_sorted()");
+        }
+        Expr::Contains { param, key } => {
+            out.push_str(param_name(params, *param));
+            out.push_str(".contains(&");
+            out.push_str(&key.render());
+            out.push(')');
+        }
+        Expr::ContainsParam { slice, key } => {
+            out.push_str(param_name(params, *slice));
+            out.push_str(".contains(&");
+            out.push_str(param_name(params, *key));
+            out.push(')');
+        }
+        Expr::Quant { param, kind, pred } => {
+            let word = match kind {
+                QuantKind::All => "all",
+                QuantKind::Any => "any",
+            };
+            out.push_str(param_name(params, *param));
+            out.push_str(".iter().");
+            out.push_str(word);
+            out.push_str("(|x| ");
+            out.push_str(&render_element_pred(pred));
+            out.push(')');
+        }
+        Expr::Lit(_)
+        | Expr::Var(_)
+        | Expr::Is(..)
+        | Expr::Cmp(..)
+        | Expr::Rem { .. }
+        | Expr::Not(_)
+        | Expr::And(..)
+        | Expr::Or(..) => {}
+    }
+}
+
+fn param_name(params: &[String], index: usize) -> &str {
+    params.get(index).map_or_else(
+        || {
+            panic!(
+                "variable index {index} must be below parameter count {}",
+                params.len()
+            )
+        },
+        String::as_str,
+    )
+}
+
+/// Renders an element predicate with the binder `x`.
+#[must_use]
+pub(crate) fn render_element_pred(pred: &ElementPred) -> String {
+    match pred {
+        ElementPred::BoolIdent(Polarity::Positive) => "x".to_owned(),
+        ElementPred::BoolIdent(Polarity::Negative) => "!x".to_owned(),
+        ElementPred::Cmp(op, value) => format!("x {} {value}", op.rust_source()),
+        ElementPred::Eq(value) => format!("x == {value}"),
+        ElementPred::Rem {
+            modulus,
+            residue,
+            kind,
+        } => match kind {
+            RemKind::Trunc => format!("x % {modulus} == {residue}"),
+            RemKind::Euclid => format!("x.rem_euclid({modulus}) == {residue}"),
+        },
+        ElementPred::Not(inner) => format!("!{}", render_element_atom(inner)),
+        ElementPred::And(left, right) => format!(
+            "{} && {}",
+            render_element_atom(left),
+            render_element_atom(right)
+        ),
+        ElementPred::Or(left, right) => format!(
+            "{} || {}",
+            render_element_atom(left),
+            render_element_atom(right)
+        ),
+    }
+}
+
+fn render_element_atom(pred: &ElementPred) -> String {
+    match pred {
+        ElementPred::And(..) | ElementPred::Or(..) | ElementPred::Not(_) => {
+            format!("({})", render_element_pred(pred))
+        }
+        _ => render_element_pred(pred),
+    }
 }
 
 /// An arithmetic operator in a value-producing leaf.

@@ -15,8 +15,9 @@ use syn::{
 
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
-    ArgShape, Arith, ArithOp, Body, CmpOp, Expr, Function, IntDomain, RemKind, Signature, Ty,
-    Value, ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
+    ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, Function, IntDomain, Polarity,
+    QuantKind, RemKind, Signature, Ty, Value, ValueExpr, integer_carrier_gap,
+    integer_carrier_reason, integer_type_bounds,
 };
 use crate::semantics::eval;
 
@@ -503,11 +504,18 @@ fn lower_function_with(
         }
         signature.precondition = Some(precondition);
     }
-    let body = if signature.return_ty().is_bool() {
+    let mut body = if signature.return_ty().is_bool() {
         lower_body(function, &signature).map(Body::Bool)
     } else {
         lower_value_body(function, &signature).map(Body::Valued)
     };
+    if let Ok(Body::Bool(expr)) = &body {
+        match relation_key(expr, signature.precondition.as_ref()) {
+            Ok(Some(key)) => signature.absorbed.push(key),
+            Ok(None) => {}
+            Err(error) => body = Err(error),
+        }
+    }
     Ok(ParsedImplementation {
         signature,
         body,
@@ -2043,9 +2051,7 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
     // on every input in the domain they hold by construction.
     let (_, rest) = split_guards(function)?;
     let [Stmt::Expr(expression, None)] = rest else {
-        return Err(unsupported(
-            "expected a single tail expression in the function body",
-        ));
+        return Err(tail_error(function, signature));
     };
     parse_expr(expression, signature)
 }
@@ -2056,9 +2062,7 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
 fn lower_value_body(function: &ItemFn, signature: &Signature) -> Result<ValueExpr, FrontendError> {
     let (_, rest) = split_guards(function)?;
     let [Stmt::Expr(expression, None)] = rest else {
-        return Err(unsupported(
-            "expected a single tail expression in the function body",
-        ));
+        return Err(tail_error(function, signature));
     };
     parse_value_expr(expression, signature)
 }
@@ -2074,6 +2078,11 @@ fn block_tail(block: &syn::Block) -> Result<&RustExpr, FrontendError> {
 }
 
 fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr, FrontendError> {
+    if rust_mentions_slice(expr, signature) {
+        return Err(unsupported(
+            "a slice in a non-Boolean body is not read as a projection",
+        ));
+    }
     match expr {
         RustExpr::Paren(paren) if paren.attrs.is_empty() => {
             parse_value_expr(&paren.expr, signature)
@@ -2285,6 +2294,7 @@ fn parse_signature(
             precondition: None,
             source_header: expanded.then(|| render_signature(signature)),
             arg_shapes: if expanded { shapes } else { Vec::new() },
+            absorbed: Vec::new(),
         },
         literals,
     ))
@@ -2351,6 +2361,14 @@ fn expand_parameter(
     if let Type::Reference(reference) = ty {
         return expand_reference(name, ty, reference, function, enums, structs, domains);
     }
+    if let Type::Slice(_) = ty {
+        return Err(unsupported(
+            "bare slice parameters are unsupported; write a shared slice &[T]",
+        ));
+    }
+    if let Some(reason) = rejected_container(ty) {
+        return Err(unsupported(reason));
+    }
     leaf_param(name, ty, function, enums, domains)
 }
 
@@ -2384,13 +2402,19 @@ fn expand_reference(
     structs: &[StructDecl],
     domains: &[(String, i128, i128)],
 ) -> Result<ExpandedParam, FrontendError> {
+    let inner = peel_type(&reference.elem);
     if reference.mutability.is_some() {
+        if matches!(inner, Type::Slice(_)) {
+            return Err(unsupported("mutable slices are unsupported"));
+        }
         return Err(unsupported("mutable references are unsupported"));
     }
     if is_str_ref(ty) {
         return leaf_param(name, ty, function, enums, domains);
     }
-    let inner = peel_type(&reference.elem);
+    if matches!(inner, Type::Slice(_)) {
+        return expand_slice(name, inner, enums);
+    }
     if matches!(inner, Type::Reference(_)) {
         return Err(unsupported("nested references are unsupported"));
     }
@@ -2654,11 +2678,17 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
     if let Type::Array(_) = ty {
         return Err(unsupported("array return types are unsupported"));
     }
+    if let Type::Slice(_) = ty {
+        return Err(unsupported("slice return types are unsupported"));
+    }
     if let Type::Reference(reference) = ty {
         if reference.mutability.is_some() {
             return Err(unsupported(
                 "mutable reference return types are unsupported",
             ));
+        }
+        if matches!(peel_type(&reference.elem), Type::Slice(_)) {
+            return Err(unsupported("slice return types are unsupported"));
         }
         return Err(unsupported("reference return types are unsupported"));
     }
@@ -2844,7 +2874,10 @@ fn parse_condition(
 ) -> Result<Expr, FrontendError> {
     match expr {
         RustExpr::Lit(_) => bool_literal(expr).map(Expr::Lit),
-        RustExpr::Path(_) | RustExpr::Field(_) | RustExpr::Index(_) => param_var(expr, signature),
+        RustExpr::Path(_) => param_var(expr, signature),
+        RustExpr::Field(field) => parse_field_atom(field, signature),
+        RustExpr::Index(index) => parse_index_atom(index, signature),
+        RustExpr::MethodCall(call) if call.attrs.is_empty() => parse_method_atom(call, signature),
         RustExpr::Paren(paren) if paren.attrs.is_empty() => {
             parse_condition(&paren.expr, signature, allow_ordering)
         }
@@ -2870,16 +2903,16 @@ fn parse_condition(
             BinOp::Eq(_) => parse_equality(&binary.left, &binary.right, signature, false),
             BinOp::Ne(_) => parse_equality(&binary.left, &binary.right, signature, true),
             BinOp::Gt(_) if allow_ordering => {
-                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Gt)
+                parse_order_or_len(&binary.left, &binary.right, signature, CmpOp::Gt)
             }
             BinOp::Ge(_) if allow_ordering => {
-                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Ge)
+                parse_order_or_len(&binary.left, &binary.right, signature, CmpOp::Ge)
             }
             BinOp::Lt(_) if allow_ordering => {
-                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Lt)
+                parse_order_or_len(&binary.left, &binary.right, signature, CmpOp::Lt)
             }
             BinOp::Le(_) if allow_ordering => {
-                parse_ordering_predicate(&binary.left, &binary.right, signature, CmpOp::Le)
+                parse_order_or_len(&binary.left, &binary.right, signature, CmpOp::Le)
             }
             _ => Err(unsupported("only && and || are supported binary operators")),
         },
@@ -3150,7 +3183,13 @@ fn expr_mentions_only(expr: &Expr, index: usize) -> bool {
         Expr::Var(param)
         | Expr::Is(param, _)
         | Expr::Cmp(param, _, _)
-        | Expr::Rem { param, .. } => *param == index,
+        | Expr::Rem { param, .. }
+        | Expr::LenCmp { param, .. }
+        | Expr::LenEq { param, .. }
+        | Expr::Sorted(param)
+        | Expr::Contains { param, .. }
+        | Expr::Quant { param, .. } => *param == index,
+        Expr::ContainsParam { slice, key } => *slice == index && *key == index,
         Expr::Not(inner) => expr_mentions_only(inner, index),
         Expr::And(left, right) | Expr::Or(left, right) => {
             expr_mentions_only(left, index) && expr_mentions_only(right, index)
@@ -3243,12 +3282,23 @@ fn param_var(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendErr
             "expected a parameter name without path qualifiers",
         ));
     };
-    signature
+    let Some(index) = signature
         .params()
         .iter()
         .position(|param| same_name(param, &name))
-        .map(Expr::Var)
-        .ok_or_else(|| unsupported(format!("unknown parameter `{name}`")))
+    else {
+        return Err(unsupported(format!("unknown parameter `{name}`")));
+    };
+    if signature
+        .param_types()
+        .get(index)
+        .is_some_and(|ty| matches!(ty, Ty::Slice { .. }))
+    {
+        return Err(unsupported(format!(
+            "parameter `{name}` is a slice and is not a Boolean value"
+        )));
+    }
+    Ok(Expr::Var(index))
 }
 
 fn strip_expr(expr: &RustExpr) -> &RustExpr {
@@ -3407,6 +3457,9 @@ fn param_lit(
                 return Err(unsupported("expected a string literal pattern"));
             };
             Value::Str(value.value())
+        }
+        Ty::Slice { .. } => {
+            return Err(unsupported("slice parameters are not matched as literals"));
         }
         Ty::Option(_) | Ty::Enum { .. } => {
             return Err(unsupported(
@@ -3840,6 +3893,15 @@ fn parse_equality(
     if let Some(expr) = parse_bool_equality(left, right, signature, negate)? {
         return Ok(expr);
     }
+    if let Some(expr) = parse_len_eq(left, right, signature, negate)? {
+        return Ok(expr);
+    }
+    if let Some(expr) = parse_observation_equality(left, right, signature, negate)? {
+        return Ok(expr);
+    }
+    if let Some(expr) = parse_slice_equality(left, right, signature)? {
+        return Ok(expr);
+    }
     if let Some(expr) = parse_remainder(left, right, signature, negate)? {
         return Ok(expr);
     }
@@ -4075,6 +4137,7 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
         Ty::Str => string_literal(expr)
             .map(Value::Str)
             .ok_or_else(|| unsupported("expected a string literal as the expected value")),
+        Ty::Slice { .. } => Err(unsupported("slice parameters are not matched as literals")),
     }
 }
 
@@ -4126,6 +4189,7 @@ fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value>
             .filter(|value| !within_domain || domain.contains(*value))
             .map(Value::Int),
         Ty::Str => string_literal(expr).map(Value::Str),
+        Ty::Slice { .. } => None,
     }
 }
 
@@ -6122,6 +6186,7 @@ fn read_shaped<'a>(
         ArgShape::Tuple(elements) => read_tuple_literal(argument, elements, types),
         ArgShape::Array(elements) => read_array_literal(argument, elements, types),
         ArgShape::Ref(inner) => read_ref_literal(argument, inner, types),
+        ArgShape::Slice => read_slice_argument(argument, types),
     }
 }
 
@@ -6265,5 +6330,1048 @@ fn input_value(argument: &RustExpr, ty: &Ty) -> Option<Value> {
         Ty::Enum { .. } => enum_literal(argument, ty),
         Ty::Int { .. } => int_literal(argument, ty).map(Value::Int),
         Ty::Str => string_literal(argument).map(Value::Str),
+        Ty::Slice { .. } => None,
     }
+}
+
+/// Repeated slice literals longer than this are not allocated.
+const SLICE_REPEAT_CAP: usize = 100_000;
+
+/// Detail shared by slice observations this tool does not decompose.
+const POSITION_LIMIT: &str =
+    "indexing a slice observes a position this tool does not decompose; 位置と順列の分解は作らない";
+
+/// A `contains(&key)` atom mixed with anything else.
+const RELATION_MIX: &str = "xs.contains(&key) is read only when the body is that comparison alone and key is not observed elsewhere";
+
+fn condition_error() -> FrontendError {
+    unsupported(
+        "expected a parameter, Boolean literal, !, &&, ||, parentheses, or a match expression",
+    )
+}
+
+fn tail_error(function: &ItemFn, signature: &Signature) -> FrontendError {
+    let mut message = String::from("expected a single tail expression in the function body");
+    if function_scans_slice(function, signature) {
+        message.push_str("; 位置と順列の分解は作らない");
+    }
+    unsupported(message)
+}
+
+fn function_scans_slice(function: &ItemFn, signature: &Signature) -> bool {
+    let mut scan = SliceScan {
+        signature,
+        found: false,
+    };
+    scan.visit_block(&function.block);
+    scan.found
+}
+
+struct SliceScan<'a> {
+    signature: &'a Signature,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for SliceScan<'_> {
+    fn visit_expr(&mut self, expr: &'ast RustExpr) {
+        if self.found {
+            return;
+        }
+        match expr {
+            RustExpr::Index(index) if slice_root(&index.expr, self.signature).is_some() => {
+                self.found = true;
+            }
+            RustExpr::ForLoop(_) | RustExpr::While(_) | RustExpr::Loop(_)
+                if rust_mentions_slice(expr, self.signature) =>
+            {
+                self.found = true;
+            }
+            _ => syn::visit::visit_expr(self, expr),
+        }
+    }
+}
+
+fn rust_mentions_slice(expr: &RustExpr, signature: &Signature) -> bool {
+    let mut mention = SliceMention {
+        signature,
+        found: false,
+    };
+    mention.visit_expr(expr);
+    mention.found
+}
+
+struct SliceMention<'a> {
+    signature: &'a Signature,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for SliceMention<'_> {
+    fn visit_expr(&mut self, expr: &'ast RustExpr) {
+        if self.found {
+            return;
+        }
+        if slice_param(expr, self.signature).is_some() {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+}
+
+fn rejected_container(ty: &Type) -> Option<&'static str> {
+    let Type::Path(path) = peel_type(ty) else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.last()?;
+    if segment.ident == "Vec" {
+        return Some("Vec arguments are unsupported; only a shared slice &[T] is read");
+    }
+    if segment.ident == "Box" {
+        let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+            return None;
+        };
+        let Some(GenericArgument::Type(inner)) = arguments.args.first() else {
+            return None;
+        };
+        if matches!(peel_type(inner), Type::Slice(_)) {
+            return Some("boxed slices are unsupported");
+        }
+    }
+    None
+}
+
+fn expand_slice(name: &str, ty: &Type, enums: &[Ty]) -> Result<ExpandedParam, FrontendError> {
+    let Type::Slice(slice) = peel_type(ty) else {
+        return Err(unsupported(
+            "bare slice parameters are unsupported; write a shared slice &[T]",
+        ));
+    };
+    let elem = slice_element_type(&slice.elem, name, enums)?;
+    Ok(ExpandedParam {
+        names: vec![name.to_owned()],
+        types: vec![Ty::Slice {
+            elem: Box::new(elem),
+        }],
+        literals: vec![Vec::new()],
+        shape: ArgShape::Slice,
+    })
+}
+
+fn slice_element_type(ty: &Type, name: &str, enums: &[Ty]) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
+    if is_str_ref(ty) {
+        return Err(unsupported(
+            "slice element of `&str` must be an integer or bool",
+        ));
+    }
+    if matches!(
+        ty,
+        Type::Reference(_) | Type::Slice(_) | Type::Array(_) | Type::Tuple(_)
+    ) {
+        return Err(unsupported(format!(
+            "slice element of `{name}` must be an integer or bool"
+        )));
+    }
+    if let Type::Path(path) = ty
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Option")
+    {
+        return Err(unsupported(
+            "slice element of `Option` must be an integer or bool",
+        ));
+    }
+    match parse_type(ty, name, enums, &[], &[]) {
+        Ok(Ty::Bool) => Ok(Ty::Bool),
+        Ok(ty @ Ty::Int { .. }) => Ok(ty),
+        Ok(Ty::Enum {
+            name: enum_name, ..
+        }) => Err(unsupported(format!(
+            "slice element of `{enum_name}` must be an integer or bool, not an enum"
+        ))),
+        Err(FrontendError::Unsupported(reason)) if reason.contains("does not fit in i128") => {
+            Err(unsupported(reason))
+        }
+        Ok(_) | Err(FrontendError::Unsupported(_)) => Err(unsupported(format!(
+            "slice element of `{name}` must be an integer or bool"
+        ))),
+        Err(parse @ FrontendError::Parse(_)) => Err(parse),
+    }
+}
+
+fn parse_field_atom(field: &syn::ExprField, signature: &Signature) -> Result<Expr, FrontendError> {
+    if !field.attrs.is_empty() {
+        return Err(condition_error());
+    }
+    if slice_root(&field.base, signature).is_some() {
+        let member = match &field.member {
+            syn::Member::Named(name) => name.to_string(),
+            syn::Member::Unnamed(index) => index.index.to_string(),
+        };
+        return Err(unsupported(format!(
+            "field `{member}` on a slice is not a supported observation"
+        )));
+    }
+    param_var(&RustExpr::Field(field.clone()), signature)
+}
+
+fn parse_index_atom(index: &syn::ExprIndex, signature: &Signature) -> Result<Expr, FrontendError> {
+    if !index.attrs.is_empty() {
+        return Err(condition_error());
+    }
+    if slice_root(&index.expr, signature).is_some() {
+        return Err(unsupported(POSITION_LIMIT));
+    }
+    param_var(&RustExpr::Index(index.clone()), signature)
+}
+
+fn parse_method_atom(
+    call: &syn::ExprMethodCall,
+    signature: &Signature,
+) -> Result<Expr, FrontendError> {
+    let name = call.method.to_string();
+    if name == "all" || name == "any" {
+        if let Some(param) = exact_iter(&call.receiver, signature) {
+            return parse_quant(call, param, signature);
+        }
+        if slice_root(&call.receiver, signature).is_some() {
+            return Err(unsupported(POSITION_LIMIT));
+        }
+    }
+    let Some(param) = slice_param(&call.receiver, signature) else {
+        if slice_root(&call.receiver, signature).is_some() {
+            return Err(unsupported(POSITION_LIMIT));
+        }
+        return Err(condition_error());
+    };
+    if call.turbofish.is_some() {
+        return Err(unsupported(format!(
+            "method `{name}` on a slice is not a supported observation"
+        )));
+    }
+    match name.as_str() {
+        "is_empty" if call.args.is_empty() => Ok(Expr::LenEq { param, value: 0 }),
+        "is_sorted" if call.args.is_empty() => Ok(Expr::Sorted(param)),
+        "is_sorted_by" => parse_sorted_by(call, param),
+        "contains" => parse_contains(call, param, signature),
+        "len" if call.args.is_empty() => Err(unsupported(
+            "slice length is read as a value, not as a comparison",
+        )),
+        "windows" | "first" | "last" | "filter" | "map" | "fold" | "iter" => {
+            Err(unsupported(POSITION_LIMIT))
+        }
+        _ => Err(unsupported(format!(
+            "method `{name}` on a slice is not a supported observation"
+        ))),
+    }
+}
+
+fn exact_iter(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let RustExpr::MethodCall(call) = strip_expr(expr) else {
+        return None;
+    };
+    if !call.attrs.is_empty()
+        || call.turbofish.is_some()
+        || call.method != "iter"
+        || !call.args.is_empty()
+    {
+        return None;
+    }
+    slice_param(&call.receiver, signature)
+}
+
+fn slice_param(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let name = axis_name(expr)?;
+    let index = signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))?;
+    signature
+        .param_types()
+        .get(index)
+        .is_some_and(|ty| matches!(ty, Ty::Slice { .. }))
+        .then_some(index)
+}
+
+fn slice_root(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    match strip_expr(expr) {
+        RustExpr::Reference(reference) if reference.attrs.is_empty() => {
+            slice_root(&reference.expr, signature)
+        }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            slice_root(&unary.expr, signature)
+        }
+        RustExpr::Path(_) => slice_param(expr, signature),
+        RustExpr::MethodCall(call) if call.attrs.is_empty() => {
+            slice_root(&call.receiver, signature)
+        }
+        RustExpr::Field(field) if field.attrs.is_empty() => slice_root(&field.base, signature),
+        RustExpr::Index(index) if index.attrs.is_empty() => slice_root(&index.expr, signature),
+        _ => None,
+    }
+}
+
+fn parse_order_or_len(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    op: CmpOp,
+) -> Result<Expr, FrontendError> {
+    if let Some(expr) = parse_len_cmp(left, right, signature, op)? {
+        return Ok(expr);
+    }
+    if let Some(reason) =
+        slice_side_reason(left, signature).or_else(|| slice_side_reason(right, signature))
+    {
+        return Err(unsupported(reason));
+    }
+    parse_ordering_predicate(left, right, signature, op)
+}
+
+fn parse_len_cmp(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    op: CmpOp,
+) -> Result<Option<Expr>, FrontendError> {
+    let Some((param, literal, mirrored)) = length_sides(left, right, signature)? else {
+        return Ok(None);
+    };
+    let value = length_value(literal)?;
+    let op = if mirrored { op.flipped() } else { op };
+    Ok(Some(Expr::LenCmp { param, op, value }))
+}
+
+fn parse_len_eq(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    negate: bool,
+) -> Result<Option<Expr>, FrontendError> {
+    let Some((param, literal, _)) = length_sides(left, right, signature)? else {
+        return Ok(None);
+    };
+    let value = length_value(literal)?;
+    let eq = Expr::LenEq { param, value };
+    Ok(Some(if negate { Expr::Not(Box::new(eq)) } else { eq }))
+}
+
+fn length_sides<'a>(
+    left: &'a RustExpr,
+    right: &'a RustExpr,
+    signature: &Signature,
+) -> Result<Option<(usize, &'a RustExpr, bool)>, FrontendError> {
+    match (len_param(left, signature), len_param(right, signature)) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(unsupported(
+            "slice length is only compared with an integer literal",
+        )),
+        (Some(param), None) => Ok(Some((param, right, false))),
+        (None, Some(param)) => Ok(Some((param, left, true))),
+    }
+}
+
+fn len_param(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let RustExpr::MethodCall(call) = strip_expr(expr) else {
+        return None;
+    };
+    if !call.attrs.is_empty()
+        || call.turbofish.is_some()
+        || call.method != "len"
+        || !call.args.is_empty()
+    {
+        return None;
+    }
+    slice_param(&call.receiver, signature)
+}
+
+fn length_value(expr: &RustExpr) -> Result<i128, FrontendError> {
+    if bool_literal(expr).is_ok() {
+        return Err(unsupported(
+            "slice length is read as a value, not as a comparison",
+        ));
+    }
+    let Some(value) = length_literal(expr) else {
+        return Err(unsupported(
+            "slice length is only compared with an integer literal",
+        ));
+    };
+    if value < 0 {
+        return Err(unsupported(
+            "slice length is only compared with a non-negative integer literal",
+        ));
+    }
+    Ok(value)
+}
+
+fn length_literal(expr: &RustExpr) -> Option<i128> {
+    let limits = integer_type_bounds("usize")?;
+    let ty = Ty::Int {
+        name: String::from("usize"),
+        domain: IntDomain::from_limits(limits, &[]),
+    };
+    int_literal(expr, &ty)
+}
+
+fn slice_side_reason(expr: &RustExpr, signature: &Signature) -> Option<String> {
+    let expr = strip_expr(expr);
+    match expr {
+        RustExpr::Index(index) if slice_root(&index.expr, signature).is_some() => {
+            Some(POSITION_LIMIT.to_owned())
+        }
+        RustExpr::Field(field) if slice_root(&field.base, signature).is_some() => {
+            let member = match &field.member {
+                syn::Member::Named(name) => name.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
+            };
+            Some(format!(
+                "field `{member}` on a slice is not a supported observation"
+            ))
+        }
+        RustExpr::MethodCall(call) if slice_root(expr, signature).is_some() => {
+            let name = call.method.to_string();
+            if matches!(
+                name.as_str(),
+                "windows" | "first" | "last" | "filter" | "map" | "fold" | "iter" | "len"
+            ) {
+                Some(POSITION_LIMIT.to_owned())
+            } else {
+                Some(format!(
+                    "method `{name}` on a slice is not a supported observation"
+                ))
+            }
+        }
+        RustExpr::Path(_) if slice_param(expr, signature).is_some() => {
+            let name = axis_name(expr).unwrap_or_else(|| "_".to_owned());
+            Some(format!(
+                "parameter `{name}` is a slice and is not a Boolean value"
+            ))
+        }
+        _ if slice_root(expr, signature).is_some() => Some(POSITION_LIMIT.to_owned()),
+        _ => None,
+    }
+}
+
+fn parse_observation_equality(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    negate: bool,
+) -> Result<Option<Expr>, FrontendError> {
+    let left_obs = is_slice_observation(left, signature);
+    let right_obs = is_slice_observation(right, signature);
+    let (observation, other) = match (left_obs, right_obs) {
+        (false, false) => return Ok(None),
+        (true, true) => return Err(unsupported(RELATION_MIX)),
+        (true, false) => (left, right),
+        (false, true) => (right, left),
+    };
+    let Ok(literal) = bool_literal(other) else {
+        return Err(unsupported(RELATION_MIX));
+    };
+    let atom = parse_condition(observation, signature, true)?;
+    let keep = literal != negate;
+    Ok(Some(if keep {
+        atom
+    } else {
+        Expr::Not(Box::new(atom))
+    }))
+}
+
+fn is_slice_observation(expr: &RustExpr, signature: &Signature) -> bool {
+    let RustExpr::MethodCall(call) = strip_expr(expr) else {
+        return false;
+    };
+    if call.method == "len" {
+        return false;
+    }
+    slice_root(expr, signature).is_some()
+}
+
+fn parse_slice_equality(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+) -> Result<Option<Expr>, FrontendError> {
+    if let Some(reason) =
+        slice_side_reason(left, signature).or_else(|| slice_side_reason(right, signature))
+    {
+        return Err(unsupported(reason));
+    }
+    Ok(None)
+}
+
+fn parse_sorted_by(call: &syn::ExprMethodCall, param: usize) -> Result<Expr, FrontendError> {
+    let Some(argument) = call.args.first().filter(|_| call.args.len() == 1) else {
+        return Err(standard_order_error());
+    };
+    if is_standard_order(argument) {
+        Ok(Expr::Sorted(param))
+    } else {
+        Err(standard_order_error())
+    }
+}
+
+fn standard_order_error() -> FrontendError {
+    unsupported("is_sorted_by closure is not the element type's standard non-decreasing order")
+}
+
+fn is_standard_order(expr: &RustExpr) -> bool {
+    let RustExpr::Closure(closure) = strip_expr(expr) else {
+        return false;
+    };
+    if !closure.attrs.is_empty()
+        || closure.constness.is_some()
+        || closure.asyncness.is_some()
+        || closure.capture.is_some()
+        || closure.inputs.len() != 2
+    {
+        return false;
+    }
+    let Some(left_pat) = closure.inputs.first() else {
+        return false;
+    };
+    let Some(right_pat) = closure.inputs.get(1) else {
+        return false;
+    };
+    let Some(left) = closure_binder(left_pat) else {
+        return false;
+    };
+    let Some(right) = closure_binder(right_pat) else {
+        return false;
+    };
+    if left == right {
+        return false;
+    }
+    standard_le(&closure.body, &left, &right)
+}
+
+fn standard_le(expr: &RustExpr, left: &str, right: &str) -> bool {
+    let RustExpr::Binary(binary) = strip_expr(expr) else {
+        return false;
+    };
+    match &binary.op {
+        BinOp::Le(_) => binder_operand(&binary.left, left) && binder_operand(&binary.right, right),
+        BinOp::Ge(_) => binder_operand(&binary.left, right) && binder_operand(&binary.right, left),
+        _ => false,
+    }
+}
+
+fn closure_binder(pat: &Pat) -> Option<String> {
+    match peel_pat(pat) {
+        Pat::Type(ascribed) => closure_binder(&ascribed.pat),
+        Pat::Reference(reference) if reference.mutability.is_none() => {
+            match peel_pat(&reference.pat) {
+                Pat::Ident(ident)
+                    if ident.by_ref.is_none()
+                        && ident.mutability.is_none()
+                        && ident.subpat.is_none() =>
+                {
+                    Some(ident.ident.to_string())
+                }
+                _ => None,
+            }
+        }
+        Pat::Ident(ident)
+            if ident.by_ref.is_none() && ident.mutability.is_none() && ident.subpat.is_none() =>
+        {
+            Some(ident.ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn binder_operand(expr: &RustExpr, binder: &str) -> bool {
+    match strip_expr(expr) {
+        RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
+            path.path.get_ident().is_some_and(|ident| ident == binder)
+        }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            binder_path(&unary.expr, binder)
+        }
+        RustExpr::Reference(reference)
+            if reference.attrs.is_empty() && reference.mutability.is_none() =>
+        {
+            binder_path(&reference.expr, binder)
+        }
+        _ => false,
+    }
+}
+
+fn binder_path(expr: &RustExpr, binder: &str) -> bool {
+    let RustExpr::Path(path) = strip_expr(expr) else {
+        return false;
+    };
+    path.attrs.is_empty()
+        && path.qself.is_none()
+        && path.path.get_ident().is_some_and(|ident| ident == binder)
+}
+
+fn parse_contains(
+    call: &syn::ExprMethodCall,
+    param: usize,
+    signature: &Signature,
+) -> Result<Expr, FrontendError> {
+    let Some(argument) = call.args.first().filter(|_| call.args.len() == 1) else {
+        return Err(unsupported(
+            "contains argument must be a reference to a literal or a parameter",
+        ));
+    };
+    let RustExpr::Reference(reference) = strip_expr(argument) else {
+        return Err(unsupported(
+            "contains argument must be a reference to a literal or a parameter",
+        ));
+    };
+    if !reference.attrs.is_empty() || reference.mutability.is_some() {
+        return Err(unsupported(
+            "contains argument must be a reference to a literal or a parameter",
+        ));
+    }
+    let inner = strip_expr(&reference.expr);
+    let Some(Ty::Slice { elem }) = signature.param_types().get(param) else {
+        return Err(condition_error());
+    };
+    if let Some(value) = literal_value(inner, elem, false) {
+        if element_accepts(elem, &value) {
+            return Ok(Expr::Contains { param, key: value });
+        }
+        return Err(unsupported(
+            "contains key is not a value of the element type",
+        ));
+    }
+    if matches!(strip_expr(inner), RustExpr::Lit(_)) {
+        return Err(unsupported(
+            "contains key is not a value of the element type",
+        ));
+    }
+    if let Some(name) = axis_name(inner) {
+        if let Some(key) = signature
+            .params()
+            .iter()
+            .position(|parameter| same_name(parameter, &name))
+        {
+            let matches = signature
+                .param_types()
+                .get(key)
+                .is_some_and(|ty| ty.same_type(elem));
+            if !matches {
+                return Err(unsupported(format!(
+                    "contains key parameter `{name}` does not match the slice element type"
+                )));
+            }
+            return Ok(Expr::ContainsParam { slice: param, key });
+        }
+    }
+    Err(unsupported(
+        "contains argument must be a reference to a literal or a parameter",
+    ))
+}
+
+fn element_accepts(elem: &Ty, value: &Value) -> bool {
+    match (elem, value) {
+        (Ty::Bool, Value::Bool(_)) => true,
+        (Ty::Int { name, .. }, Value::Int(number)) => {
+            integer_type_bounds(name).is_some_and(|limits| limits.contains(*number))
+        }
+        _ => false,
+    }
+}
+
+fn parse_quant(
+    call: &syn::ExprMethodCall,
+    param: usize,
+    signature: &Signature,
+) -> Result<Expr, FrontendError> {
+    let kind = if call.method == "all" {
+        QuantKind::All
+    } else {
+        QuantKind::Any
+    };
+    if call.turbofish.is_some() {
+        return Err(unsupported(POSITION_LIMIT));
+    }
+    let Some(argument) = call.args.first().filter(|_| call.args.len() == 1) else {
+        return Err(unsupported(POSITION_LIMIT));
+    };
+    let RustExpr::Closure(closure) = strip_expr(argument) else {
+        return Err(unsupported(POSITION_LIMIT));
+    };
+    if !closure.attrs.is_empty()
+        || closure.constness.is_some()
+        || closure.asyncness.is_some()
+        || closure.capture.is_some()
+        || closure.inputs.len() != 1
+    {
+        return Err(unsupported(POSITION_LIMIT));
+    }
+    let Some(input) = closure.inputs.first() else {
+        return Err(unsupported(POSITION_LIMIT));
+    };
+    let Some(binder) = closure_binder(input) else {
+        return Err(unsupported(POSITION_LIMIT));
+    };
+    let Some(Ty::Slice { elem }) = signature.param_types().get(param) else {
+        return Err(condition_error());
+    };
+    let pred = parse_element_pred(&closure.body, &binder, elem, signature)?;
+    Ok(Expr::Quant { param, kind, pred })
+}
+
+fn parse_element_pred(
+    expr: &RustExpr,
+    binder: &str,
+    elem: &Ty,
+    signature: &Signature,
+) -> Result<ElementPred, FrontendError> {
+    match strip_expr(expr) {
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => {
+            parse_element_pred(&paren.expr, binder, elem, signature)
+        }
+        RustExpr::Group(group) if group.attrs.is_empty() => {
+            parse_element_pred(&group.expr, binder, elem, signature)
+        }
+        RustExpr::Block(block) if block.attrs.is_empty() && block.label.is_none() => {
+            parse_element_pred(block_tail(&block.block)?, binder, elem, signature)
+        }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Not(_)) => {
+            if matches!(elem, Ty::Bool) && binder_operand(&unary.expr, binder) {
+                return Ok(ElementPred::BoolIdent(Polarity::Negative));
+            }
+            Ok(ElementPred::Not(Box::new(parse_element_pred(
+                &unary.expr,
+                binder,
+                elem,
+                signature,
+            )?)))
+        }
+        RustExpr::Binary(binary) if binary.attrs.is_empty() => {
+            parse_element_binary(binary, binder, elem, signature)
+        }
+        RustExpr::Path(_) | RustExpr::Unary(_) | RustExpr::Reference(_)
+            if matches!(elem, Ty::Bool) && binder_operand(expr, binder) =>
+        {
+            Ok(ElementPred::BoolIdent(Polarity::Positive))
+        }
+        _ => element_pred_error(expr, binder, elem, signature),
+    }
+}
+
+fn parse_element_binary(
+    binary: &syn::ExprBinary,
+    binder: &str,
+    elem: &Ty,
+    signature: &Signature,
+) -> Result<ElementPred, FrontendError> {
+    match &binary.op {
+        BinOp::And(_) => Ok(ElementPred::And(
+            Box::new(parse_element_pred(&binary.left, binder, elem, signature)?),
+            Box::new(parse_element_pred(&binary.right, binder, elem, signature)?),
+        )),
+        BinOp::Or(_) => Ok(ElementPred::Or(
+            Box::new(parse_element_pred(&binary.left, binder, elem, signature)?),
+            Box::new(parse_element_pred(&binary.right, binder, elem, signature)?),
+        )),
+        BinOp::Eq(_) => parse_element_eq(&binary.left, &binary.right, binder, elem, false),
+        BinOp::Ne(_) => parse_element_eq(&binary.left, &binary.right, binder, elem, true),
+        BinOp::Lt(_) => parse_element_cmp(&binary.left, &binary.right, binder, elem, CmpOp::Lt),
+        BinOp::Le(_) => parse_element_cmp(&binary.left, &binary.right, binder, elem, CmpOp::Le),
+        BinOp::Gt(_) => parse_element_cmp(&binary.left, &binary.right, binder, elem, CmpOp::Gt),
+        BinOp::Ge(_) => parse_element_cmp(&binary.left, &binary.right, binder, elem, CmpOp::Ge),
+        _ => element_pred_error(&RustExpr::Binary(binary.clone()), binder, elem, signature),
+    }
+}
+
+fn parse_element_cmp(
+    left: &RustExpr,
+    right: &RustExpr,
+    binder: &str,
+    elem: &Ty,
+    op: CmpOp,
+) -> Result<ElementPred, FrontendError> {
+    let (literal, op) = if binder_operand(left, binder) {
+        (right, op)
+    } else if binder_operand(right, binder) {
+        (left, op.flipped())
+    } else {
+        return Err(unsupported(
+            "an element comparison must name its binder and an integer literal",
+        ));
+    };
+    let Some(value) = element_int(literal, elem) else {
+        return Err(unsupported(
+            "an element comparison must name its binder and an integer literal",
+        ));
+    };
+    Ok(ElementPred::Cmp(op, value))
+}
+
+fn parse_element_eq(
+    left: &RustExpr,
+    right: &RustExpr,
+    binder: &str,
+    elem: &Ty,
+    negate: bool,
+) -> Result<ElementPred, FrontendError> {
+    if let Some(pred) = element_remainder(left, right, binder, elem)? {
+        return Ok(polarize(pred, negate));
+    }
+    if let Some(pred) = element_remainder(right, left, binder, elem)? {
+        return Ok(polarize(pred, negate));
+    }
+    let literal = if binder_operand(left, binder) {
+        right
+    } else if binder_operand(right, binder) {
+        left
+    } else {
+        return Err(unsupported(
+            "an element comparison must name its binder and an integer literal",
+        ));
+    };
+    let Some(value) = element_int(literal, elem) else {
+        return Err(unsupported(
+            "an element comparison must name its binder and an integer literal",
+        ));
+    };
+    Ok(polarize(ElementPred::Eq(value), negate))
+}
+
+fn polarize(pred: ElementPred, negate: bool) -> ElementPred {
+    if negate {
+        ElementPred::Not(Box::new(pred))
+    } else {
+        pred
+    }
+}
+
+fn element_remainder(
+    operand: &RustExpr,
+    residue_expr: &RustExpr,
+    binder: &str,
+    elem: &Ty,
+) -> Result<Option<ElementPred>, FrontendError> {
+    let (modulus_expr, kind) = match strip_expr(operand) {
+        RustExpr::Binary(binary)
+            if binary.attrs.is_empty()
+                && matches!(binary.op, BinOp::Rem(_))
+                && binder_operand(&binary.left, binder) =>
+        {
+            (binary.right.as_ref(), RemKind::Trunc)
+        }
+        RustExpr::MethodCall(call)
+            if call.attrs.is_empty()
+                && call.method == "rem_euclid"
+                && call.turbofish.is_none()
+                && call.args.len() == 1
+                && binder_operand(&call.receiver, binder) =>
+        {
+            let Some(modulus) = call.args.first() else {
+                return Ok(None);
+            };
+            (modulus, RemKind::Euclid)
+        }
+        _ => return Ok(None),
+    };
+    let Some(modulus) = element_int(modulus_expr, elem) else {
+        return Err(unsupported(
+            "expected a remainder modulus that is an integer literal",
+        ));
+    };
+    let Ok(modulus) = i64::try_from(modulus) else {
+        return Err(unsupported("the remainder modulus does not fit in i64"));
+    };
+    if modulus <= 0 {
+        return Err(unsupported("expected a positive remainder modulus"));
+    }
+    let Some(residue) = element_int(residue_expr, elem) else {
+        return Err(unsupported(
+            "expected a remainder compared against an integer literal",
+        ));
+    };
+    let Ok(residue) = i64::try_from(residue) else {
+        return Err(unsupported("the remainder residue does not fit in i64"));
+    };
+    Ok(Some(ElementPred::Rem {
+        modulus,
+        residue,
+        kind,
+    }))
+}
+
+fn element_int(expr: &RustExpr, elem: &Ty) -> Option<i128> {
+    let value = int_literal(expr, elem)?;
+    element_accepts(elem, &Value::Int(value)).then_some(value)
+}
+
+fn element_pred_error(
+    expr: &RustExpr,
+    binder: &str,
+    elem: &Ty,
+    signature: &Signature,
+) -> Result<ElementPred, FrontendError> {
+    if mentions_other_param(expr, binder, signature) {
+        return Err(unsupported(
+            "element predicate mentions a name other than its binder",
+        ));
+    }
+    if matches!(elem, Ty::Int { .. }) && binder_operand(expr, binder) {
+        return Err(unsupported("an integer element is not a Boolean predicate"));
+    }
+    Err(unsupported(POSITION_LIMIT))
+}
+
+fn mentions_other_param(expr: &RustExpr, binder: &str, signature: &Signature) -> bool {
+    let mut names = ForeignNames {
+        binder,
+        signature,
+        found: false,
+    };
+    names.visit_expr(expr);
+    names.found
+}
+
+struct ForeignNames<'a> {
+    binder: &'a str,
+    signature: &'a Signature,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for ForeignNames<'_> {
+    fn visit_expr(&mut self, expr: &'ast RustExpr) {
+        if self.found {
+            return;
+        }
+        if let RustExpr::Path(path) = expr
+            && path.attrs.is_empty()
+            && path.qself.is_none()
+            && let Some(ident) = path.path.get_ident()
+        {
+            let name = ident.to_string();
+            if name != self.binder
+                && self
+                    .signature
+                    .params()
+                    .iter()
+                    .any(|param| same_name(param, &name))
+            {
+                self.found = true;
+                return;
+            }
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+}
+
+fn relation_key(expr: &Expr, precondition: Option<&Expr>) -> Result<Option<usize>, FrontendError> {
+    if count_contains_param(expr) == 0 {
+        return Ok(None);
+    }
+    let peeled = peel_nots(expr);
+    let Expr::ContainsParam { key, .. } = peeled else {
+        return Err(unsupported(RELATION_MIX));
+    };
+    if count_contains_param(expr) != 1
+        || precondition.is_some_and(|guard| expr_mentions_param(guard, *key))
+    {
+        return Err(unsupported(RELATION_MIX));
+    }
+    Ok(Some(*key))
+}
+
+fn peel_nots(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Not(inner) => peel_nots(inner),
+        other => other,
+    }
+}
+
+fn count_contains_param(expr: &Expr) -> usize {
+    match expr {
+        Expr::ContainsParam { .. } => 1,
+        Expr::Not(inner) => count_contains_param(inner),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            count_contains_param(left).saturating_add(count_contains_param(right))
+        }
+        Expr::Lit(_)
+        | Expr::Var(_)
+        | Expr::Is(_, _)
+        | Expr::Cmp(_, _, _)
+        | Expr::Rem { .. }
+        | Expr::LenCmp { .. }
+        | Expr::LenEq { .. }
+        | Expr::Sorted(_)
+        | Expr::Contains { .. }
+        | Expr::Quant { .. } => 0,
+    }
+}
+
+fn expr_mentions_param(expr: &Expr, index: usize) -> bool {
+    match expr {
+        Expr::Var(param)
+        | Expr::Is(param, _)
+        | Expr::Cmp(param, _, _)
+        | Expr::Rem { param, .. }
+        | Expr::LenCmp { param, .. }
+        | Expr::LenEq { param, .. }
+        | Expr::Sorted(param)
+        | Expr::Contains { param, .. }
+        | Expr::Quant { param, .. } => *param == index,
+        Expr::ContainsParam { slice, key } => *slice == index || *key == index,
+        Expr::Lit(_) => false,
+        Expr::Not(inner) => expr_mentions_param(inner, index),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            expr_mentions_param(left, index) || expr_mentions_param(right, index)
+        }
+    }
+}
+
+fn read_slice_argument<'a>(
+    argument: &RustExpr,
+    types: &'a [Ty],
+) -> Result<(Vec<Value>, &'a [Ty]), SkippedReason> {
+    let (ty, rest) = types
+        .split_first()
+        .ok_or(SkippedReason::NonLiteralArguments)?;
+    let Ty::Slice { elem } = ty else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    let RustExpr::Reference(reference) = strip(argument) else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    if !reference.attrs.is_empty() || reference.mutability.is_some() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    let elements = match strip(&reference.expr) {
+        RustExpr::Array(array) => {
+            if !array.attrs.is_empty() {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            let mut elements = Vec::new();
+            for element in &array.elems {
+                elements
+                    .push(input_value(element, elem).ok_or(SkippedReason::NonLiteralArguments)?);
+            }
+            elements
+        }
+        RustExpr::Repeat(repeat) => {
+            if !repeat.attrs.is_empty() {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            let Some(len) = literal_index(&repeat.len).and_then(|len| usize::try_from(len).ok())
+            else {
+                return Err(SkippedReason::NonLiteralArguments);
+            };
+            if len > SLICE_REPEAT_CAP {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            let one = input_value(&repeat.expr, elem).ok_or(SkippedReason::NonLiteralArguments)?;
+            vec![one; len]
+        }
+        _ => return Err(SkippedReason::NonLiteralArguments),
+    };
+    Ok((vec![Value::Slice(elements)], rest))
 }

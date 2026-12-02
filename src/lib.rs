@@ -6,13 +6,21 @@
 //! type, `&str`, a named-field struct declared in the same file, a
 //! tuple of scalars (tuples may nest), a shared reference `&T`, or a
 //! fixed-length array `[T; N]` with `N` from 1 to 4 whose elements are
-//! `bool`, an integer, or an enum. A struct, tuple, or array argument
-//! expands into one axis per field path (`p.x`, `p.0`, `p[0]`) before
-//! the checks run; a shared reference is peeled so the axis is the
-//! referent. The signature line keeps the declaration. `&str` stays a
-//! string axis. `&mut`, a nested reference, a tuple pattern in a
-//! parameter, and a struct, tuple, array, or reference in return
-//! position are unsupported. Tuple structs, unit structs, and generic
+//! `bool`, an integer, or an enum, or a shared slice `&[T]` whose
+//! element is `bool` or an integer in that range. A struct, tuple, or
+//! array argument expands into one axis per field path (`p.x`, `p.0`,
+//! `p[0]`) before the checks run; a shared reference is peeled so the
+//! axis is the referent. A slice stays one declared argument. The body
+//! is read only through the projections it observes: `len` compared
+//! with a non-negative integer literal (including `is_empty`),
+//! `is_sorted`, `contains` of a literal, `iter().all` / `iter().any`
+//! of a per-element predicate, and `contains` of another parameter
+//! when that comparison is the whole body. Any other observation of
+//! the slice is an extraction limit; the signature is still read. The
+//! signature line keeps the declaration. `&str` stays a string axis.
+//! `&mut`, a nested reference, a tuple pattern in a parameter, and a
+//! struct, tuple, array, reference, or slice in return position are
+//! unsupported. Tuple structs, unit structs, and generic
 //! structs are unsupported. An integer domain is
 //! stated by a precondition guard or left as the type's range, split by
 //! the comparisons in the body. Supported integer types are `i8`–`i64`,
@@ -83,3 +91,4 @@ pub mod frontend;
 pub mod ir;
 pub mod report;
 pub mod semantics;
+mod slice;

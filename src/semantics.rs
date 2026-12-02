@@ -1,13 +1,15 @@
 //! Evaluates the IR and enumerates input domains in a fixed order.
 
 use crate::ir::{Arith, ArithOp, Expr, RemKind, Ty, Value, ValueExpr};
+use crate::slice::{self, is_sorted};
 
 /// Evaluate an expression whose variable indices are valid for the supplied inputs.
 ///
 /// # Panics
 ///
 /// Panics if an evaluated variable index is outside the supplied inputs,
-/// or if a variable used as a Boolean holds a non-Boolean value.
+/// if a variable used as a Boolean holds a non-Boolean value, or if a
+/// slice projection is evaluated on a value that is not a slice.
 #[must_use]
 pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
     match expr {
@@ -62,10 +64,66 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
             };
             remainder(*value, *modulus, *kind) == i128::from(*residue)
         }
+        Expr::LenCmp { param, op, value } => {
+            let len = slice_len(inputs, *param);
+            op.apply(len, *value)
+        }
+        Expr::LenEq { param, value } => slice_len(inputs, *param) == *value,
+        Expr::Sorted(param) => is_sorted(slice_elements(inputs, *param)),
+        Expr::Contains { param, key } => slice_elements(inputs, *param).contains(key),
+        Expr::ContainsParam { slice, key } => {
+            let Some(key) = inputs.get(*key) else {
+                panic!(
+                    "variable index {key} must be below input count {}",
+                    inputs.len()
+                );
+            };
+            slice_elements(inputs, *slice).contains(key)
+        }
+        Expr::Quant { param, kind, pred } => {
+            let elements = slice_elements(inputs, *param);
+            match kind {
+                crate::ir::QuantKind::All => elements
+                    .iter()
+                    .all(|element| slice::pred_holds(pred, element)),
+                crate::ir::QuantKind::Any => elements
+                    .iter()
+                    .any(|element| slice::pred_holds(pred, element)),
+            }
+        }
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
         Expr::Or(left, right) => eval(left, inputs) || eval(right, inputs),
     }
+}
+
+/// The length of the slice at `index`.
+///
+/// # Panics
+///
+/// Panics if `index` is outside `inputs` or does not hold a slice.
+fn slice_len(inputs: &[Value], index: usize) -> i128 {
+    let len = slice_elements(inputs, index).len();
+    i128::try_from(len)
+        .unwrap_or_else(|_| panic!("slice length {len} at variable index {index} must fit in i128"))
+}
+
+/// The elements of the slice at `index`.
+///
+/// # Panics
+///
+/// Panics if `index` is outside `inputs` or does not hold a slice.
+fn slice_elements(inputs: &[Value], index: usize) -> &[Value] {
+    let Some(value) = inputs.get(index) else {
+        panic!(
+            "variable index {index} must be below input count {}",
+            inputs.len()
+        );
+    };
+    let Value::Slice(elements) = value else {
+        panic!("variable index {index} must hold a slice value");
+    };
+    elements
 }
 
 /// The remainder `value` leaves with `modulus`.

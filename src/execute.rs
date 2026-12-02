@@ -619,20 +619,26 @@ fn read_log(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Summarises a failed build from its captured stderr: the first
-/// `error` line, or the last non-empty line when there is none,
+/// Summarises a failed build from its captured stderr.
+///
+/// Cargo's progress line ends with `\r`, so a diagnostic can share a
+/// `\n` line with the progress bar. Split on either, then keep one
+/// line: the first rustc `error[E…]` line, otherwise the first
+/// `error` line, otherwise the last non-empty line. The line is
 /// truncated so the report stays readable.
 fn summarize_compiler_errors(stderr: &str) -> String {
-    let first_error = stderr
-        .lines()
-        .find(|line| line.starts_with("error"))
-        .map(str::trim);
-    let fallback = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .map(str::trim);
-    let line = first_error.or(fallback).unwrap_or("unknown compiler error");
+    let lines: Vec<&str> = stderr
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .find(|line| line.starts_with("error["))
+        .or_else(|| lines.iter().find(|line| line.starts_with("error")))
+        .or_else(|| lines.last())
+        .copied()
+        .unwrap_or("unknown compiler error");
     line.chars().take(240).collect()
 }
 
@@ -761,8 +767,8 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .iter()
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
-        // `&str` is a parameter type, not a supported return type.
-        Ty::Str => None,
+        // `&str` and slices are parameter types, not supported return types.
+        Ty::Str | Ty::Slice { .. } => None,
     }
 }
 
@@ -970,6 +976,9 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
             format!("match {call} {{ {arms} }}")
         }
         Ty::Str => format!("format!(\"{{:?}}\", {call})"),
+        Ty::Slice { .. } => {
+            return Err("slice return types have no harness output form".to_owned());
+        }
     })
 }
 
@@ -1001,7 +1010,7 @@ fn render_arguments(signature: &Signature, inputs: &[Value]) -> Result<String, S
 /// value.
 fn render_shape(shape: &ArgShape, cursor: &mut ArgCursor<'_>) -> Result<String, String> {
     match shape {
-        ArgShape::Leaf => {
+        ArgShape::Leaf | ArgShape::Slice => {
             let (ty, value) = cursor.next_leaf()?;
             argument_literal(value, ty)
         }
@@ -1056,8 +1065,35 @@ fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
                 Ok(format!("{value}{name}"))
             }
         }
+        (Value::Slice(elements), Ty::Slice { elem }) => render_slice_literal(elements, elem),
         _ => Ok(value.render()),
     }
+}
+
+fn render_slice_literal(elements: &[Value], elem: &Ty) -> Result<String, String> {
+    if elements.is_empty() {
+        return Ok("&[]".to_owned());
+    }
+    let repeated = elements.len() >= 2
+        && elements
+            .iter()
+            .skip(1)
+            .all(|element| elements.first().is_some_and(|first| first == element));
+    if repeated {
+        let Some(first) = elements.first() else {
+            return Ok("&[]".to_owned());
+        };
+        return Ok(format!(
+            "&[{}; {}]",
+            argument_literal(first, elem)?,
+            elements.len()
+        ));
+    }
+    let mut parts = Vec::new();
+    for element in elements {
+        parts.push(argument_literal(element, elem)?);
+    }
+    Ok(format!("&[{}]", parts.join(", ")))
 }
 
 /// The crate path: the harness depends on the target crate by
@@ -1123,7 +1159,7 @@ fn run_crate(
 fn enum_in_signature(signature: &Signature) -> Option<String> {
     let enum_name = |ty: &Ty| match ty {
         Ty::Enum { name, .. } => Some(name.clone()),
-        Ty::Bool | Ty::Option(_) | Ty::Int { .. } | Ty::Str => None,
+        Ty::Bool | Ty::Option(_) | Ty::Int { .. } | Ty::Str | Ty::Slice { .. } => None,
     };
     signature
         .param_types()
@@ -1492,6 +1528,14 @@ mod tests {
         let stderr = "   Compiling harness v0.0.0\nerror[E0308]: mismatched types\n  --> src/main.rs:3:5\nerror: aborting due to 1 previous error\n";
         assert_eq!(
             summarize_compiler_errors(stderr),
+            "error[E0308]: mismatched types"
+        );
+        // A progress rewrite ends at `\r`, so the diagnostic shares
+        // that `\n` line. The rustc line still wins over cargo's
+        // `could not compile` wrapper.
+        let glued = "    Building [                             ] 0/1: harness(bin)\rerror[E0308]: mismatched types\n  --> src/main.rs:3:5\nerror: could not compile `harness` due to 1 previous error\n";
+        assert_eq!(
+            summarize_compiler_errors(glued),
             "error[E0308]: mismatched types"
         );
         assert_eq!(summarize_compiler_errors(""), "unknown compiler error");

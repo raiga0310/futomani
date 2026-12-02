@@ -329,6 +329,13 @@ pub fn run(
     if let Some(reason) = generic_target_reason(implementation_source, signature.name()) {
         return ExecutionSection::Unavailable { reason };
     }
+    if signature.params().iter().any(|param| param.contains('.')) {
+        return ExecutionSection::Unavailable {
+            reason: "struct arguments are expanded into field paths for diagnosis; the harness \
+                     cannot rebuild the struct value"
+                .to_owned(),
+        };
+    }
     let tested = dedupe_tests(tests);
     let (samples, samples_note) = if options.sample_stated {
         stated_samples(signature, &tested)

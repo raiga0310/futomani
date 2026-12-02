@@ -3,10 +3,16 @@
 //!
 //! Parameters may be `bool`, `Option<bool>`, an enum declared in the
 //! same file (attributes such as `#[derive]` are allowed), an integer
-//! type, or `&str`. An integer domain is stated by a precondition guard
-//! or left as the type's range, split by the comparisons in the body.
-//! `&str` is compared only with string literals. The return type may be
-//! `bool`, `Option<bool>`, a declared enum, or an integer type.
+//! type, `&str`, or a named-field struct declared in the same file. A
+//! struct argument expands into one axis per field path (`p.x`,
+//! `w.inner.x`) before the checks run; the signature line keeps the
+//! declaration. Tuple structs, unit structs, generic structs, and a
+//! struct in return position are unsupported. An integer domain is
+//! stated by a precondition guard or left as the type's range, split by
+//! the comparisons in the body. A struct field's integer domain is
+//! inferred from those comparisons and the tests. `&str` is compared
+//! only with string literals. The return type may be `bool`,
+//! `Option<bool>`, a declared enum, or an integer type.
 //!
 //! A type parameter on the target is instantiated from the tests before
 //! those checks run: a turbofish, else a type ascription on the

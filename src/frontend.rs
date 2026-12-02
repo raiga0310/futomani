@@ -9,14 +9,14 @@ use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
     BinOp, Expr as RustExpr, ExprCall, Fields, FnArg, GenericArgument, GenericParam, Item,
-    ItemEnum, ItemFn, Lit, Macro, Pat, PathArguments, ReturnType, Stmt, Token, Type,
+    ItemEnum, ItemFn, ItemStruct, Lit, Macro, Pat, PathArguments, ReturnType, Stmt, Token, Type,
     TypeParamBound, UnOp, WherePredicate,
 };
 
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
-    Arith, ArithOp, Body, CmpOp, Expr, Function, IntDomain, RemKind, Signature, Ty, Value,
-    ValueExpr,
+    ArgShape, Arith, ArithOp, Body, CmpOp, Expr, Function, IntDomain, RemKind, Signature, Ty,
+    Value, ValueExpr,
 };
 use crate::semantics::eval;
 
@@ -353,16 +353,18 @@ impl ParsedImplementation {
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for excessive nesting, a shebang, file attributes, items other than functions and enum
-/// declarations, an absent or ambiguous target, or an unsupported target declaration or signature.
+/// for excessive nesting, a shebang, file attributes, items other than functions, enum
+/// declarations, and named-field struct declarations, an absent or ambiguous target, or an
+/// unsupported target declaration or signature.
 pub fn parse_implementation(
     source: &str,
     target: &str,
 ) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
     let enums = file_enums(&file)?;
+    let structs = file_structs(&file, &enums)?;
     let function = find_target(&file, target)?;
-    lower_function_with(function, &enums)
+    lower_function_with(function, &enums, &structs)
 }
 
 /// The concrete signature diagnosed for a generic target.
@@ -431,6 +433,9 @@ pub fn parse_instantiated(
     let Ok(enums) = file_enums(&file) else {
         return Err(original);
     };
+    let Ok(structs) = file_structs(&file, &enums) else {
+        return Err(original);
+    };
     let Some(function) = find_target(&file, target).ok() else {
         return Err(original);
     };
@@ -441,12 +446,12 @@ pub fn parse_instantiated(
             let mut function = function.clone();
             function.sig.generics = syn::Generics::default();
             Ok(Instantiated {
-                implementation: lower_function_with(&function, &enums)?,
+                implementation: lower_function_with(&function, &enums, &structs)?,
                 instantiation: None,
             })
         }
         GenericsClass::Params(names) => {
-            instantiate(function, tests, implementation, &names, &enums)
+            instantiate(function, tests, implementation, &names, &enums, &structs)
         }
     }
 }
@@ -467,6 +472,7 @@ fn find_target<'a>(file: &'a syn::File, target: &str) -> Result<&'a ItemFn, Fron
 fn lower_function_with(
     function: &ItemFn,
     enums: &[Ty],
+    structs: &[StructDecl],
 ) -> Result<ParsedImplementation, FrontendError> {
     // Integer domains come from the body's precondition guards: the
     // guards are read first, and the domains they determine are what
@@ -480,7 +486,7 @@ fn lower_function_with(
         bool_atoms = outcome.bool_atoms;
         guard_domains = outcome.domains;
     }
-    let (mut signature, body_literals) = lower_signature(function, enums, &guard_domains)?;
+    let (mut signature, body_literals) = lower_signature(function, enums, structs, &guard_domains)?;
     if let Some((first, rest)) = bool_atoms.split_first() {
         let lower = |atom: &RustExpr| {
             parse_condition(atom, &signature, true).map_err(|error| match error {
@@ -635,7 +641,13 @@ fn instantiate(
     implementation: &str,
     names: &[String],
     enums: &[Ty],
+    structs: &[StructDecl],
 ) -> Result<Instantiated, FrontendError> {
+    if signature_mentions_struct(&function.sig, structs) {
+        return Err(unsupported(
+            "generic functions that use struct types are unsupported",
+        ));
+    }
     let enum_names = enum_names(enums);
     let open_params = open_parameters(function, names);
     let target_name = function.sig.ident.to_string();
@@ -658,7 +670,15 @@ fn instantiate(
     let generic_signature = render_signature(&function.sig);
     let mut concrete = function.clone();
     apply_substitution(&mut concrete, &substitution);
-    let parsed = lower_function_with(&concrete, enums).map_err(|error| match error {
+    if substitution
+        .values()
+        .any(|ty| type_mentions_struct(ty, structs))
+    {
+        return Err(unsupported(
+            "instantiating a type parameter as a struct is unsupported",
+        ));
+    }
+    let parsed = lower_function_with(&concrete, enums, structs).map_err(|error| match error {
         FrontendError::Unsupported(reason) => unsupported(format!(
             "instantiated type is outside the supported subset: {reason}"
         )),
@@ -672,6 +692,41 @@ fn instantiate(
             concrete_signature,
         }),
     })
+}
+
+fn signature_mentions_struct(signature: &syn::Signature, structs: &[StructDecl]) -> bool {
+    signature
+        .inputs
+        .iter()
+        .any(|arg| matches!(arg, FnArg::Typed(arg) if type_mentions_struct(&arg.ty, structs)))
+        || matches!(&signature.output, ReturnType::Type(_, ty) if type_mentions_struct(ty, structs))
+}
+
+fn type_mentions_struct(ty: &Type, structs: &[StructDecl]) -> bool {
+    match ty {
+        Type::Path(path) => path.path.segments.iter().any(|segment| {
+            structs
+                .iter()
+                .any(|decl| segment.ident == decl.name)
+                || match &segment.arguments {
+                    PathArguments::AngleBracketed(args) => args.args.iter().any(|arg| {
+                        matches!(arg, GenericArgument::Type(inner) if type_mentions_struct(inner, structs))
+                    }),
+                    PathArguments::Parenthesized(args) => {
+                        args.inputs.iter().any(|ty| type_mentions_struct(ty, structs))
+                            || matches!(&args.output, ReturnType::Type(_, ty) if type_mentions_struct(ty, structs))
+                    }
+                    PathArguments::None => false,
+                }
+        }),
+        Type::Reference(reference) => type_mentions_struct(&reference.elem, structs),
+        Type::Paren(inner) => type_mentions_struct(&inner.elem, structs),
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|elem| type_mentions_struct(elem, structs)),
+        _ => false,
+    }
 }
 
 fn enum_names(enums: &[Ty]) -> Vec<String> {
@@ -1792,13 +1847,13 @@ fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
         .iter()
         .filter_map(|item| match item {
             Item::Fn(function) => Some(Ok(function)),
-            Item::Enum(_) => None,
+            Item::Enum(_) | Item::Struct(_) => None,
             // A #[cfg(test)] module is test code, not part of the
             // implementation: it never hides a second definition of
             // the target, and parse_embedded_tests reads it separately.
             Item::Mod(module) if is_test_module(module) => None,
             _ => Some(Err(unsupported(
-                "expected only top-level functions and enum declarations",
+                "expected only top-level functions, enum declarations, and struct declarations",
             ))),
         })
         .collect()
@@ -1842,6 +1897,75 @@ fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
     Ok(enums)
 }
 
+/// Collects named-field struct declarations. Tuple structs, unit
+/// structs, and generic structs are rejected: they are not expanded
+/// into field paths. Visibility and attributes are ignored, as they
+/// are for enums. Field types are checked when a parameter uses the
+/// struct, so an unused struct with an unsupported field does not
+/// by itself reject the file.
+fn file_structs(file: &syn::File, enums: &[Ty]) -> Result<Vec<StructDecl>, FrontendError> {
+    let mut structs = Vec::new();
+    for item in &file.items {
+        let Item::Struct(declaration) = item else {
+            continue;
+        };
+        let decl = lower_struct(declaration)?;
+        if structs
+            .iter()
+            .any(|other: &StructDecl| other.name == decl.name)
+            || enums
+                .iter()
+                .any(|ty| matches!(ty, Ty::Enum { name, .. } if name == &decl.name))
+        {
+            return Err(unsupported(format!("duplicate type name `{}`", decl.name)));
+        }
+        structs.push(decl);
+    }
+    Ok(structs)
+}
+
+fn lower_struct(declaration: &ItemStruct) -> Result<StructDecl, FrontendError> {
+    if !declaration.generics.params.is_empty() || declaration.generics.where_clause.is_some() {
+        return Err(unsupported("generic structs are unsupported"));
+    }
+    let named = match &declaration.fields {
+        Fields::Unnamed(_) => {
+            return Err(unsupported(
+                "tuple structs are unsupported; only structs with named fields can be expanded into axes",
+            ));
+        }
+        Fields::Unit => {
+            return Err(unsupported(
+                "unit structs are unsupported; only structs with named fields can be expanded into axes",
+            ));
+        }
+        Fields::Named(named) if named.named.is_empty() => {
+            return Err(unsupported(
+                "expected a struct with at least one named field",
+            ));
+        }
+        Fields::Named(named) => named,
+    };
+    let mut fields = Vec::with_capacity(named.named.len());
+    for field in &named.named {
+        let Some(name) = field.ident.as_ref() else {
+            return Err(unsupported("expected a struct with named fields"));
+        };
+        let name = name.to_string();
+        if fields
+            .iter()
+            .any(|(other, _): &(String, Type)| same_name(other, &name))
+        {
+            return Err(unsupported(format!("duplicate field name `{name}`")));
+        }
+        fields.push((name, field.ty.clone()));
+    }
+    Ok(StructDecl {
+        name: declaration.ident.to_string(),
+        fields,
+    })
+}
+
 fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
     if !declaration.generics.params.is_empty() || declaration.generics.where_clause.is_some() {
         return Err(unsupported("expected an enum declaration without generics"));
@@ -1872,7 +1996,7 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
-    let (signature, _) = lower_signature(function, &[], &[])?;
+    let (signature, _) = lower_signature(function, &[], &[], &[])?;
     let body = lower_body(function, &signature)?;
     Ok(Function { signature, body })
 }
@@ -1880,6 +2004,7 @@ fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
 fn lower_signature(
     function: &ItemFn,
     enums: &[Ty],
+    structs: &[StructDecl],
     domains: &[(String, i64, i64)],
 ) -> Result<(Signature, Vec<Vec<i64>>), FrontendError> {
     check_function_declaration(function)?;
@@ -1888,23 +2013,7 @@ fn lower_signature(
             "attributes on Boolean functions are unsupported",
         ));
     }
-
-    let literals: Vec<Vec<i64>> = function
-        .sig
-        .inputs
-        .iter()
-        .map(|arg| match arg {
-            FnArg::Typed(arg) => match arg.pat.as_ref() {
-                Pat::Ident(pattern) => {
-                    body_comparison_literals(function, &pattern.ident.to_string())
-                }
-                _ => Vec::new(),
-            },
-            FnArg::Receiver(_) => Vec::new(),
-        })
-        .collect();
-    let signature = parse_signature(&function.sig, enums, domains, &literals)?;
-    Ok((signature, literals))
+    parse_signature(&function.sig, function, enums, structs, domains)
 }
 
 fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
@@ -1973,23 +2082,18 @@ fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr,
             if let Some(value) = literal_value(expr, signature.return_ty(), false) {
                 return Ok(ValueExpr::Const(value));
             }
-            if let RustExpr::Path(path) = expr {
-                if path.attrs.is_empty() && path.qself.is_none() {
-                    if let Some(ident) = path.path.get_ident() {
-                        let name = ident.to_string();
-                        if let Some(index) = signature
-                            .params()
-                            .iter()
-                            .position(|param| same_name(param, &name))
-                        {
-                            let same = signature
-                                .param_types()
-                                .get(index)
-                                .is_some_and(|ty| ty.same_type(signature.return_ty()));
-                            if same {
-                                return Ok(ValueExpr::Param(index));
-                            }
-                        }
+            if let Some(name) = axis_name(expr) {
+                if let Some(index) = signature
+                    .params()
+                    .iter()
+                    .position(|param| same_name(param, &name))
+                {
+                    let same = signature
+                        .param_types()
+                        .get(index)
+                        .is_some_and(|ty| ty.same_type(signature.return_ty()));
+                    if same {
+                        return Ok(ValueExpr::Param(index));
                     }
                 }
             }
@@ -2030,11 +2134,10 @@ fn parse_arith(expr: &RustExpr, signature: &Signature) -> Result<Option<Arith>, 
             Ok(Some(Arith::Bin(op, Box::new(left), Box::new(right))))
         }
         RustExpr::Lit(_) => Ok(int_literal(expr, signature.return_ty()).map(Arith::Lit)),
-        RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
-            let Some(ident) = path.path.get_ident() else {
+        RustExpr::Path(_) | RustExpr::Field(_) => {
+            let Some(name) = axis_name(expr) else {
                 return Ok(None);
             };
-            let name = ident.to_string();
             let Some(index) = signature
                 .params()
                 .iter()
@@ -2080,20 +2183,26 @@ fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
 
 fn parse_signature(
     signature: &syn::Signature,
+    function: &ItemFn,
     enums: &[Ty],
+    structs: &[StructDecl],
     domains: &[(String, i64, i64)],
-    literals: &[Vec<i64>],
-) -> Result<Signature, FrontendError> {
+) -> Result<(Signature, Vec<Vec<i64>>), FrontendError> {
+    // The limit counts declared arguments. Expanding a struct into
+    // field paths may produce more than four analysis parameters;
+    // the candidate row cap handles that product.
     if !(1..=4).contains(&signature.inputs.len()) {
         return Err(unsupported("expected one to four parameters"));
     }
     let ReturnType::Type(_, return_type) = &signature.output else {
         return Err(unsupported("expected a return type"));
     };
-    let return_ty = parse_return_type(return_type, enums)?;
-    let mut params = Vec::with_capacity(signature.inputs.len());
-    let mut param_types = Vec::with_capacity(signature.inputs.len());
-    for (index, arg) in signature.inputs.iter().enumerate() {
+    let return_ty = parse_return_type(return_type, enums, structs)?;
+    let mut params = Vec::new();
+    let mut param_types = Vec::new();
+    let mut literals = Vec::new();
+    let mut shapes = Vec::new();
+    for arg in &signature.inputs {
         let FnArg::Typed(arg) = arg else {
             return Err(unsupported("receiver parameters are unsupported"));
         };
@@ -2113,24 +2222,155 @@ fn parse_signature(
         }
         if !arg.attrs.is_empty() {
             return Err(unsupported(
-                "expected an unannotated bool, Option<bool>, &str, declared enum, or integer parameter",
+                "expected an unannotated bool, Option<bool>, &str, declared enum, integer, or struct parameter",
             ));
         }
-        let param_literals: &[i64] = literals.get(index).map_or(&[], |values| values.as_slice());
-        let ty = parse_type(&arg.ty, &name, enums, domains, param_literals)?;
-        params.push(name);
-        param_types.push(ty);
+        let expanded = expand_parameter(&name, &arg.ty, function, enums, structs, domains)?;
+        for field in &expanded.names {
+            if params.iter().any(|param| same_name(param, field)) {
+                return Err(unsupported(format!("duplicate parameter name `{field}`")));
+            }
+        }
+        params.extend(expanded.names);
+        param_types.extend(expanded.types);
+        literals.extend(expanded.literals);
+        shapes.push(expanded.shape);
     }
+    if params.is_empty() {
+        return Err(unsupported(
+            "expected a struct parameter with at least one field",
+        ));
+    }
+    let expanded = shapes.iter().any(|shape| !matches!(shape, ArgShape::Leaf));
     // The domains' row product is deliberately not gated here: a
     // product past the candidate cap still yields a signature, and
     // the row-independent checks run on it.
-    Ok(Signature {
-        name: signature.ident.to_string(),
-        params,
-        param_types,
-        return_ty,
-        precondition: None,
+    Ok((
+        Signature {
+            name: signature.ident.to_string(),
+            params,
+            param_types,
+            return_ty,
+            precondition: None,
+            source_header: expanded.then(|| render_signature(signature)),
+            arg_shapes: if expanded { shapes } else { Vec::new() },
+        },
+        literals,
+    ))
+}
+
+/// One declared argument after struct fields have been flattened.
+struct ExpandedParam {
+    names: Vec<String>,
+    types: Vec<Ty>,
+    literals: Vec<Vec<i64>>,
+    shape: ArgShape,
+}
+
+/// A named-field struct declared in the implementation file.
+struct StructDecl {
+    name: String,
+    fields: Vec<(String, Type)>,
+}
+
+fn expand_parameter(
+    name: &str,
+    ty: &Type,
+    function: &ItemFn,
+    enums: &[Ty],
+    structs: &[StructDecl],
+    domains: &[(String, i64, i64)],
+) -> Result<ExpandedParam, FrontendError> {
+    if let Some(decl) = struct_named(ty, structs) {
+        let mut stack = Vec::new();
+        return expand_struct(decl, name, function, enums, structs, &mut stack);
+    }
+    let literals = body_comparison_literals(function, name);
+    let ty = parse_type(ty, name, enums, domains, &literals)?;
+    Ok(ExpandedParam {
+        names: vec![name.to_owned()],
+        types: vec![ty],
+        literals: vec![literals],
+        shape: ArgShape::Leaf,
     })
+}
+
+/// Flattens a struct into field-path parameters. Integer fields take
+/// an inferred domain: a guard does not state a span for a field.
+fn expand_struct(
+    decl: &StructDecl,
+    prefix: &str,
+    function: &ItemFn,
+    enums: &[Ty],
+    structs: &[StructDecl],
+    stack: &mut Vec<String>,
+) -> Result<ExpandedParam, FrontendError> {
+    if stack.iter().any(|seen| seen == &decl.name) {
+        return Err(unsupported(format!(
+            "struct `{}` recurses through its fields",
+            decl.name
+        )));
+    }
+    stack.push(decl.name.clone());
+    let mut names = Vec::new();
+    let mut types = Vec::new();
+    let mut literals = Vec::new();
+    let mut fields = Vec::new();
+    for (field_name, field_ty) in &decl.fields {
+        let path = format!("{prefix}.{field_name}");
+        if let Some(nested) = struct_named(field_ty, structs) {
+            let inner = expand_struct(nested, &path, function, enums, structs, stack)?;
+            names.extend(inner.names);
+            types.extend(inner.types);
+            literals.extend(inner.literals);
+            fields.push((field_name.clone(), inner.shape));
+            continue;
+        }
+        let field_literals = body_comparison_literals(function, &path);
+        let ty =
+            parse_type(field_ty, &path, enums, &[], &field_literals).map_err(
+                |error| match error {
+                    FrontendError::Unsupported(reason) => {
+                        unsupported(format!("field `{path}`: {reason}"))
+                    }
+                    parse @ FrontendError::Parse(_) => parse,
+                },
+            )?;
+        names.push(path);
+        types.push(ty);
+        literals.push(field_literals);
+        fields.push((field_name.clone(), ArgShape::Leaf));
+    }
+    stack.pop();
+    Ok(ExpandedParam {
+        names,
+        types,
+        literals,
+        shape: ArgShape::Struct {
+            name: decl.name.clone(),
+            fields,
+        },
+    })
+}
+
+fn struct_named<'a>(ty: &Type, structs: &'a [StructDecl]) -> Option<&'a StructDecl> {
+    let name = plain_type_ident(ty)?;
+    structs.iter().find(|decl| decl.name == name)
+}
+
+/// The single identifier of a type path with no arguments, if it is one.
+fn plain_type_ident(ty: &Type) -> Option<String> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.last()?;
+    if !matches!(segment.arguments, PathArguments::None) {
+        return None;
+    }
+    Some(segment.ident.to_string())
 }
 
 /// The value range of a supported integer type name, if it is one.
@@ -2153,7 +2393,7 @@ fn int_type_range(name: &str) -> Option<(i64, i64)> {
 /// return type carries no domain: candidates draw their constants
 /// from the tests and the body instead (design R2), and the domain
 /// field is never enumerated for a return type.
-fn parse_return_type(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
+fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<Ty, FrontendError> {
     if is_bool(ty) {
         return Ok(Ty::Bool);
     }
@@ -2193,6 +2433,9 @@ fn parse_return_type(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
         ));
     }
     let name = segment.ident.to_string();
+    if structs.iter().any(|decl| decl.name == name) {
+        return Err(unsupported("struct return types are unsupported"));
+    }
     if let Some(ty) = enums
         .iter()
         .find(|ty| matches!(ty, Ty::Enum { name: other, .. } if *other == name))
@@ -2330,19 +2573,7 @@ fn parse_condition(
 ) -> Result<Expr, FrontendError> {
     match expr {
         RustExpr::Lit(_) => bool_literal(expr).map(Expr::Lit),
-        RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
-            let ident = path
-                .path
-                .get_ident()
-                .ok_or_else(|| unsupported("expected a parameter name without path qualifiers"))?;
-            let name = ident.to_string();
-            signature
-                .params()
-                .iter()
-                .position(|param| same_name(param, &name))
-                .map(Expr::Var)
-                .ok_or_else(|| unsupported(format!("unknown parameter `{name}`")))
-        }
+        RustExpr::Path(_) | RustExpr::Field(_) => param_var(expr, signature),
         RustExpr::Paren(paren) if paren.attrs.is_empty() => {
             parse_condition(&paren.expr, signature, allow_ordering)
         }
@@ -2681,18 +2912,44 @@ fn one_place(expr: &RustExpr, ctx: &MatchCtx<'_>) -> Result<Place, FrontendError
 }
 
 fn parameter_index(expr: &RustExpr, signature: &Signature) -> Option<usize> {
-    let expr = strip_expr(expr);
-    let RustExpr::Path(path) = expr else {
-        return None;
-    };
-    if !path.attrs.is_empty() || path.qself.is_some() {
-        return None;
-    }
-    let name = path.path.get_ident()?.to_string();
+    let name = axis_name(expr)?;
     signature
         .params()
         .iter()
         .position(|param| same_name(param, &name))
+}
+
+/// The analysis parameter named by an expression: a bare parameter,
+/// or a field chain such as `p.x` or `w.inner.x`.
+fn axis_name(expr: &RustExpr) -> Option<String> {
+    match strip_expr(expr) {
+        RustExpr::Reference(reference) if reference.attrs.is_empty() => axis_name(&reference.expr),
+        RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
+            path.path.get_ident().map(ToString::to_string)
+        }
+        RustExpr::Field(field) if field.attrs.is_empty() => {
+            let base = axis_name(&field.base)?;
+            let syn::Member::Named(member) = &field.member else {
+                return None;
+            };
+            Some(format!("{base}.{member}"))
+        }
+        _ => None,
+    }
+}
+
+fn param_var(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendError> {
+    let Some(name) = axis_name(expr) else {
+        return Err(unsupported(
+            "expected a parameter name without path qualifiers",
+        ));
+    };
+    signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))
+        .map(Expr::Var)
+        .ok_or_else(|| unsupported(format!("unknown parameter `{name}`")))
 }
 
 fn strip_expr(expr: &RustExpr) -> &RustExpr {
@@ -3316,14 +3573,7 @@ fn parse_bool_equality(
 }
 
 fn bool_parameter(expr: &RustExpr, signature: &Signature) -> Option<usize> {
-    let RustExpr::Path(path) = expr else {
-        return None;
-    };
-    if !path.attrs.is_empty() || path.qself.is_some() {
-        return None;
-    }
-    let ident = path.path.get_ident()?;
-    let name = ident.to_string();
+    let name = axis_name(expr)?;
     let index = signature
         .params()
         .iter()
@@ -3396,16 +3646,9 @@ fn remainder_from_param(
     signature: &Signature,
     kind: RemKind,
 ) -> Result<Option<RemainderOperand>, FrontendError> {
-    let RustExpr::Path(path) = parameter else {
+    let Some(name) = axis_name(parameter) else {
         return Ok(None);
     };
-    if !path.attrs.is_empty() || path.qself.is_some() {
-        return Ok(None);
-    }
-    let Some(ident) = path.path.get_ident() else {
-        return Ok(None);
-    };
-    let name = ident.to_string();
     let Some(index) = signature
         .params()
         .iter()
@@ -3464,7 +3707,8 @@ fn remainder_predicate(
 }
 
 /// Lowers `param == literal` (or `!=`) for a non-Boolean parameter
-/// to a point predicate. Either side may hold the parameter.
+/// to a point predicate. Either side may hold the parameter, and the
+/// parameter may be a field path such as `c.tier`.
 fn parse_point_predicate(
     left: &RustExpr,
     right: &RustExpr,
@@ -3472,16 +3716,9 @@ fn parse_point_predicate(
     negate: bool,
 ) -> Result<Expr, FrontendError> {
     for (parameter, literal) in [(left, right), (right, left)] {
-        let RustExpr::Path(path) = parameter else {
+        let Some(name) = axis_name(parameter) else {
             continue;
         };
-        if !path.attrs.is_empty() || path.qself.is_some() {
-            continue;
-        }
-        let Some(ident) = path.path.get_ident() else {
-            continue;
-        };
-        let name = ident.to_string();
         let Some(index) = signature
             .params()
             .iter()
@@ -3530,6 +3767,7 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
 
 /// Lowers `param <op> literal` (or the mirrored form) for an integer
 /// parameter to an ordering predicate, on the precondition path.
+/// A field path such as `p.x` names the expanded parameter.
 fn parse_ordering_predicate(
     left: &RustExpr,
     right: &RustExpr,
@@ -3537,16 +3775,9 @@ fn parse_ordering_predicate(
     op: CmpOp,
 ) -> Result<Expr, FrontendError> {
     for (parameter, literal, op) in [(left, right, op), (right, left, op.flipped())] {
-        let RustExpr::Path(path) = parameter else {
+        let Some(name) = axis_name(parameter) else {
             continue;
         };
-        if !path.attrs.is_empty() || path.qself.is_some() {
-            continue;
-        }
-        let Some(ident) = path.path.get_ident() else {
-            continue;
-        };
-        let name = ident.to_string();
         let Some(index) = signature
             .params()
             .iter()
@@ -4116,23 +4347,10 @@ fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i64>) 
 }
 
 /// Whether an expression is just the named parameter, optionally
-/// behind a reference or parentheses.
+/// behind a reference or parentheses. A field chain (`p.x`,
+/// `w.inner.x`) names the expanded parameter of that path.
 fn is_param_expr(expr: &RustExpr, param: &str) -> bool {
-    let expr = match expr {
-        RustExpr::Reference(reference) => &reference.expr,
-        RustExpr::Paren(paren) => &paren.expr,
-        other => other,
-    };
-    let RustExpr::Path(path) = expr else {
-        return false;
-    };
-    if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 1 {
-        return false;
-    }
-    path.path
-        .segments
-        .last()
-        .is_some_and(|segment| same_name(&segment.ident.to_string(), param))
+    axis_name(expr).is_some_and(|name| same_name(&name, param))
 }
 
 /// Which scrutinee slot is the named parameter. Remainder slots are
@@ -4775,17 +4993,38 @@ impl<'a> TestReader<'a> {
     }
 
     /// Reads a target call's arguments as literal input values.
+    ///
+    /// A signature that was not expanded still takes one literal per
+    /// analysis parameter. An expanded struct argument is one source
+    /// argument; its literal is flattened into field-path order.
     fn read_inputs(&self, call: &ExprCall) -> Result<Vec<Value>, SkippedReason> {
-        if call.args.len() != self.target.arity() {
+        if self.target.arg_shapes.is_empty() {
+            if call.args.len() != self.target.arity() {
+                return Err(SkippedReason::UnsupportedAssertion);
+            }
+            return call
+                .args
+                .iter()
+                .zip(self.target.param_types())
+                .map(|(argument, ty)| {
+                    input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)
+                })
+                .collect();
+        }
+        if call.args.len() != self.target.arg_shapes.len() {
             return Err(SkippedReason::UnsupportedAssertion);
         }
-        call.args
-            .iter()
-            .zip(self.target.param_types())
-            .map(|(argument, ty)| {
-                input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)
-            })
-            .collect()
+        let mut values = Vec::new();
+        let mut types = self.target.param_types();
+        for (argument, shape) in call.args.iter().zip(&self.target.arg_shapes) {
+            let (read, rest) = read_shaped(argument, shape, types)?;
+            values.extend(read);
+            types = rest;
+        }
+        if !types.is_empty() {
+            return Err(SkippedReason::NonLiteralArguments);
+        }
+        Ok(values)
     }
 
     /// Binds a `let` into the environment. A literal table becomes
@@ -5493,6 +5732,77 @@ impl VisitMut for Substitution<'_> {
 
 fn substitute(expr: &mut RustExpr, values: &HashMap<String, RustExpr>) {
     Substitution { values }.visit_expr_mut(expr);
+}
+
+/// Reads one declared argument according to its shape, consuming the
+/// analysis types that shape owns. The leftover types belong to the
+/// arguments that follow.
+fn read_shaped<'a>(
+    argument: &RustExpr,
+    shape: &ArgShape,
+    types: &'a [Ty],
+) -> Result<(Vec<Value>, &'a [Ty]), SkippedReason> {
+    match shape {
+        ArgShape::Leaf => {
+            let (ty, rest) = types
+                .split_first()
+                .ok_or(SkippedReason::NonLiteralArguments)?;
+            let value = input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)?;
+            Ok((vec![value], rest))
+        }
+        ArgShape::Struct { name, fields } => read_struct_literal(argument, name, fields, types),
+    }
+}
+
+/// Reads `Name { field: literal, ... }` in declaration order.
+///
+/// `..` update syntax skips the case before the fields are checked,
+/// including when it appears inside a nested literal. A field written
+/// `Point { x, y }` has already had its names substituted.
+fn read_struct_literal<'a>(
+    argument: &RustExpr,
+    name: &str,
+    fields: &[(String, ArgShape)],
+    mut types: &'a [Ty],
+) -> Result<(Vec<Value>, &'a [Ty]), SkippedReason> {
+    let RustExpr::Struct(literal) = strip(argument) else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    if literal.dot2_token.is_some() || literal.rest.is_some() {
+        return Err(SkippedReason::StructUpdate);
+    }
+    if !literal.attrs.is_empty() || literal.qself.is_some() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    let Some(ident) = literal.path.get_ident() else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    if !same_name(&ident.to_string(), name) || literal.fields.len() != fields.len() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    let mut values = Vec::new();
+    for (field_name, field_shape) in fields {
+        let mut found = None;
+        for field in &literal.fields {
+            let syn::Member::Named(member) = &field.member else {
+                return Err(SkippedReason::NonLiteralArguments);
+            };
+            if !same_name(&member.to_string(), field_name) {
+                continue;
+            }
+            if found.is_some() || !field.attrs.is_empty() {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            found = Some(&field.expr);
+        }
+        let Some(expr) = found else {
+            return Err(SkippedReason::NonLiteralArguments);
+        };
+        let (read, rest) = read_shaped(expr, field_shape, types)?;
+        values.extend(read);
+        types = rest;
+    }
+    Ok((values, types))
 }
 
 /// Reads one call argument as a literal value of the parameter's

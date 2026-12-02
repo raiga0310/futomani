@@ -313,9 +313,14 @@ fn row_product(types: &[Ty]) -> Option<u64> {
 /// no candidates, so the candidate checks report Unsupported while
 /// the row-independent checks still run.
 ///
+/// A struct parameter can expand into more than four field paths.
+/// The generator follows that list; the 64-row cap is what stops a
+/// product that is too large. The all-Boolean [`generate`] stays at
+/// four parameters because its tables are `u16`.
+///
 /// # Panics
 ///
-/// Panics if the parameter count is outside 1 through 4.
+/// Panics if there are no parameters.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together, as in generate. Operand sizes reference completed layers, whose ranges contain only initialized entries."
@@ -326,8 +331,8 @@ fn row_product(types: &[Ty]) -> Option<u64> {
 )]
 pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> CandidateSpace {
     assert!(
-        (1..=4).contains(&types.len()),
-        "parameter count must be 1 through 4, got {}",
+        !types.is_empty(),
+        "parameter count must be at least 1, got {}",
         types.len()
     );
     let product = row_product(types);
@@ -525,9 +530,12 @@ struct ValuedEntry {
 /// [`generate_typed`]: the returned space is marked
 /// [`ValuedCandidateSpace::over_cap`] and holds no candidates.
 ///
+/// A struct parameter can expand into more than four field paths,
+/// as in [`generate_typed`]. The 64-row cap still skips enumeration.
+///
 /// # Panics
 ///
-/// Panics if the parameter count is outside 1 through 4.
+/// Panics if there are no parameters.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together, as in generate_typed. Branch sizes reference completed layers, whose ranges contain only initialized entries."
@@ -544,8 +552,8 @@ pub fn generate_valued(
     max_candidates: usize,
 ) -> ValuedCandidateSpace {
     assert!(
-        (1..=4).contains(&types.len()),
-        "parameter count must be 1 through 4, got {}",
+        !types.is_empty(),
+        "parameter count must be at least 1, got {}",
         types.len()
     );
     let product = row_product(types);
@@ -649,7 +657,7 @@ fn condition_pool(
     max_nodes: usize,
     max_candidates: usize,
 ) -> (ConditionPool, bool) {
-    let bool_space = if types.iter().all(Ty::is_bool) {
+    let bool_space = if types.iter().all(Ty::is_bool) && (1..=4).contains(&types.len()) {
         generate(types.len(), max_nodes, max_candidates)
     } else {
         generate_typed(types, max_nodes, max_candidates)

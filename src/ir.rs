@@ -7,7 +7,9 @@ use serde::Serialize;
 /// The frontend's allowlist decides which variants a signature may
 /// actually use, and it rejects everything else before a descriptor
 /// is built. Parameters may be `bool`, `Option<bool>`, an enum
-/// declared in the same file, an integer type, or `&str`. The return
+/// declared in the same file, an integer type, or `&str`. A named-field
+/// struct argument is expanded into those types, one per field path,
+/// before the signature exists; `Ty` has no struct variant. The return
 /// type may be `bool`, `Option<bool>`, a declared enum, or an integer
 /// type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,7 +472,31 @@ impl Serialize for Value {
     }
 }
 
-/// A parsed Boolean signature with one to four distinct named parameters.
+/// How one declared argument lines up with the analysis parameters.
+///
+/// A signature that was not expanded leaves this empty: every
+/// parameter is then one declared argument. A struct argument lists
+/// its fields in declaration order, nested structs included, so a
+/// test literal flattens into the same order as [`Signature::params`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArgShape {
+    /// One analysis parameter.
+    Leaf,
+    /// A named-field struct.
+    Struct {
+        /// The struct's declared name.
+        name: String,
+        /// Fields in declaration order.
+        fields: Vec<(String, ArgShape)>,
+    },
+}
+
+/// A parsed signature with one to four declared parameters.
+///
+/// A struct parameter is expanded into one analysis parameter per
+/// field path before any check runs. [`Signature::params`] is that
+/// expanded list. [`Signature::rust_source`] still renders the
+/// declaration, struct types included.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Signature {
     pub(crate) name: String,
@@ -478,6 +504,10 @@ pub struct Signature {
     pub(crate) param_types: Vec<Ty>,
     pub(crate) return_ty: Ty,
     pub(crate) precondition: Option<Expr>,
+    /// Declaration text kept when parameters were expanded from structs.
+    pub(crate) source_header: Option<String>,
+    /// Declared argument shapes. Empty when nothing was expanded.
+    pub(crate) arg_shapes: Vec<ArgShape>,
 }
 
 impl Signature {
@@ -500,8 +530,14 @@ impl Signature {
     }
 
     /// Renders a Rust function header for use in diagnostic witnesses.
+    ///
+    /// An expanded struct signature renders the declaration (`p: Point`),
+    /// not the field paths the checks range over.
     #[must_use]
     pub fn rust_source(&self) -> String {
+        if let Some(header) = &self.source_header {
+            return header.clone();
+        }
         let params = self
             .params()
             .iter()

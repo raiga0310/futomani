@@ -1167,7 +1167,7 @@ fn type_check(
         lines.push(format!("Unwitnessed cell: {}", cell.label));
         lines.push(format!(
             "Suggested input: {}",
-            call_text(signature.name(), &cell.representative)
+            call_text(signature, &cell.representative)
         ));
     }
     if lines.is_empty() {
@@ -1218,7 +1218,7 @@ fn partition_check(
             lines.push(format!("Unwitnessed cell: {}", cell.label));
             lines.push(format!(
                 "Suggested input: {}",
-                call_text(signature.name(), &cell.representative)
+                call_text(signature, &cell.representative)
             ));
         }
     }
@@ -1263,7 +1263,7 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
                 if let Some(Value::Int(slot)) = inputs.get_mut(boundary.parameter) {
                     *slot = *age;
                 }
-                call_text(signature.name(), &inputs)
+                call_text(signature, &inputs)
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -1549,13 +1549,28 @@ fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i64> {
     ages
 }
 
-fn call_text(name: &str, inputs: &[Value]) -> String {
-    let rendered = inputs
-        .iter()
-        .map(Value::render)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{name}({rendered})")
+fn call_text(signature: &Signature, inputs: &[Value]) -> String {
+    // Field paths are not positional slots. Name them so a suggestion
+    // for `p.x` is not printed as a bare integer in argument order.
+    // A signature without a field path keeps the positional form, so
+    // existing reports stay byte-for-byte the same.
+    let named = signature.params().iter().any(|name| name.contains('.'));
+    let rendered = if named {
+        signature
+            .params()
+            .iter()
+            .zip(inputs)
+            .map(|(name, value)| format!("{name}: {}", value.render()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        inputs
+            .iter()
+            .map(Value::render)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{}({rendered})", signature.name())
 }
 
 #[cfg(test)]

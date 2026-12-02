@@ -2,12 +2,15 @@
 
 contract-lens diagnoses tests for a small Rust function from the cell
 decomposition its implementation already draws. Parameters may be `bool`,
-`Option<bool>`, an enum declared in the same file, an integer type, or
-`&str`. The return type may be `bool`, `Option<bool>`, an enum declared in
-the same file, or an integer type. The absence of a specification is
-intentional. Tests are the only statement of intended behavior. The
-implementation supplies the predicates that cut the input space into cells,
-and the tool asks what those tests fix about that decomposition.
+`Option<bool>`, an enum declared in the same file, an integer type,
+`&str`, or a named-field struct declared in the same file. A struct
+argument is expanded into one axis per field path; the signature line
+keeps the declaration. The return type may be `bool`, `Option<bool>`, an
+enum declared in the same file, or an integer type. The absence of a
+specification is intentional. Tests are the only statement of intended
+behavior. The implementation supplies the predicates that cut the input
+space into cells, and the tool asks what those tests fix about that
+decomposition.
 
 Refinements and coarsenings of the decomposition are outside the family.
 There is no separate specification to establish whether the behavior matches
@@ -200,11 +203,19 @@ name every value.
 
 The frontend accepts a plain function with one to four named parameters of
 type `bool`, `Option<bool>`, an enum declared in the implementation file,
-an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), or `&str`, and a return
-type of `bool`, `Option<bool>`, a declared enum, or an integer type. An
-enum declaration may carry attributes and a visibility. It may not have
-generics, discriminants, or a payload, and it has one to eight unit
-variants. `&str` is not a return type.
+an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), `&str`, or a named-field
+struct declared in the same file. A struct parameter expands into one
+analysis axis per field path (`p.x`, and `w.inner.x` when a field is
+itself a struct). Those axes may number more than four; the declared
+argument count is what the one-to-four limit counts. The signature line
+stays the declaration. A field may be any parameter type above, including
+another struct. An integer field's domain is inferred from the body's
+comparisons and the tests. Tuple structs, unit structs, generic structs,
+and a struct return type are unsupported, as is a generic function whose
+signature mentions a struct. An enum or struct declaration may carry
+attributes and a visibility. An enum may not have generics, discriminants,
+or a payload, and it has one to eight unit variants. `&str` is not a
+return type.
 
 A type parameter is instantiated from the tests before the checks run.
 A turbofish takes priority over a type ascription on the argument, which

@@ -64,6 +64,9 @@ pub enum SkippedReason {
     PropertyTest,
     /// The assertion's arguments could not be parsed as expressions.
     Unparseable,
+    /// A struct literal uses `..` update syntax. The base value is
+    /// not applied; the case is skipped and the other cases are read.
+    StructUpdate,
 }
 
 impl SkippedReason {
@@ -77,6 +80,7 @@ impl SkippedReason {
             Self::ShouldPanic => "expected panic",
             Self::PropertyTest => "property-style test",
             Self::Unparseable => "unparseable assertion",
+            Self::StructUpdate => "struct update syntax",
         }
     }
 }
@@ -109,13 +113,14 @@ pub struct ParsedTests {
 /// summary such as `2 macro-generated, 1 non-literal arguments`.
 #[must_use]
 pub fn summarize_skipped(skipped: &[SkippedTest]) -> String {
-    const ORDER: [SkippedReason; 6] = [
+    const ORDER: [SkippedReason; 7] = [
         SkippedReason::MacroGenerated,
         SkippedReason::NonLiteralArguments,
         SkippedReason::UnsupportedAssertion,
         SkippedReason::ShouldPanic,
         SkippedReason::PropertyTest,
         SkippedReason::Unparseable,
+        SkippedReason::StructUpdate,
     ];
     ORDER
         .into_iter()

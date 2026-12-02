@@ -163,7 +163,13 @@ fn diagnose(
         if signature.return_ty().is_bool() {
             // The all-Boolean generator is frozen; signatures with a
             // typed parameter use the typed generator.
-            let space = if signature.param_types().iter().all(Ty::is_bool) {
+            // The all-Boolean generator's tables are `u16`, so it stops
+            // at four parameters. A struct can expand past that; the
+            // typed generator follows the field paths and lets the
+            // 64-row cap decide.
+            let space = if signature.param_types().iter().all(Ty::is_bool)
+                && (1..=4).contains(&signature.arity())
+            {
                 generate(signature.arity(), args.max_nodes, args.max_candidates)
             } else {
                 generate_typed(signature.param_types(), args.max_nodes, args.max_candidates)

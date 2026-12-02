@@ -188,6 +188,17 @@ pub(crate) struct Diagnosis {
 /// Sentence printed with every partition verdict, including a pass.
 const PARTITION_SCOPE: &str = "This check decides which shape sits on which cell and whether boundary positions are pinned. The value a non-constant shape takes at an untested point is outside this check.";
 
+/// Scope sentence for a record return, used instead of [`PARTITION_SCOPE`].
+const RECORD_PARTITION_SCOPE: &str = "This check decides which record sits on which cell and whether boundary positions are pinned. The value a non-constant field takes at an untested point is outside this check.";
+
+fn partition_sentence(record_return: bool) -> &'static str {
+    if record_return {
+        RECORD_PARTITION_SCOPE
+    } else {
+        PARTITION_SCOPE
+    }
+}
+
 /// Diagnose the anchored checks.
 ///
 /// `body` is the lowered implementation, or the frontend's reason.
@@ -201,19 +212,25 @@ pub(crate) fn diagnose(
     gate: SuiteGate,
 ) -> Diagnosis {
     let bool_return = signature.return_ty().is_bool();
+    let record_return = signature.return_ty().is_record();
     let body = match body {
         Ok(body) => body,
         Err(reason) => {
-            return failed(bool_return, ReasonTag::ExtractionLimit, reason);
+            return failed(
+                bool_return,
+                record_return,
+                ReasonTag::ExtractionLimit,
+                reason,
+            );
         }
     };
     let model = match build_model(signature, body) {
         Ok(model) => model,
         Err(limit) => {
-            return failed(bool_return, limit.tag(), limit.detail());
+            return failed(bool_return, record_return, limit.tag(), limit.detail());
         }
     };
-    let mut diagnosis = judge(signature, &model, tests, gate, bool_return);
+    let mut diagnosis = judge(signature, &model, tests, gate, bool_return, record_return);
     if index_plans_exclude(signature, body) {
         diagnosis
             .decomposition
@@ -228,7 +245,7 @@ fn index_plans_exclude(signature: &Signature, body: &Body) -> bool {
         .is_ok_and(|plans| !depend::domain_floors(&plans).is_empty())
 }
 
-fn failed(bool_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
+fn failed(bool_return: bool, record_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
     let check = RawCheck::unknown(tag, detail);
     let decomposition = Decomposition {
         complete: false,
@@ -237,11 +254,18 @@ fn failed(bool_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
         axes: None,
         cells: None,
     };
-    branched(bool_return, decomposition, check.clone(), check)
+    branched(
+        bool_return,
+        record_return,
+        decomposition,
+        check.clone(),
+        check,
+    )
 }
 
 fn branched(
     bool_return: bool,
+    record_return: bool,
     decomposition: Decomposition,
     feasibility: RawCheck,
     other: RawCheck,
@@ -256,7 +280,9 @@ fn branched(
         }
     } else {
         let mut partition = other;
-        partition.lines.push(PARTITION_SCOPE.to_owned());
+        partition
+            .lines
+            .push(partition_sentence(record_return).to_owned());
         Diagnosis {
             decomposition,
             feasibility,
@@ -514,6 +540,11 @@ fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
             collect_value(then_branch, collected);
             collect_value(else_branch, collected);
         }
+        ValueExpr::Record { fields, .. } => {
+            for (_, field) in fields {
+                collect_value(field, collected);
+            }
+        }
     }
 }
 
@@ -728,6 +759,9 @@ fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Resul
         Ty::Int { .. } => build_int_axis(index, name, ty, collected),
         Ty::Slice { .. } => Err(Limit::Extraction(
             "slice arguments are lowered through projections".into(),
+        )),
+        Ty::Record { .. } => Err(Limit::Extraction(
+            "a record is a return type, not an input axis".into(),
         )),
     }
 }
@@ -1916,7 +1950,7 @@ fn default_payload(ty: &Ty) -> Value {
         }
         Ty::Str | Ty::String => Value::Str(String::new()),
         Ty::Char => Value::Char('\0'),
-        Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } => Value::Unit,
+        Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } | Ty::Record { .. } => Value::Unit,
     }
 }
 
@@ -2384,7 +2418,8 @@ fn relation_key_value(ty: &Ty, hit: bool) -> Option<Value> {
         | Ty::Char
         | Ty::Slice { .. }
         | Ty::Result { .. }
-        | Ty::Unit => None,
+        | Ty::Unit
+        | Ty::Record { .. } => None,
     }
 }
 
@@ -2443,7 +2478,8 @@ fn zero_fill(elem: &Ty) -> Value {
         | Ty::Char
         | Ty::Slice { .. }
         | Ty::Result { .. }
-        | Ty::Unit => Value::Int(0),
+        | Ty::Unit
+        | Ty::Record { .. } => Value::Int(0),
     }
 }
 
@@ -2471,6 +2507,41 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
                 value_behavior(else_branch, inputs, params)
             }
         }
+        ValueExpr::Record { name, fields } => record_behavior(name, fields, inputs, params),
+    }
+}
+
+/// One record. Every field constant means the cell holds that record.
+/// A varying field keeps the record's rendered shape, with constants
+/// written as values.
+fn record_behavior(
+    name: &str,
+    fields: &[(String, ValueExpr)],
+    inputs: &[Value],
+    params: &[String],
+) -> Behavior {
+    let mut rendered = Vec::with_capacity(fields.len());
+    let mut values = Vec::with_capacity(fields.len());
+    let mut constant = true;
+    for (field, expr) in fields {
+        match value_behavior(expr, inputs, params) {
+            Behavior::Constant(value) => {
+                rendered.push(format!("{field}: {}", value.render()));
+                values.push((field.clone(), value));
+            }
+            Behavior::Varying(text) => {
+                constant = false;
+                rendered.push(format!("{field}: {text}"));
+            }
+        }
+    }
+    if constant {
+        Behavior::Constant(Value::Record {
+            name: name.to_owned(),
+            fields: values,
+        })
+    } else {
+        Behavior::Varying(format!("{name} {{ {} }}", rendered.join(", ")))
     }
 }
 
@@ -2502,6 +2573,7 @@ fn judge(
     tests: &[TestCase],
     gate: SuiteGate,
     bool_return: bool,
+    record_return: bool,
 ) -> Diagnosis {
     let placed = place_tests(model, tests);
     let witnessed = witnessed_of(model.cells.len(), &placed);
@@ -2511,7 +2583,13 @@ fn judge(
             ReasonTag::Undetermined,
             "a test input did not fall in any cell of the decomposition",
         );
-        return branched(bool_return, decomposition, check.clone(), check);
+        return branched(
+            bool_return,
+            record_return,
+            decomposition,
+            check.clone(),
+            check,
+        );
     }
     let located = located_tests(tests, &placed);
     match gate {
@@ -2519,7 +2597,13 @@ fn judge(
             let decomposition =
                 fixed_decomposition(signature, model, &witnessed, Suggestions::Omit);
             let check = RawCheck::unknown(ReasonTag::Undetermined, reason);
-            return branched(bool_return, decomposition, check.clone(), check);
+            return branched(
+                bool_return,
+                record_return,
+                decomposition,
+                check.clone(),
+                check,
+            );
         }
         SuiteGate::Inconsistent => {
             let decomposition =
@@ -2528,7 +2612,13 @@ fn judge(
                 ReasonTag::Undetermined,
                 "the tests are inconsistent, so the anchored checks are not meaningful",
             );
-            return branched(bool_return, decomposition, check.clone(), check);
+            return branched(
+                bool_return,
+                record_return,
+                decomposition,
+                check.clone(),
+                check,
+            );
         }
         SuiteGate::Ready => {}
     }
@@ -2553,7 +2643,14 @@ fn judge(
             partition_determination: None,
         }
     } else {
-        let partition = partition_check(signature, model, &located, cells, feasibility_violated);
+        let partition = partition_check(
+            signature,
+            model,
+            &located,
+            cells,
+            feasibility_violated,
+            record_return,
+        );
         Diagnosis {
             decomposition,
             feasibility,
@@ -2752,7 +2849,8 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
             | Value::Slice(_)
             | Value::Char(_)
             | Value::Fin(_)
-            | Value::NestInt(_) => None,
+            | Value::NestInt(_)
+            | Value::Record { .. } => None,
         },
         AxisSource::Index { param, index } => {
             let Value::Slice(elements) = inputs.get(*param)? else {
@@ -2823,7 +2921,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Str(_)
             | Value::Slice(_)
             | Value::Fin(_)
-            | Value::NestInt(_) => None,
+            | Value::NestInt(_)
+            | Value::Record { .. } => None,
         },
         AxisSource::Payload { param, side } => {
             let Value::Int(number) = payload_projection(inputs.get(*param)?, *side)? else {
@@ -2849,7 +2948,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
                 | Value::Str(_)
                 | Value::Slice(_)
                 | Value::Fin(_)
-                | Value::NestInt(_) => None,
+                | Value::NestInt(_)
+                | Value::Record { .. } => None,
             }
         }
         AxisSource::Length(index) => match inputs.get(*index)? {
@@ -2865,7 +2965,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Str(_)
             | Value::Char(_)
             | Value::Fin(_)
-            | Value::NestInt(_) => None,
+            | Value::NestInt(_)
+            | Value::Record { .. } => None,
         },
         AxisSource::Inner { .. }
         | AxisSource::Sorted(_)
@@ -2900,7 +3001,8 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
                 | Value::Str(_)
                 | Value::Slice(_)
                 | Value::Fin(_)
-                | Value::NestInt(_) => return false,
+                | Value::NestInt(_)
+                | Value::Record { .. } => return false,
             };
             let Some(span) = axis.span else {
                 return false;
@@ -3109,6 +3211,7 @@ fn partition_check(
     located: &[(usize, &TestCase)],
     cells: &[DecompositionCell],
     feasibility_violated: bool,
+    record_return: bool,
 ) -> RawCheck {
     let boundaries = match with_element_boundaries(signature, model, located) {
         Ok(found) => found,
@@ -3120,7 +3223,7 @@ fn partition_check(
     }
     let mut rendered = render_boundaries(signature, &boundaries);
     lines.append(&mut rendered.lines);
-    lines.push(PARTITION_SCOPE.to_owned());
+    lines.push(partition_sentence(record_return).to_owned());
     if feasibility_violated && boundaries.is_empty() {
         let mut check = RawCheck::unknown(
             ReasonTag::Undetermined,

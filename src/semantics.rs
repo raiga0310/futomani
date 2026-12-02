@@ -118,7 +118,8 @@ fn integer_or_char(value: &Value) -> Option<i128> {
         | Value::Str(_)
         | Value::Slice(_)
         | Value::Fin(_)
-        | Value::NestInt(_) => None,
+        | Value::NestInt(_)
+        | Value::Record { .. } => None,
     }
 }
 
@@ -425,6 +426,16 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
             }
         }
         ValueExpr::Arith(arith) => eval_arith(arith, inputs).map(Value::Int),
+        ValueExpr::Record { name, fields } => {
+            let mut values = Vec::with_capacity(fields.len());
+            for (field, expr) in fields {
+                values.push((field.clone(), try_eval_value(expr, inputs)?));
+            }
+            Ok(Value::Record {
+                name: name.clone(),
+                fields: values,
+            })
+        }
     }
 }
 

@@ -569,7 +569,7 @@ fn five_bool_fields_expand_past_four_axes() {
 }
 
 #[test]
-fn tuple_unit_generic_and_return_structs_are_unsupported() {
+fn tuple_unit_and_recursive_structs_stay_unsupported() {
     let tuple = unsupported(
         "struct Pair(i32, i32);\nfn f(p: Pair) -> bool { true }\n",
         "f",
@@ -577,22 +577,6 @@ fn tuple_unit_generic_and_return_structs_are_unsupported() {
     assert!(tuple.contains("tuple structs are unsupported"), "{tuple}");
     let unit = unsupported("struct Marker;\nfn f(m: Marker) -> bool { true }\n", "f");
     assert!(unit.contains("unit structs are unsupported"), "{unit}");
-    let generic = unsupported(
-        "struct Wrap<T> { value: T }\nfn f(w: Wrap<bool>) -> bool { w.value }\n",
-        "f",
-    );
-    assert!(
-        generic.contains("generic structs are unsupported"),
-        "{generic}"
-    );
-    let returned = unsupported(
-        "struct Point { x: i32 }\nfn id(n: i32) -> Point { Point { x: n } }\n",
-        "id",
-    );
-    assert!(
-        returned.contains("struct return types are unsupported"),
-        "{returned}"
-    );
     let recursive = unsupported(
         "struct Node { next: Node }\nfn f(n: Node) -> bool { true }\n",
         "f",
@@ -604,19 +588,49 @@ fn tuple_unit_generic_and_return_structs_are_unsupported() {
 }
 
 #[test]
-fn generic_functions_do_not_mix_with_structs() {
+fn a_generic_struct_argument_and_a_struct_return_parse() {
+    let wrapped = parse_implementation(
+        "struct Wrap<T> { value: T }\nfn f(w: Wrap<bool>) -> bool { w.value }\n",
+        "f",
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(wrapped.signature.params(), ["w.value".to_owned()]);
+    assert_eq!(
+        wrapped.signature.rust_source(),
+        "fn f(w: Wrap<bool>) -> bool"
+    );
+    assert!(wrapped.body.is_ok(), "{:?}", wrapped.body);
+
+    let returned = parse_implementation(
+        "struct Point { x: i32 }\nfn id(n: i32) -> Point { Point { x: n } }\n",
+        "id",
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(returned.signature.params(), ["n".to_owned()]);
+    assert_eq!(returned.signature.rust_source(), "fn id(n: i32) -> Point");
+    assert!(returned.body.is_ok(), "{:?}", returned.body);
+}
+
+#[test]
+fn a_generic_function_expands_a_struct_after_monomorphization() {
     let source = "struct Point { x: i32 }\nfn f<T>(p: Point) -> bool { p.x == 0 }\n";
     let tests = "#[test]\nfn t() { assert!(f::<i32>(Point { x: 0 })); }\n";
-    let reason = match parse_instantiated(source, tests, "f") {
-        Err(FrontendError::Unsupported(reason)) => reason,
-        Ok(_) => panic!("generic struct parameter should be unsupported"),
-        Err(error) => panic!("{error}"),
-    };
-    assert!(
-        reason.contains("generic functions that use struct types are unsupported"),
-        "{reason}"
+    let parsed = parse_instantiated(source, tests, "f").unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(parsed.implementation.signature.params(), ["p.x".to_owned()]);
+    assert_eq!(
+        parsed.implementation.signature.rust_source(),
+        "fn f(p: Point) -> bool"
     );
+    let instantiation = parsed
+        .instantiation
+        .expect("the generic declaration is reported beside the concrete signature");
+    assert_eq!(instantiation.generic_signature, "fn f<T>(p: Point) -> bool");
+    assert_eq!(instantiation.concrete_signature, "fn f(p: Point) -> bool");
+    assert!(parsed.implementation.body.is_ok());
+}
 
+#[test]
+fn instantiating_a_type_parameter_as_a_struct_stays_unsupported() {
     let source = "struct Point { x: i32 }\nfn same<T>(value: T) -> bool { true }\n";
     let tests = "#[test]\nfn t() { assert!(same::<Point>(Point { x: 1 })); }\n";
     let reason = match parse_instantiated(source, tests, "same") {

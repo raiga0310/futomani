@@ -290,9 +290,13 @@ pub fn candidate_outputs(
 fn row_enumerated(ty: &Ty) -> bool {
     match ty {
         Ty::Option(inner) if inner.is_bool() || ty.is_flat_option() => true,
-        Ty::Option(_) | Ty::Result { .. } | Ty::Str | Ty::String | Ty::Char | Ty::Slice { .. } => {
-            false
-        }
+        Ty::Option(_)
+        | Ty::Result { .. }
+        | Ty::Str
+        | Ty::String
+        | Ty::Char
+        | Ty::Slice { .. }
+        | Ty::Record { .. } => false,
         Ty::Bool | Ty::Int { .. } | Ty::Enum { .. } | Ty::Unit => true,
     }
 }
@@ -800,9 +804,140 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
         Ty::Char => parse_char_output(text),
+        Ty::Record { name, fields } => parse_record_output(text, name, fields),
         // These are parameter types. A return of one of them is rejected
         // before a harness is built.
         Ty::Str | Ty::String | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
+    }
+}
+
+/// Parses `Pair { lo: -5, hi: 0 }` back into a record value.
+fn parse_record_output(text: &str, name: &str, fields: &[(String, Ty)]) -> Option<Value> {
+    let parsed: syn::Expr = syn::parse_str(text).ok()?;
+    let syn::Expr::Struct(literal) = parsed else {
+        return None;
+    };
+    if literal.rest.is_some() || literal.qself.is_some() || !literal.attrs.is_empty() {
+        return None;
+    }
+    let ident = literal.path.get_ident()?;
+    if ident != name || literal.fields.len() != fields.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    for (field_name, field_ty) in fields {
+        let mut found = None;
+        for field in &literal.fields {
+            let syn::Member::Named(member) = &field.member else {
+                return None;
+            };
+            if member != field_name {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(&field.expr);
+        }
+        values.push((field_name.clone(), value_from_expr(found?, field_ty)?));
+    }
+    Some(Value::Record {
+        name: name.to_owned(),
+        fields: values,
+    })
+}
+
+fn value_from_expr(expr: &syn::Expr, ty: &Ty) -> Option<Value> {
+    let expr = match expr {
+        syn::Expr::Paren(paren) if paren.attrs.is_empty() => paren.expr.as_ref(),
+        other => other,
+    };
+    match ty {
+        Ty::Bool => {
+            let syn::Expr::Lit(literal) = expr else {
+                return None;
+            };
+            let syn::Lit::Bool(value) = &literal.lit else {
+                return None;
+            };
+            Some(Value::Bool(value.value()))
+        }
+        Ty::Int { name, .. } => {
+            let limits = crate::ir::integer_type_bounds(name)?;
+            let value = expr_int(expr, name)?;
+            limits.contains(value).then_some(Value::Int(value))
+        }
+        Ty::Char => {
+            let syn::Expr::Lit(literal) = expr else {
+                return None;
+            };
+            let syn::Lit::Char(ch) = &literal.lit else {
+                return None;
+            };
+            Some(Value::Char(ch.value()))
+        }
+        Ty::Option(inner) if inner.is_bool() => option_bool_expr(expr),
+        Ty::Enum { name, variants } => enum_expr(expr, name, variants),
+        _ => None,
+    }
+}
+
+fn option_bool_expr(expr: &syn::Expr) -> Option<Value> {
+    match expr {
+        syn::Expr::Path(path) if path.path.is_ident("None") => Some(Value::Option(None)),
+        syn::Expr::Call(call) if call.args.len() == 1 && expr_is_some(&call.func) => {
+            let arg = call.args.first()?;
+            let syn::Expr::Lit(literal) = arg else {
+                return None;
+            };
+            let syn::Lit::Bool(value) = &literal.lit else {
+                return None;
+            };
+            Some(Value::Option(Some(value.value())))
+        }
+        _ => None,
+    }
+}
+
+fn expr_is_some(expr: &syn::Expr) -> bool {
+    matches!(expr, syn::Expr::Path(path) if path.path.is_ident("Some"))
+}
+
+fn enum_expr(expr: &syn::Expr, name: &str, variants: &[String]) -> Option<Value> {
+    let syn::Expr::Path(path) = expr else {
+        return None;
+    };
+    let mut segments = path.path.segments.iter();
+    let qualifier = segments.next()?;
+    let variant = segments.next()?;
+    if segments.next().is_some() || qualifier.ident != name {
+        return None;
+    }
+    let variant = variant.ident.to_string();
+    variants
+        .iter()
+        .any(|declared| declared == &variant)
+        .then(|| Value::Variant(format!("{name}::{variant}")))
+}
+
+fn expr_int(expr: &syn::Expr, name: &str) -> Option<i128> {
+    match expr {
+        syn::Expr::Unary(unary)
+            if unary.attrs.is_empty() && matches!(unary.op, syn::UnOp::Neg(_)) =>
+        {
+            expr_int(&unary.expr, name).and_then(i128::checked_neg)
+        }
+        syn::Expr::Lit(literal) if literal.attrs.is_empty() => {
+            let syn::Lit::Int(value) = &literal.lit else {
+                return None;
+            };
+            let suffix = value.suffix();
+            if !suffix.is_empty() && suffix != name {
+                return None;
+            }
+            value.base10_parse().ok()
+        }
+        _ => None,
     }
 }
 
@@ -1032,7 +1167,48 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
             return Err("Result return types have no harness output form".to_owned());
         }
         Ty::Unit => return Err("unit return types have no harness output form".to_owned()),
+        Ty::Record { name, fields } => return render_record_call(&call, name, fields),
     })
+}
+
+/// Renders a struct return as text the report can parse back.
+///
+/// The harness `include!`s the implementation, so private fields are
+/// visible. Braces in the format string are doubled so `format!` prints
+/// one struct literal.
+fn render_record_call(call: &str, name: &str, fields: &[(String, Ty)]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(fields.len());
+    let mut args = Vec::with_capacity(fields.len());
+    for (field, ty) in fields {
+        parts.push(format!("{field}: {{}}"));
+        args.push(record_field_expr(field, ty)?);
+    }
+    let body = parts.join(", ");
+    let args = args.join(", ");
+    Ok(format!(
+        "{{ let value = {call}; format!(\"{name} {{{{ {body} }}}}\", {args}) }}"
+    ))
+}
+
+fn record_field_expr(field: &str, ty: &Ty) -> Result<String, String> {
+    match ty {
+        Ty::Bool | Ty::Int { .. } => Ok(format!("value.{field}")),
+        Ty::Char => Ok(format!("format!(\"{{:?}}\", value.{field})")),
+        Ty::Option(inner) if inner.is_bool() => Ok(format!(
+            "match value.{field} {{ None => \"None\".to_string(), Some(inner) => format!(\"Some({{inner}})\"), }}"
+        )),
+        Ty::Enum { name, variants } => {
+            let arms = variants
+                .iter()
+                .map(|variant| format!("{name}::{variant} => \"{name}::{variant}\".to_string()"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!("match value.{field} {{ {arms} }}"))
+        }
+        _ => Err(format!(
+            "field `{field}` of a returned struct has no harness output form"
+        )),
+    }
 }
 
 /// Renders the argument list. Empty shapes mean nothing was expanded,
@@ -1228,6 +1404,7 @@ fn enum_in_signature(signature: &Signature) -> Option<String> {
             Ty::Enum { name, .. } => Some(name.clone()),
             Ty::Option(inner) | Ty::Slice { elem: inner } => enum_name(inner),
             Ty::Result { ok, err } => enum_name(ok).or_else(|| enum_name(err)),
+            Ty::Record { fields, .. } => fields.iter().find_map(|(_, ty)| enum_name(ty)),
             Ty::Bool | Ty::Int { .. } | Ty::Str | Ty::String | Ty::Char | Ty::Unit => None,
         }
     }
@@ -1639,6 +1816,36 @@ mod tests {
             Some(Value::Variant("Light::On".to_owned()))
         );
         assert_eq!(parse_output("Light::Dim", &enum_ty), None);
+        let record_ty = Ty::Record {
+            name: "Pair".to_owned(),
+            fields: vec![
+                (
+                    "lo".to_owned(),
+                    Ty::Int {
+                        name: "i32".to_owned(),
+                        domain: IntDomain::inferred(0, 1, &[]),
+                    },
+                ),
+                (
+                    "hi".to_owned(),
+                    Ty::Int {
+                        name: "i32".to_owned(),
+                        domain: IntDomain::inferred(0, 1, &[]),
+                    },
+                ),
+            ],
+        };
+        assert_eq!(
+            parse_output("Pair { hi: 0, lo: -5 }", &record_ty),
+            Some(Value::Record {
+                name: "Pair".to_owned(),
+                fields: vec![
+                    ("lo".to_owned(), Value::Int(-5)),
+                    ("hi".to_owned(), Value::Int(0))
+                ],
+            })
+        );
+        assert_eq!(parse_output("Pair { lo: -5 }", &record_ty), None);
     }
 
     #[test]

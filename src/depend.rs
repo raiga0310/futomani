@@ -160,12 +160,20 @@ fn group_reads(reads: Vec<IndexRead>) -> Result<Vec<IndexPlan>, DependLimit> {
 }
 
 fn walk_value(expr: &ValueExpr, env: &BTreeMap<usize, i128>, reads: &mut Vec<IndexRead>) {
-    if let ValueExpr::If(condition, then_branch, else_branch) = expr {
-        walk_expr(condition, env, reads);
-        let then_env = merge_max(env.clone(), lower_bounds(condition));
-        walk_value(then_branch, &then_env, reads);
-        let else_env = merge_max(env.clone(), negated_lower(condition));
-        walk_value(else_branch, &else_env, reads);
+    match expr {
+        ValueExpr::If(condition, then_branch, else_branch) => {
+            walk_expr(condition, env, reads);
+            let then_env = merge_max(env.clone(), lower_bounds(condition));
+            walk_value(then_branch, &then_env, reads);
+            let else_env = merge_max(env.clone(), negated_lower(condition));
+            walk_value(else_branch, &else_env, reads);
+        }
+        ValueExpr::Record { fields, .. } => {
+            for (_, field) in fields {
+                walk_value(field, env, reads);
+            }
+        }
+        ValueExpr::Const(_) | ValueExpr::Param(_) | ValueExpr::Arith(_) => {}
     }
 }
 

@@ -30,7 +30,9 @@ string literals, on one string axis. Any other observation of a
 axis by code point; equality is a degenerate interval, and an interval
 with no Unicode scalar is dropped. The return type may be `bool`,
 `Option<bool>`, an enum declared in the same file, an integer
-type, or `char`. A slice is not a return type. The absence of a
+type, `char`, or a same-file named-field struct whose fields are
+those value types. A record does not add input axes. A slice is not
+a return type. The absence of a
 specification is intentional. Tests are the only statement of intended
 behavior. The implementation supplies the predicates that cut the input
 space into cells, and the tool asks what those tests fix about that
@@ -267,9 +269,12 @@ itself a struct). Those axes may number more than four; the declared
 argument count is what the one-to-four limit counts. The signature line
 stays the declaration. A field may be any parameter type above, including
 another struct. An integer field's domain is inferred from the body's
-comparisons and the tests. Tuple structs, unit structs, generic structs,
-and a struct return type are unsupported, as is a generic function whose
-signature mentions a struct. An enum or struct declaration may carry
+comparisons and the tests. Tuple structs and unit structs are unsupported.
+A generic struct may declare type parameters; those arguments are
+substituted before its fields expand. Lifetime parameters, const
+generics, and a lifetime in a where clause are rejected. A generic
+function may mix a struct with a type parameter. Instantiating a type
+parameter itself as a struct is unsupported. An enum or struct declaration may carry
 attributes and a visibility. An enum may not have generics, discriminants,
 or a payload, and it has one to eight unit variants. `&str` is not a
 return type.

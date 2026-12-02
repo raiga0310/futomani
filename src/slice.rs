@@ -686,7 +686,8 @@ fn candidates(elem: &Ty, pred: Option<&ElementPred>) -> Result<Vec<Value>, bool>
         | Ty::String
         | Ty::Char
         | Ty::Result { .. }
-        | Ty::Unit => Err(false),
+        | Ty::Unit
+        | Ty::Record { .. } => Err(false),
     }
 }
 
@@ -895,7 +896,8 @@ fn value_rank(value: &Value) -> (u128, u8, i128) {
         | Value::Unit
         | Value::Char(_)
         | Value::Fin(_)
-        | Value::NestInt(_) => (u128::MAX, 1, 0),
+        | Value::NestInt(_)
+        | Value::Record { .. } => (u128::MAX, 1, 0),
     }
 }
 
@@ -914,6 +916,7 @@ fn zero_element(elem: &Ty) -> Option<Value> {
         | Ty::String
         | Ty::Char
         | Ty::Result { .. }
-        | Ty::Unit => None,
+        | Ty::Unit
+        | Ty::Record { .. } => None,
     }
 }

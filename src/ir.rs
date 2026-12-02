@@ -11,8 +11,8 @@ use serde::Serialize;
 /// `Option<bool>`, a same-file enum, or `()`, an enum declared in the
 /// same file, an integer type, `&str`, `String`, or `char`. A
 /// named-field struct, a tuple, and a fixed-length array are expanded
-/// into those types, one per field path, before the signature exists;
-/// `Ty` has no struct, tuple, or array variant. A shared reference
+/// into those types, one per field path, before the signature exists.
+/// `Ty` has no tuple or array variant. A shared reference
 /// `&T` is peeled to `T` first (`&str` stays the string axis). A
 /// shared slice `&[T]` stays one parameter: the checks range over the
 /// projections the body reads, and `T` is `bool` or an integer.
@@ -21,7 +21,8 @@ use serde::Serialize;
 /// a same-file enum, or `Option` of those, is one discrete axis.
 /// `char` is lowered onto the integer axis by code point. The return
 /// type may be `bool`, `Option<bool>`, a declared enum, an integer
-/// type, or `char`.
+/// type, `char`, or a same-file named-field struct whose fields are
+/// those value types ([`Ty::Record`]). A record is not an input axis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
@@ -81,6 +82,17 @@ pub enum Ty {
     /// predicate, on the same axis as [`Ty::Str`]. The domain is
     /// not enumerated.
     String,
+    /// A same-file named-field struct used as a return type.
+    ///
+    /// The fields stay one value. They are not input axes. Field
+    /// types are value returns the frontend already accepts: `bool`,
+    /// `Option<bool>`, a declared enum, an integer, or `char`.
+    Record {
+        /// The struct's name as declared.
+        name: String,
+        /// Field names and types in declaration order.
+        fields: Vec<(String, Ty)>,
+    },
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
@@ -491,6 +503,24 @@ impl Ty {
             ) => left_ok.same_type(right_ok) && left_err.same_type(right_err),
             (Ty::Enum { name: left, .. }, Ty::Enum { name: right, .. })
             | (Ty::Int { name: left, .. }, Ty::Int { name: right, .. }) => left == right,
+            (
+                Ty::Record {
+                    name: left_name,
+                    fields: left_fields,
+                },
+                Ty::Record {
+                    name: right_name,
+                    fields: right_fields,
+                },
+            ) => {
+                left_name == right_name
+                    && left_fields.len() == right_fields.len()
+                    && left_fields.iter().zip(right_fields).all(
+                        |((left_field, left_ty), (right_field, right_ty))| {
+                            left_field == right_field && left_ty.same_type(right_ty)
+                        },
+                    )
+            }
             _ => false,
         }
     }
@@ -562,13 +592,21 @@ impl Ty {
         matches!(self, Self::String)
     }
 
+    /// Whether this type is a struct returned as one record.
+    #[must_use]
+    pub(crate) fn is_record(&self) -> bool {
+        matches!(self, Self::Record { .. })
+    }
+
     /// Renders this type as it is written in a Rust signature.
     #[must_use]
     pub fn rust_source(&self) -> String {
         match self {
             Self::Bool => "bool".to_owned(),
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
-            Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
+            Self::Enum { name, .. } | Self::Int { name, .. } | Self::Record { name, .. } => {
+                name.clone()
+            }
             Self::Str => "&str".to_owned(),
             Self::String => "String".to_owned(),
             Self::Char => "char".to_owned(),
@@ -600,7 +638,8 @@ impl Ty {
             | Self::Char
             | Self::Slice { .. }
             | Self::Option(_)
-            | Self::Result { .. } => u64::MAX,
+            | Self::Result { .. }
+            | Self::Record { .. } => u64::MAX,
         }
     }
 
@@ -638,9 +677,12 @@ impl Ty {
                 .collect(),
             Self::Int { domain, .. } => domain.rows().iter().copied().map(Value::Int).collect(),
             Self::Unit => vec![Value::Unit],
-            Self::Str | Self::String | Self::Char | Self::Slice { .. } | Self::Result { .. } => {
-                Vec::new()
-            }
+            Self::Str
+            | Self::String
+            | Self::Char
+            | Self::Slice { .. }
+            | Self::Result { .. }
+            | Self::Record { .. } => Vec::new(),
         }
     }
 
@@ -661,7 +703,8 @@ impl Ty {
             | Self::Char
             | Self::Slice { .. }
             | Self::Option(_)
-            | Self::Result { .. } => u64::MAX,
+            | Self::Result { .. }
+            | Self::Record { .. } => u64::MAX,
         }
     }
 
@@ -676,9 +719,12 @@ impl Ty {
     pub fn predicate_constants(&self) -> Vec<Value> {
         match self {
             Self::Int { domain, .. } => domain.cuts().iter().copied().map(Value::Int).collect(),
-            Self::Str | Self::String | Self::Char | Self::Slice { .. } | Self::Result { .. } => {
-                Vec::new()
-            }
+            Self::Str
+            | Self::String
+            | Self::Char
+            | Self::Slice { .. }
+            | Self::Result { .. }
+            | Self::Record { .. } => Vec::new(),
             Self::Option(_) if self.is_flat_option() => self.values(),
             Self::Option(inner) if !inner.is_bool() => Vec::new(),
             _ => self.values(),
@@ -735,6 +781,21 @@ impl Ty {
             (Self::Slice { elem }, Value::Slice(elements)) => {
                 elements.iter().all(|element| elem_in_limits(elem, element))
             }
+            (
+                Self::Record { name, fields },
+                Value::Record {
+                    name: value_name,
+                    fields: value_fields,
+                },
+            ) => {
+                name == value_name
+                    && fields.len() == value_fields.len()
+                    && fields.iter().zip(value_fields).all(
+                        |((field_name, field_ty), (value_field, value))| {
+                            field_name == value_field && payload_in_carrier(field_ty, value)
+                        },
+                    )
+            }
             _ => false,
         }
     }
@@ -779,7 +840,8 @@ impl Ty {
             | Self::String
             | Self::Char
             | Self::Slice { .. }
-            | Self::Result { .. } => None,
+            | Self::Result { .. }
+            | Self::Record { .. } => None,
             Self::Option(_) if self.is_flat_option() => Some(self.values()),
             Self::Option(inner) if !inner.is_bool() => None,
             _ => Some(self.values()),
@@ -967,6 +1029,13 @@ pub enum Value {
     /// `Option<Option<integer>>`. The outer and inner `None` stay
     /// distinct, which [`Value::OptionInt`] cannot express.
     NestInt(Option<Option<i128>>),
+    /// A struct value, fields in declaration order.
+    Record {
+        /// The struct's name.
+        name: String,
+        /// Field names and values in declaration order.
+        fields: Vec<(String, Value)>,
+    },
 }
 
 impl Value {
@@ -991,6 +1060,14 @@ impl Value {
             Self::Ok(value) => format!("Ok({})", value.render()),
             Self::Err(value) => format!("Err({})", value.render()),
             Self::Unit => "()".to_owned(),
+            Self::Record { name, fields } => {
+                let inner = fields
+                    .iter()
+                    .map(|(field, value)| format!("{field}: {}", value.render()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{name} {{ {inner} }}")
+            }
         }
     }
 }
@@ -1037,7 +1114,8 @@ impl Serialize for Value {
             | Self::Unit
             | Self::Char(_)
             | Self::Fin(_)
-            | Self::NestInt(_) => serializer.serialize_str(&self.render()),
+            | Self::NestInt(_)
+            | Self::Record { .. } => serializer.serialize_str(&self.render()),
         }
     }
 }
@@ -1821,6 +1899,13 @@ pub enum ValueExpr {
     If(Box<Expr>, Box<ValueExpr>, Box<ValueExpr>),
     /// Integer arithmetic. Candidates never contain it.
     Arith(Arith),
+    /// A struct literal. Fields are in declaration order.
+    Record {
+        /// The struct's name.
+        name: String,
+        /// Field names and expressions in declaration order.
+        fields: Vec<(String, ValueExpr)>,
+    },
 }
 
 /// A lowered function body: a Boolean expression for `bool`
@@ -1844,6 +1929,9 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
             .saturating_add(value_node_count(else_branch))
             .saturating_add(1),
         ValueExpr::Arith(arith) => arith_node_count(arith),
+        ValueExpr::Record { fields, .. } => fields.iter().fold(1, |count, (_, field)| {
+            count.saturating_add(value_node_count(field))
+        }),
     }
 }
 
@@ -1882,6 +1970,14 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
             render_value_expr(else_branch, params)
         ),
         ValueExpr::Arith(arith) => render_arith(arith, params),
+        ValueExpr::Record { name, fields } => {
+            let inner = fields
+                .iter()
+                .map(|(field, expr)| format!("{field}: {}", render_value_expr(expr, params)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name} {{ {inner} }}")
+        }
     }
 }
 

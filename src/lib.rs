@@ -1,7 +1,9 @@
 //! Diagnoses tests against a Rust function by the cell decomposition its
 //! implementation already draws.
 //!
-//! Parameters may be `bool`, `Option<bool>`, an enum declared in the
+//! Parameters may be `bool`, `Option<bool>`, `Option` of an integer,
+//! `Result<T, E>` whose payloads are `bool`, an integer, `Option<bool>`,
+//! a declared enum, or `()`, an enum declared in the
 //! same file (attributes such as `#[derive]` are allowed), an integer
 //! type, `&str`, a named-field struct declared in the same file, a
 //! tuple of scalars (tuples may nest), a shared reference `&T`, or a
@@ -14,9 +16,13 @@
 //! is read only through the projections it observes: `len` compared
 //! with a non-negative integer literal (including `is_empty`),
 //! `is_sorted`, `contains` of a literal, `iter().all` / `iter().any`
-//! of a per-element predicate, and `contains` of another parameter
-//! when that comparison is the whole body. Any other observation of
-//! the slice is an extraction limit; the signature is still read. The
+//! of a per-element predicate, `contains` of another parameter
+//! when that comparison is the whole body, and a literal index
+//! `xs[i]` compared with a literal (at most four such indices). The
+//! index axis is named `xs[i]` and is live only on length cells that
+//! contain `i`. A variable index, a comparison of two slice elements,
+//! and any other scan of the slice are extraction limits; the
+//! signature is still read. The
 //! signature line keeps the declaration. `&str` stays a string axis.
 //! `&mut`, a nested reference, a tuple pattern in a parameter, and a
 //! struct, tuple, array, reference, or slice in return position are
@@ -86,6 +92,7 @@ pub mod analyzer;
 pub mod anchored;
 pub mod candidate;
 pub mod contract;
+mod depend;
 pub mod execute;
 pub mod frontend;
 pub mod ir;

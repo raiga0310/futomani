@@ -6,16 +6,17 @@ use serde::Serialize;
 ///
 /// The frontend's allowlist decides which variants a signature may
 /// actually use, and it rejects everything else before a descriptor
-/// is built. Parameters may be `bool`, `Option<bool>`, an enum
-/// declared in the same file, an integer type, or `&str`. A named-field
-/// struct, a tuple, and a fixed-length array are expanded into those
-/// types, one per field path, before the signature exists; `Ty` has
-/// no struct, tuple, or array variant. A shared reference `&T` is
-/// peeled to `T` first (`&str` stays the string axis). A shared slice
-/// `&[T]` stays one parameter: the checks range over the projections
-/// the body reads, and `T` is `bool` or an integer. The return
-/// type may be `bool`, `Option<bool>`, a declared enum, or an integer
-/// type.
+/// is built. Parameters may be `bool`, `Option<bool>`, `Option` of an
+/// integer, `Result<T, E>` whose payloads are `bool`, an integer,
+/// `Option<bool>`, a same-file enum, or `()`, an enum declared in the
+/// same file, an integer type, or `&str`. A named-field struct, a
+/// tuple, and a fixed-length array are expanded into those types, one
+/// per field path, before the signature exists; `Ty` has no struct,
+/// tuple, or array variant. A shared reference `&T` is peeled to `T`
+/// first (`&str` stays the string axis). A shared slice `&[T]` stays
+/// one parameter: the checks range over the projections the body
+/// reads, and `T` is `bool` or an integer. The return type may be
+/// `bool`, `Option<bool>`, a declared enum, or an integer type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
@@ -51,6 +52,18 @@ pub enum Ty {
         /// Element type. `bool` or an integer.
         elem: Box<Ty>,
     },
+    /// `Result<T, E>`. Payloads are the types a parameter may already
+    /// be, including `()`. The value is not row-enumerated: candidate
+    /// checks treat it as larger than their row cap. Cell decomposition
+    /// uses the tag, and a payload axis only when the body reads it.
+    Result {
+        /// The `Ok` payload.
+        ok: Box<Ty>,
+        /// The `Err` payload.
+        err: Box<Ty>,
+    },
+    /// The unit type `()`.
+    Unit,
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
@@ -331,13 +344,30 @@ impl Ty {
     #[must_use]
     pub fn same_type(&self, other: &Ty) -> bool {
         match (self, other) {
-            (Ty::Bool, Ty::Bool) | (Ty::Str, Ty::Str) => true,
+            (Ty::Bool, Ty::Bool) | (Ty::Str, Ty::Str) | (Ty::Unit, Ty::Unit) => true,
             (Ty::Option(left), Ty::Option(right))
             | (Ty::Slice { elem: left }, Ty::Slice { elem: right }) => left.same_type(right),
+            (
+                Ty::Result {
+                    ok: left_ok,
+                    err: left_err,
+                },
+                Ty::Result {
+                    ok: right_ok,
+                    err: right_err,
+                },
+            ) => left_ok.same_type(right_ok) && left_err.same_type(right_err),
             (Ty::Enum { name: left, .. }, Ty::Enum { name: right, .. })
             | (Ty::Int { name: left, .. }, Ty::Int { name: right, .. }) => left == right,
             _ => false,
         }
+    }
+
+    /// Whether this is `Option<bool>`, the finite optional the flat
+    /// discrete axis already decomposes.
+    #[must_use]
+    pub fn is_option_bool(&self) -> bool {
+        matches!(self, Self::Option(inner) if inner.is_bool())
     }
 
     /// Renders this type as it is written in a Rust signature.
@@ -349,6 +379,10 @@ impl Ty {
             Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
             Self::Str => "&str".to_owned(),
             Self::Slice { elem } => format!("&[{}]", elem.rust_source()),
+            Self::Result { ok, err } => {
+                format!("Result<{}, {}>", ok.rust_source(), err.rust_source())
+            }
+            Self::Unit => "()".to_owned(),
         }
     }
 
@@ -359,13 +393,14 @@ impl Ty {
     pub fn domain_len(&self) -> u64 {
         match self {
             Self::Bool => 2,
-            Self::Option(inner) => inner.domain_len().saturating_add(1),
+            Self::Unit => 1,
+            Self::Option(inner) if inner.is_bool() => 3,
             Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
             Self::Int { domain, .. } => u64::try_from(domain.rows().len()).unwrap_or(u64::MAX),
-            // Strings and slices are not row-enumerated. `u64::MAX`
-            // makes the candidate product exceed the row cap before
-            // any value list is built.
-            Self::Str | Self::Slice { .. } => u64::MAX,
+            // Strings, slices, integer options, and results are not
+            // row-enumerated. `u64::MAX` makes the candidate product
+            // exceed the row cap before any value list is built.
+            Self::Str | Self::Slice { .. } | Self::Option(_) | Self::Result { .. } => u64::MAX,
         }
     }
 
@@ -397,7 +432,8 @@ impl Ty {
                 .map(|variant| Value::Variant(format!("{name}::{variant}")))
                 .collect(),
             Self::Int { domain, .. } => domain.rows().iter().copied().map(Value::Int).collect(),
-            Self::Str | Self::Slice { .. } => Vec::new(),
+            Self::Unit => vec![Value::Unit],
+            Self::Str | Self::Slice { .. } | Self::Result { .. } => Vec::new(),
         }
     }
 
@@ -412,6 +448,8 @@ impl Ty {
     pub fn predicate_constants(&self) -> Vec<Value> {
         match self {
             Self::Int { domain, .. } => domain.cuts().iter().copied().map(Value::Int).collect(),
+            Self::Str | Self::Slice { .. } | Self::Result { .. } => Vec::new(),
+            Self::Option(inner) if !inner.is_bool() => Vec::new(),
             _ => self.values(),
         }
     }
@@ -423,8 +461,18 @@ impl Ty {
     pub fn contains_value(&self, value: &Value) -> bool {
         match (self, value) {
             (Self::Bool, Value::Bool(_))
-            | (Self::Option(_), Value::Option(_))
-            | (Self::Str, Value::Str(_)) => true,
+            | (Self::Str, Value::Str(_))
+            | (Self::Unit, Value::Unit) => true,
+            (Self::Option(inner), Value::Option(_)) => inner.is_bool(),
+            (Self::Option(inner), Value::OptionInt(None)) => inner.is_int(),
+            (Self::Option(inner), Value::OptionInt(Some(value))) => match inner.as_ref() {
+                Self::Int { name, .. } => {
+                    integer_type_bounds(name).is_some_and(|limits| limits.contains(*value))
+                }
+                _ => false,
+            },
+            (Self::Result { ok, .. }, Value::Ok(payload)) => payload_in_carrier(ok, payload),
+            (Self::Result { err, .. }, Value::Err(payload)) => payload_in_carrier(err, payload),
             (Self::Enum { name, variants }, Value::Variant(path)) => variants
                 .iter()
                 .any(|variant| *path == format!("{name}::{variant}")),
@@ -455,10 +503,7 @@ impl Ty {
     /// are projections, and the slice is not enumerated.
     #[must_use]
     pub fn supports_point_predicates(&self) -> bool {
-        matches!(
-            self,
-            Self::Option(_) | Self::Enum { .. } | Self::Int { .. } | Self::Str
-        )
+        self.is_option_bool() || matches!(self, Self::Enum { .. } | Self::Int { .. } | Self::Str)
     }
 
     /// The constants a valued candidate may use for this return
@@ -469,7 +514,8 @@ impl Ty {
     #[must_use]
     pub fn enumerated_constants(&self) -> Option<Vec<Value>> {
         match self {
-            Self::Int { .. } | Self::Str | Self::Slice { .. } => None,
+            Self::Int { .. } | Self::Str | Self::Slice { .. } | Self::Result { .. } => None,
+            Self::Option(inner) if !inner.is_bool() => None,
             _ => Some(self.values()),
         }
     }
@@ -541,6 +587,19 @@ impl Ty {
             } if !rows.is_empty() => Some((cuts, rows)),
             _ => None,
         }
+    }
+}
+
+/// Whether `value` belongs to `ty` over the type's carrier.
+///
+/// An integer payload is the whole type range. An inferred row set
+/// only samples that range, and a test may use any value of the type.
+fn payload_in_carrier(ty: &Ty, value: &Value) -> bool {
+    match (ty, value) {
+        (Ty::Int { name, .. }, Value::Int(value)) => {
+            integer_type_bounds(name).is_some_and(|limits| limits.contains(*value))
+        }
+        _ => ty.contains_value(value),
     }
 }
 
@@ -625,6 +684,15 @@ pub enum Value {
     Str(String),
     /// A slice argument, elements in source order.
     Slice(Vec<Value>),
+    /// An `Option` of an integer. Distinct from [`Value::Option`],
+    /// which stays the `Option<bool>` encoding.
+    OptionInt(Option<i128>),
+    /// The `Ok` payload of a `Result` argument.
+    Ok(Box<Value>),
+    /// The `Err` payload of a `Result` argument.
+    Err(Box<Value>),
+    /// The unit value `()`.
+    Unit,
 }
 
 impl Value {
@@ -633,12 +701,16 @@ impl Value {
     pub fn render(&self) -> String {
         match self {
             Self::Bool(value) => value.to_string(),
-            Self::Option(None) => "None".to_owned(),
+            Self::Option(None) | Self::OptionInt(None) => "None".to_owned(),
             Self::Option(Some(value)) => format!("Some({value})"),
+            Self::OptionInt(Some(value)) => format!("Some({value})"),
             Self::Variant(path) => path.clone(),
             Self::Int(value) => value.to_string(),
             Self::Str(value) => format!("{value:?}"),
             Self::Slice(elements) => render_slice(elements),
+            Self::Ok(value) => format!("Ok({})", value.render()),
+            Self::Err(value) => format!("Err({})", value.render()),
+            Self::Unit => "()".to_owned(),
         }
     }
 }
@@ -676,9 +748,13 @@ impl Serialize for Value {
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::Int(value) => serialize_int(value, serializer),
             Self::Str(value) => serializer.serialize_str(value),
-            Self::Option(_) | Self::Variant(_) | Self::Slice(_) => {
-                serializer.serialize_str(&self.render())
-            }
+            Self::Option(_)
+            | Self::Variant(_)
+            | Self::Slice(_)
+            | Self::OptionInt(_)
+            | Self::Ok(_)
+            | Self::Err(_)
+            | Self::Unit => serializer.serialize_str(&self.render()),
         }
     }
 }
@@ -915,6 +991,70 @@ pub enum Expr {
         /// Predicate on one element.
         pred: ElementPred,
     },
+    /// The parameter has this `Option` or `Result` tag.
+    ///
+    /// False for the other tag. A tag-only body uses this and does
+    /// not grow a payload axis.
+    Tag {
+        /// Parameter index in signature order.
+        param: usize,
+        /// The tag the predicate requires.
+        kind: TagKind,
+    },
+    /// Ordering on an integer payload. False when the tag differs,
+    /// so a `None` or the other `Result` tag is not a point on this
+    /// axis.
+    PayloadCmp {
+        /// Parameter index in signature order.
+        param: usize,
+        /// Which payload is read.
+        side: PayloadSide,
+        /// Comparison operator.
+        op: CmpOp,
+        /// Literal bound.
+        value: i128,
+    },
+    /// Equality with an integer payload. False when the tag differs.
+    PayloadEq {
+        /// Parameter index in signature order.
+        param: usize,
+        /// Which payload is read.
+        side: PayloadSide,
+        /// Literal payload.
+        value: i128,
+    },
+    /// Equality with a finite payload (`bool`, `Option<bool>`, an
+    /// enum, or `()`). False when the tag differs.
+    PayloadIs {
+        /// Parameter index in signature order.
+        param: usize,
+        /// Which payload is read.
+        side: PayloadSide,
+        /// Literal payload.
+        value: Value,
+    },
+    /// `xs[index]` compared with an integer literal. `index` is a
+    /// literal. False is not produced for a short slice: that length
+    /// is outside the function's domain.
+    IndexCmp {
+        /// Slice parameter index.
+        param: usize,
+        /// Literal index.
+        index: u32,
+        /// Comparison operator.
+        op: CmpOp,
+        /// Literal element.
+        value: i128,
+    },
+    /// `xs[index] == literal`.
+    IndexEq {
+        /// Slice parameter index.
+        param: usize,
+        /// Literal index.
+        index: u32,
+        /// Literal element.
+        value: Value,
+    },
 }
 
 /// Whether a quantifier demands every element or some element.
@@ -971,6 +1111,30 @@ pub enum RemKind {
     Trunc,
     /// [`i128::rem_euclid`]: the remainder is non-negative.
     Euclid,
+}
+
+/// Which tag of an `Option` or `Result` a predicate names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum TagKind {
+    /// The value is `None`.
+    None,
+    /// The value is `Some`.
+    Some,
+    /// The value is `Ok`.
+    Ok,
+    /// The value is `Err`.
+    Err,
+}
+
+/// Which payload of an `Option` or `Result` a predicate reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum PayloadSide {
+    /// The `Some` payload of an `Option`.
+    Some,
+    /// The `Ok` payload of a `Result`.
+    Ok,
+    /// The `Err` payload of a `Result`.
+    Err,
 }
 
 /// An ordering comparison between an integer parameter and a literal.
@@ -1036,7 +1200,13 @@ pub fn node_count(expr: &Expr) -> usize {
         | Expr::LenCmp { .. }
         | Expr::LenEq { .. }
         | Expr::Contains { .. }
-        | Expr::ContainsParam { .. } => 3,
+        | Expr::ContainsParam { .. }
+        | Expr::Tag { .. }
+        | Expr::PayloadCmp { .. }
+        | Expr::PayloadEq { .. }
+        | Expr::PayloadIs { .. }
+        | Expr::IndexCmp { .. }
+        | Expr::IndexEq { .. } => 3,
         // Parameter, modulus, remainder operator, residue, equality.
         Expr::Rem { .. } => 5,
         Expr::Quant { pred, .. } => element_node_count(pred).saturating_add(2),
@@ -1089,7 +1259,13 @@ fn write_expr(out: &mut String, expr: &Expr, params: &[String]) {
         | Expr::Sorted(_)
         | Expr::Contains { .. }
         | Expr::ContainsParam { .. }
-        | Expr::Quant { .. } => write_projection(out, expr, params),
+        | Expr::Quant { .. }
+        | Expr::Tag { .. }
+        | Expr::PayloadCmp { .. }
+        | Expr::PayloadEq { .. }
+        | Expr::PayloadIs { .. }
+        | Expr::IndexCmp { .. }
+        | Expr::IndexEq { .. } => write_projection(out, expr, params),
         Expr::Not(child) => {
             out.push('!');
             write_expr(out, child, params);
@@ -1173,6 +1349,52 @@ fn write_projection(out: &mut String, expr: &Expr, params: &[String]) {
             out.push_str(&render_element_pred(pred));
             out.push(')');
         }
+        Expr::Tag { param, kind } => {
+            let name = param_name(params, *param);
+            let method = match kind {
+                TagKind::None => "is_none()",
+                TagKind::Some => "is_some()",
+                TagKind::Ok => "is_ok()",
+                TagKind::Err => "is_err()",
+            };
+            out.push_str(name);
+            out.push('.');
+            out.push_str(method);
+        }
+        Expr::PayloadCmp {
+            param,
+            side,
+            op,
+            value,
+        } => {
+            let head = format!("{} payload", payload_label(params, *param, *side));
+            write_order(out, &head, *op, *value);
+        }
+        Expr::PayloadEq { param, side, value } => {
+            let head = format!("{} payload", payload_label(params, *param, *side));
+            write_eq(out, &head, &value.to_string());
+        }
+        Expr::PayloadIs { param, side, value } => {
+            let head = format!("{} payload", payload_label(params, *param, *side));
+            write_eq(out, &head, &value.render());
+        }
+        Expr::IndexCmp {
+            param,
+            index,
+            op,
+            value,
+        } => {
+            let head = format!("{}[{index}]", param_name(params, *param));
+            write_order(out, &head, *op, *value);
+        }
+        Expr::IndexEq {
+            param,
+            index,
+            value,
+        } => {
+            let head = format!("{}[{index}]", param_name(params, *param));
+            write_eq(out, &head, &value.render());
+        }
         Expr::Lit(_)
         | Expr::Var(_)
         | Expr::Is(..)
@@ -1182,6 +1404,16 @@ fn write_projection(out: &mut String, expr: &Expr, params: &[String]) {
         | Expr::And(..)
         | Expr::Or(..) => {}
     }
+}
+
+fn payload_label(params: &[String], param: usize, side: PayloadSide) -> String {
+    let name = param_name(params, param);
+    let tag = match side {
+        PayloadSide::Some => "Some",
+        PayloadSide::Ok => "Ok",
+        PayloadSide::Err => "Err",
+    };
+    format!("{name} {tag}")
 }
 
 fn param_name(params: &[String], index: usize) -> &str {

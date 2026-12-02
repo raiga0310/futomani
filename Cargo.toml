@@ -1,6 +1,6 @@
 [package]
 name = "contract-lens"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 publish = false
 # Edition 2024 requires Rust 1.85. Declared so an older toolchain fails with a

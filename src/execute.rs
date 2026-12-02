@@ -38,7 +38,7 @@ use serde::Serialize;
 
 use crate::analyzer::SufficiencyEvidence;
 use crate::contract::{TestCase, is_false};
-use crate::ir::{ArgShape, Signature, Ty, Value};
+use crate::ir::{ArgShape, Body, Signature, Ty, Value};
 use crate::semantics::{assignments, eval};
 
 /// Default per-point timeout for execution, in milliseconds.
@@ -270,34 +270,41 @@ pub fn candidate_outputs(
     signature: &Signature,
     evidence: Option<&SufficiencyEvidence>,
 ) -> Option<BTreeMap<Vec<Value>, Value>> {
-    let rows = domain_rows(signature);
     let outputs: Vec<Value> = match evidence {
-        Some(SufficiencyEvidence::Unique(representative)) => {
-            if representative.truth_table.len() != rows.len() {
-                return None;
-            }
-            representative
-                .truth_table
-                .iter()
-                .copied()
-                .map(Value::Bool)
-                .collect()
-        }
-        Some(SufficiencyEvidence::UniqueValued(representative)) => {
-            if representative.outputs.len() != rows.len() {
-                return None;
-            }
-            representative.outputs.clone()
-        }
+        Some(SufficiencyEvidence::Unique(representative)) => representative
+            .truth_table
+            .iter()
+            .copied()
+            .map(Value::Bool)
+            .collect(),
+        Some(SufficiencyEvidence::UniqueValued(representative)) => representative.outputs.clone(),
         Some(SufficiencyEvidence::Ambiguous(_)) | None => return None,
     };
+    let rows = domain_rows(signature);
+    if outputs.len() != rows.len() {
+        return None;
+    }
     Some(rows.into_iter().zip(outputs).collect())
+}
+
+fn row_enumerated(ty: &Ty) -> bool {
+    match ty {
+        Ty::Option(inner) => inner.is_bool(),
+        Ty::Result { .. } | Ty::Str | Ty::Slice { .. } => false,
+        Ty::Bool | Ty::Int { .. } | Ty::Enum { .. } | Ty::Unit => true,
+    }
 }
 
 /// The analysis domain rows, in the order candidate behaviors are
 /// tabulated: every assignment of the parameter types, filtered
 /// by the signature's precondition when one was read.
 fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
+    // `Option` of an integer and `Result` are not point domains.
+    // Enumerating them would ask [`Ty::values`] for a list it does
+    // not have.
+    if signature.param_types().iter().any(|ty| !row_enumerated(ty)) {
+        return Vec::new();
+    }
     let rows = assignments(signature.param_types());
     match signature.precondition() {
         Some(precondition) => rows
@@ -306,6 +313,29 @@ fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
             .collect(),
         None => rows,
     }
+}
+
+/// Tests that stay inside the function domain for `--execute`.
+///
+/// An unguarded literal slice index puts every shorter slice outside
+/// the domain. The analyzer already records those as skipped tests.
+/// Execution drops them and does not record the skip again: running
+/// one would panic on the index. A body that did not parse, or an
+/// index walk that cannot decide a floor, leaves the suite unchanged.
+#[must_use]
+pub fn tests_inside_domain(
+    signature: &Signature,
+    body: Option<&Body>,
+    tests: &[TestCase],
+) -> Vec<TestCase> {
+    let Some(body) = body else {
+        return tests.to_vec();
+    };
+    let Ok(plans) = crate::depend::index_plans(signature, body) else {
+        return tests.to_vec();
+    };
+    let floors = crate::depend::domain_floors(&plans);
+    crate::depend::without_short_slices(&floors, tests).0
 }
 
 /// Executes the target function on the sampled points and returns
@@ -767,8 +797,9 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .iter()
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
-        // `&str` and slices are parameter types, not supported return types.
-        Ty::Str | Ty::Slice { .. } => None,
+        // These are parameter types. A return of one of them is rejected
+        // before a harness is built.
+        Ty::Str | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
     }
 }
 
@@ -979,6 +1010,10 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
         Ty::Slice { .. } => {
             return Err("slice return types have no harness output form".to_owned());
         }
+        Ty::Result { .. } => {
+            return Err("Result return types have no harness output form".to_owned());
+        }
+        Ty::Unit => return Err("unit return types have no harness output form".to_owned()),
     })
 }
 
@@ -1066,6 +1101,18 @@ fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
             }
         }
         (Value::Slice(elements), Ty::Slice { elem }) => render_slice_literal(elements, elem),
+        (Value::OptionInt(None), Ty::Option(inner)) if inner.is_int() => Ok("None".to_owned()),
+        (Value::OptionInt(Some(value)), Ty::Option(inner)) if inner.is_int() => Ok(format!(
+            "Some({})",
+            argument_literal(&Value::Int(*value), inner)?
+        )),
+        (Value::Ok(payload), Ty::Result { ok, .. }) => {
+            Ok(format!("Ok({})", argument_literal(payload, ok)?))
+        }
+        (Value::Err(payload), Ty::Result { err, .. }) => {
+            Ok(format!("Err({})", argument_literal(payload, err)?))
+        }
+        (Value::Unit, Ty::Unit) => Ok("()".to_owned()),
         _ => Ok(value.render()),
     }
 }
@@ -1112,7 +1159,7 @@ fn run_crate(
         return Err(format!(
             "the signature uses the enum `{ty}`, whose variants cannot be named from outside \
              the target crate without knowing the enum's module path; the crate harness \
-             supports bool, integer, and Option<bool> types"
+             supports bool, integer, Option, Result, (), and slice arguments"
         ));
     }
     let target = read_target_crate(manifest_path)?;
@@ -1157,10 +1204,14 @@ fn run_crate(
 /// The name of an enum type used by the signature, if any: enum
 /// values are the one form the crate harness cannot construct.
 fn enum_in_signature(signature: &Signature) -> Option<String> {
-    let enum_name = |ty: &Ty| match ty {
-        Ty::Enum { name, .. } => Some(name.clone()),
-        Ty::Bool | Ty::Option(_) | Ty::Int { .. } | Ty::Str | Ty::Slice { .. } => None,
-    };
+    fn enum_name(ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Enum { name, .. } => Some(name.clone()),
+            Ty::Option(inner) | Ty::Slice { elem: inner } => enum_name(inner),
+            Ty::Result { ok, err } => enum_name(ok).or_else(|| enum_name(err)),
+            Ty::Bool | Ty::Int { .. } | Ty::Str | Ty::Unit => None,
+        }
+    }
     signature
         .param_types()
         .iter()
@@ -1444,6 +1495,54 @@ mod tests {
         assert_eq!(
             argument_literal(&Value::Option(Some(false)), &Ty::Option(Box::new(Ty::Bool))),
             Ok("Some(false)".to_owned())
+        );
+    }
+
+    #[test]
+    fn argument_literal_renders_option_int_and_result() {
+        let i32_ty = Ty::Int {
+            name: "i32".to_owned(),
+            domain: IntDomain::inferred(i32::MIN.into(), i32::MAX.into(), &[]),
+        };
+        let option = Ty::Option(Box::new(i32_ty.clone()));
+        assert_eq!(
+            argument_literal(&Value::OptionInt(None), &option),
+            Ok("None".to_owned())
+        );
+        assert_eq!(
+            argument_literal(&Value::OptionInt(Some(i128::from(i32::MIN))), &option),
+            Ok("Some((-2147483648 as i32))".to_owned())
+        );
+        let i64_ty = Ty::Int {
+            name: "i64".to_owned(),
+            domain: IntDomain::inferred(i128::from(i64::MIN), i128::from(i64::MAX), &[]),
+        };
+        assert_eq!(
+            argument_literal(
+                &Value::OptionInt(Some(i128::from(i64::MIN))),
+                &Ty::Option(Box::new(i64_ty))
+            ),
+            Ok("Some((i64::MIN as i64))".to_owned())
+        );
+        assert_eq!(
+            argument_literal(&Value::OptionInt(Some(18)), &option),
+            Ok("Some((18 as i32))".to_owned())
+        );
+        let result = Ty::Result {
+            ok: Box::new(i32_ty),
+            err: Box::new(Ty::Unit),
+        };
+        assert_eq!(
+            argument_literal(&Value::Ok(Box::new(Value::Int(1))), &result),
+            Ok("Ok((1 as i32))".to_owned())
+        );
+        assert_eq!(
+            argument_literal(&Value::Err(Box::new(Value::Unit)), &result),
+            Ok("Err(())".to_owned())
+        );
+        assert_eq!(
+            argument_literal(&Value::Unit, &Ty::Unit),
+            Ok("()".to_owned())
         );
     }
 

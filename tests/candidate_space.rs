@@ -183,14 +183,28 @@ fn representatives_never_become_predicate_constants() {
             Expr::Is(_, Value::Int(value))
             | Expr::Cmp(_, _, value)
             | Expr::LenCmp { value, .. }
-            | Expr::LenEq { value, .. } => found.push(*value),
+            | Expr::LenEq { value, .. }
+            | Expr::PayloadCmp { value, .. }
+            | Expr::PayloadEq { value, .. }
+            | Expr::IndexCmp { value, .. }
+            | Expr::PayloadIs {
+                value: Value::Int(value),
+                ..
+            }
+            | Expr::IndexEq {
+                value: Value::Int(value),
+                ..
+            } => found.push(*value),
             Expr::Is(_, _)
             | Expr::Lit(_)
             | Expr::Var(_)
             | Expr::Sorted(_)
             | Expr::Contains { .. }
             | Expr::ContainsParam { .. }
-            | Expr::Quant { .. } => {}
+            | Expr::Quant { .. }
+            | Expr::Tag { .. }
+            | Expr::PayloadIs { .. }
+            | Expr::IndexEq { .. } => {}
             Expr::Not(child) => constants(child, found),
             Expr::And(left, right) | Expr::Or(left, right) => {
                 constants(left, found);

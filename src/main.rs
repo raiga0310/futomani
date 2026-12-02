@@ -127,6 +127,7 @@ fn main() -> ExitCode {
 fn attach_execution(
     args: &AnalyzeArgs,
     signature: &contract_lens::ir::Signature,
+    body: Option<&Body>,
     implementation_source: &str,
     tests: &[TestCase],
     analysis: &mut Analysis,
@@ -135,6 +136,7 @@ fn attach_execution(
         "note: --execute: the target function `{}` will be executed in a generated harness",
         args.function
     );
+    let inside = execute::tests_inside_domain(signature, body, tests);
     let candidate = execute::candidate_outputs(signature, analysis.sufficiency.evidence.as_ref());
     let options = ExecutionOptions {
         manifest_path: args.manifest_path.clone(),
@@ -145,7 +147,7 @@ fn attach_execution(
         signature,
         implementation_source,
         &args.implementation,
-        tests,
+        &inside,
         candidate.as_ref(),
         &options,
     ));
@@ -255,6 +257,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                                 attach_execution(
                                     args,
                                     signature,
+                                    implementation.body.as_ref().ok(),
                                     &implementation_source,
                                     &tests,
                                     &mut analysis,

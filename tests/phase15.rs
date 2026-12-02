@@ -3,8 +3,9 @@
 //! The ten acceptance pairs live under `../.scratch/phase15-wishlist`.
 //! Length, `is_sorted`, literal `contains`, and `iter().all` lower onto
 //! axes the checks already had. A `contains(&key)` atom that is the whole
-//! body is one relation axis. Indexing and a mixed relation stay readable
-//! as a signature and are an extraction limit in the body.
+//! body is one relation axis. A literal index compared with a literal is
+//! a guarded index axis. Any other indexing, and a mixed relation, stay
+//! readable as a signature and are an extraction limit in the body.
 
 use std::{
     fs,
@@ -455,7 +456,7 @@ fn all_positive_without_empty_still_pins_the_element_cut() {
 }
 
 #[test]
-fn indexing_is_an_extraction_limit_and_the_signature_stands() {
+fn a_guarded_literal_index_is_diagnosed_and_the_signature_stands() {
     let run = acceptance("impure", "first_positive");
     assert_eq!(run.params, ["xs".to_owned()]);
     assert!(
@@ -470,27 +471,27 @@ fn indexing_is_an_extraction_limit_and_the_signature_stands() {
             (vec![Value::Slice(vec![])], false),
         ]
     );
-    let reason = extraction_reason(&run);
-    assert!(
-        reason.contains("indexing a slice observes a position"),
-        "{reason}"
+    assert!(run.analysis.decomposition.complete);
+    assert_eq!(run.analysis.decomposition.cell_count, Some(3));
+    assert_eq!(
+        axis_names(&run),
+        ["xs.len()".to_owned(), "xs[0]".to_owned()]
     );
-    assert!(reason.contains("位置と順列の分解は作らない"), "{reason}");
+    bool_checks(&run, "impure");
+    assert_eq!(
+        require(run.analysis.type_determination.as_ref(), "B1").status,
+        Violated
+    );
+    assert_eq!(
+        require(run.analysis.coordinate_determination.as_ref(), "B2").status,
+        Satisfied
+    );
     assert!(
-        run.text.contains("位置と順列の分解は作らない"),
+        evidence(&run, "B1").contains("Unwitnessed cell: xs.len() >= 1, xs[0] < 1"),
         "{}",
-        run.text
+        evidence(&run, "B1")
     );
-    let conformance = run
-        .analysis
-        .implementation_conformance
-        .reason
-        .as_deref()
-        .unwrap_or("");
-    assert!(
-        conformance.contains("位置と順列の分解は作らない"),
-        "{conformance}"
-    );
+    assert_eq!(run.analysis.implementation_conformance.status, Satisfied);
 }
 
 #[test]

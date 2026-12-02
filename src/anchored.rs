@@ -14,16 +14,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::{DiagnosticStatus, TestCase};
+use crate::depend::{self, IndexPlan};
 use crate::ir::{
-    Arith, Body, CmpOp, ElementPred, Expr, QuantKind, RemKind, Signature, Ty, Value, ValueExpr,
-    arith_is_constant, render_arith, render_element_pred,
+    Arith, Body, CmpOp, ElementPred, Expr, PayloadSide, QuantKind, RemKind, Signature, TagKind, Ty,
+    Value, ValueExpr, arith_is_constant, render_arith, render_element_pred,
 };
 use crate::semantics::eval;
 use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
 
 /// Upper bound on the product of axis lengths. A larger product is
-/// reported as undetermined instead of being materialised.
+/// reported as undetermined instead of being materialised. A
+/// dependent sum counts inhabited cells only; an independent product
+/// still counts the rectangle before empty cells are dropped.
 const CELL_CAP: usize = 4096;
+
+/// Sentinel stored for an axis that is inactive in a dependent cell.
+const INACTIVE: usize = usize::MAX;
+
+/// Note recorded when unguarded indices exclude short slices.
+pub(crate) use crate::depend::DOMAIN_EXCLUSION;
 
 /// Remainder periods above this are not grouped. The leap-year
 /// moduli (4, 100, 400) have least common multiple 400, far below it.
@@ -204,7 +213,19 @@ pub(crate) fn diagnose(
             return failed(bool_return, limit.tag(), limit.detail());
         }
     };
-    judge(signature, &model, tests, gate, bool_return)
+    let mut diagnosis = judge(signature, &model, tests, gate, bool_return);
+    if index_plans_exclude(signature, body) {
+        diagnosis
+            .decomposition
+            .notes
+            .push(DOMAIN_EXCLUSION.to_owned());
+    }
+    diagnosis
+}
+
+fn index_plans_exclude(signature: &Signature, body: &Body) -> bool {
+    depend::index_plans(signature, body)
+        .is_ok_and(|plans| !depend::domain_floors(&plans).is_empty())
 }
 
 fn failed(bool_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
@@ -336,6 +357,12 @@ enum AxisKind {
         order_index: usize,
         rem_vector: Option<Vec<bool>>,
     },
+    /// Matches every value with this tag, whatever the payload is.
+    Tag {
+        kind: TagKind,
+    },
+    /// One cell for a sum the body does not observe.
+    Any,
 }
 
 struct AxisCell {
@@ -364,6 +391,24 @@ enum AxisSource {
         slice: usize,
         key: usize,
     },
+    /// Integer or finite payload, live only under `guard`.
+    Payload {
+        param: usize,
+        side: PayloadSide,
+    },
+    /// Literal slice index, live only on length cells that contain it.
+    Index {
+        param: usize,
+        index: u32,
+    },
+}
+
+/// An earlier axis's cells on which this axis is part of the sum.
+struct AxisGuard {
+    /// Index into the axis list. The guarded axis is built later.
+    axis: usize,
+    /// Cells of that axis for which this axis is live.
+    cells: Vec<usize>,
 }
 
 struct Axis {
@@ -373,6 +418,8 @@ struct Axis {
     cells: Vec<AxisCell>,
     rem_atoms: Vec<RemAtom>,
     span: Option<crate::ir::IntSpan>,
+    /// When set, combinations outside these cells are not cells.
+    guard: Option<AxisGuard>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -402,6 +449,16 @@ struct Collected {
     contains: BTreeMap<usize, Vec<Value>>,
     quants: Vec<(usize, QuantKind, ElementPred)>,
     relations: Vec<(usize, usize)>,
+    /// Tags named by the body. Either tag is enough to split the sum.
+    tags: BTreeSet<(usize, TagKind)>,
+    /// Integer cuts on a payload, keyed by parameter and side.
+    payload_flips: BTreeMap<(usize, PayloadSide), Vec<i128>>,
+    /// Finite payloads the body reads.
+    payload_finite: BTreeSet<(usize, PayloadSide)>,
+    /// Integer cuts on a literal slice index.
+    index_flips: BTreeMap<(usize, u32), Vec<i128>>,
+    /// Non-integer elements compared at a literal index.
+    index_finite: BTreeSet<(usize, u32)>,
 }
 
 fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
@@ -414,6 +471,11 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         contains: BTreeMap::new(),
         quants: Vec::new(),
         relations: Vec::new(),
+        tags: BTreeSet::new(),
+        payload_flips: BTreeMap::new(),
+        payload_finite: BTreeSet::new(),
+        index_flips: BTreeMap::new(),
+        index_finite: BTreeSet::new(),
     };
     if let Some(precondition) = signature.precondition() {
         collect_expr(precondition, &mut collected);
@@ -422,9 +484,17 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         Body::Bool(expr) => collect_expr(expr, &mut collected),
         Body::Valued(expr) => collect_value(expr, &mut collected),
     }
-    let axes = build_axes(signature, &collected)?;
+    let plans = depend::index_plans(signature, body).map_err(limit_from_depend)?;
+    let axes = build_axes(signature, &collected, &plans)?;
     let cells = product(signature, body, &axes)?;
     Ok(Model { axes, cells })
+}
+
+fn limit_from_depend(limit: depend::DependLimit) -> Limit {
+    match limit {
+        depend::DependLimit::Extraction(detail) => Limit::Extraction(detail),
+        depend::DependLimit::Undetermined(detail) => Limit::Undetermined(detail),
+    }
 }
 
 fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
@@ -505,12 +575,84 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
                 collected.quants.push((*param, *kind, pred.clone()));
             }
         }
+        Expr::Tag { .. }
+        | Expr::PayloadCmp { .. }
+        | Expr::PayloadEq { .. }
+        | Expr::PayloadIs { .. }
+        | Expr::IndexCmp { .. }
+        | Expr::IndexEq { .. } => collect_observed(expr, collected),
         Expr::Lit(_) | Expr::Var(_) | Expr::Is(_, _) => {}
         Expr::Not(inner) => collect_expr(inner, collected),
         Expr::And(left, right) | Expr::Or(left, right) => {
             collect_expr(left, collected);
             collect_expr(right, collected);
         }
+    }
+}
+
+fn collect_observed(expr: &Expr, collected: &mut Collected) {
+    match expr {
+        Expr::Tag { param, kind } => {
+            collected.tags.insert((*param, *kind));
+        }
+        Expr::PayloadCmp {
+            param,
+            side,
+            op,
+            value,
+        } => {
+            let flips = collected.payload_flips.entry((*param, *side)).or_default();
+            flips.extend(cmp_flips(*op, *value));
+        }
+        Expr::PayloadEq { param, side, value } => {
+            let flips = collected.payload_flips.entry((*param, *side)).or_default();
+            flips.push(*value);
+            if let Some(next) = value.checked_add(1) {
+                flips.push(next);
+            }
+        }
+        Expr::PayloadIs { param, side, .. } => {
+            collected.payload_finite.insert((*param, *side));
+        }
+        Expr::IndexCmp {
+            param,
+            index,
+            op,
+            value,
+        } => {
+            let flips = collected.index_flips.entry((*param, *index)).or_default();
+            flips.extend(cmp_flips(*op, *value));
+        }
+        Expr::IndexEq {
+            param,
+            index,
+            value,
+        } => match value {
+            Value::Int(number) => {
+                let flips = collected.index_flips.entry((*param, *index)).or_default();
+                flips.push(*number);
+                if let Some(next) = number.checked_add(1) {
+                    flips.push(next);
+                }
+            }
+            _ => {
+                collected.index_finite.insert((*param, *index));
+            }
+        },
+        Expr::Lit(_)
+        | Expr::Var(_)
+        | Expr::Is(_, _)
+        | Expr::Cmp(_, _, _)
+        | Expr::Rem { .. }
+        | Expr::LenCmp { .. }
+        | Expr::LenEq { .. }
+        | Expr::Sorted(_)
+        | Expr::Contains { .. }
+        | Expr::ContainsParam { .. }
+        | Expr::Quant { .. }
+        | Expr::Not(_)
+        | Expr::And(_, _)
+        | Expr::Or(_, _) => {}
     }
 }
 
@@ -522,7 +664,11 @@ fn cmp_flips(op: CmpOp, value: i128) -> Vec<i128> {
     }
 }
 
-fn build_axes(signature: &Signature, collected: &Collected) -> Result<Vec<Axis>, Limit> {
+fn build_axes(
+    signature: &Signature,
+    collected: &Collected,
+    plans: &[IndexPlan],
+) -> Result<Vec<Axis>, Limit> {
     let mut axes = Vec::new();
     for (index, ty) in signature.param_types().iter().enumerate() {
         if signature.absorbed.contains(&index) {
@@ -530,7 +676,13 @@ fn build_axes(signature: &Signature, collected: &Collected) -> Result<Vec<Axis>,
         }
         let name = signature.params().get(index).map_or("_", String::as_str);
         if matches!(ty, Ty::Slice { .. }) {
-            axes.extend(slice_axes(signature, index, name, collected)?);
+            let origin = axes.len();
+            axes.extend(slice_axes(
+                signature, index, name, collected, plans, origin,
+            )?);
+        } else if is_sum_param(ty) {
+            let origin = axes.len();
+            axes.extend(build_sum_axes(origin, index, name, ty, collected)?);
         } else {
             axes.push(build_axis(index, name, ty, collected)?);
         }
@@ -538,9 +690,17 @@ fn build_axes(signature: &Signature, collected: &Collected) -> Result<Vec<Axis>,
     Ok(axes)
 }
 
+fn is_sum_param(ty: &Ty) -> bool {
+    matches!(ty, Ty::Option(inner) if inner.is_int()) || matches!(ty, Ty::Result { .. })
+}
+
 fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Result<Axis, Limit> {
     match ty {
-        Ty::Bool | Ty::Option(_) | Ty::Enum { .. } => Ok(discrete_axis(index, name, ty.values())),
+        Ty::Bool | Ty::Enum { .. } | Ty::Unit => Ok(discrete_axis(index, name, ty.values())),
+        Ty::Option(inner) if inner.is_bool() => Ok(discrete_axis(index, name, ty.values())),
+        Ty::Option(_) | Ty::Result { .. } => Err(Limit::Extraction(
+            "Option and Result arguments are lowered through the dependent sum".into(),
+        )),
         Ty::Str => Ok(string_axis(
             index,
             name,
@@ -568,6 +728,7 @@ fn discrete_axis(index: usize, name: &str, values: Vec<Value>) -> Axis {
         cells,
         rem_atoms: Vec::new(),
         span: None,
+        guard: None,
     }
 }
 
@@ -587,6 +748,7 @@ fn string_axis(index: usize, name: &str, mut literals: Vec<String>) -> Axis {
             }],
             rem_atoms: Vec::new(),
             span: None,
+            guard: None,
         };
     }
     let mut cells: Vec<AxisCell> = literals
@@ -609,6 +771,7 @@ fn string_axis(index: usize, name: &str, mut literals: Vec<String>) -> Axis {
         cells,
         rem_atoms: Vec::new(),
         span: None,
+        guard: None,
     }
 }
 
@@ -671,6 +834,7 @@ fn build_int_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> R
         cells,
         rem_atoms: atoms,
         span: Some(span),
+        guard: None,
     })
 }
 
@@ -1024,9 +1188,17 @@ fn slice_axes(
     index: usize,
     name: &str,
     collected: &Collected,
+    plans: &[IndexPlan],
+    origin: usize,
 ) -> Result<Vec<Axis>, Limit> {
     let mut axes = Vec::new();
-    if let Some(axis) = length_axis(index, name, collected)? {
+    let local: Vec<&IndexPlan> = plans.iter().filter(|plan| plan.param == index).collect();
+    let floor = local
+        .iter()
+        .filter(|plan| plan.unguarded)
+        .map(|plan| plan.reach)
+        .max();
+    if let Some(axis) = length_axis(index, name, collected, floor, !local.is_empty())? {
         axes.push(axis);
     }
     if collected.sorted.contains(&index) {
@@ -1070,27 +1242,75 @@ fn slice_axes(
             &label,
         ));
     }
+    if !local.is_empty() {
+        let length_at = origin;
+        let elem = slice_element(signature, index)?;
+        let live_sets = {
+            let Some(length) = axes.first() else {
+                return Err(Limit::Undetermined(
+                    "a literal index has no length axis".into(),
+                ));
+            };
+            if !matches!(length.source, AxisSource::Length(param) if param == index) {
+                return Err(Limit::Undetermined(
+                    "a literal index has no length axis".into(),
+                ));
+            }
+            let mut sets = Vec::new();
+            for plan in &local {
+                sets.push(live_length_cells(length, plan.reach)?);
+            }
+            sets
+        };
+        for (plan, live) in local.iter().zip(live_sets) {
+            let guard = AxisGuard {
+                axis: length_at,
+                cells: live,
+            };
+            axes.push(index_axis(name, collected, plan, elem, guard)?);
+        }
+    }
     Ok(axes)
 }
 
-fn length_axis(index: usize, name: &str, collected: &Collected) -> Result<Option<Axis>, Limit> {
+fn slice_element(signature: &Signature, index: usize) -> Result<&Ty, Limit> {
+    match signature.param_types().get(index) {
+        Some(Ty::Slice { elem }) => Ok(elem),
+        _ => Err(Limit::Extraction(
+            "a literal index is only read on a slice parameter".into(),
+        )),
+    }
+}
+
+fn length_axis(
+    index: usize,
+    name: &str,
+    collected: &Collected,
+    floor: Option<i128>,
+    force: bool,
+) -> Result<Option<Axis>, Limit> {
     let mut flips: Vec<i128> = collected
         .lengths
         .iter()
         .filter(|(param, _)| *param == index)
         .map(|(_, flip)| *flip)
         .collect();
-    if flips.is_empty() {
+    if flips.is_empty() && floor.is_none() && !force {
         return Ok(None);
     }
     flips.sort_unstable();
     flips.dedup();
     let span = crate::ir::IntSpan {
-        min: 0,
+        min: floor.unwrap_or(0),
         max: None,
-        stated: false,
+        stated: floor.is_some(),
     };
-    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let raw = if flips.is_empty() {
+        vec![Interval { lo: None, hi: None }]
+    } else {
+        intervals_from_flips(&flips)
+    };
+    let intervals = clip_intervals(&raw, span);
     let axis_name = format!("{name}.len()");
     let cells = int_cells(&axis_name, span, &intervals, &[], &[])?;
     Ok(Some(Axis {
@@ -1099,7 +1319,106 @@ fn length_axis(index: usize, name: &str, collected: &Collected) -> Result<Option
         cells,
         rem_atoms: Vec::new(),
         span: Some(span),
+        guard: None,
     }))
+}
+
+/// Length cells on which an index of reach `reach` is live throughout.
+///
+/// A cell that contains both live and dead lengths is not a cell: the
+/// sum cannot be drawn, so the body is undetermined.
+fn live_length_cells(length: &Axis, reach: i128) -> Result<Vec<usize>, Limit> {
+    let mut live = Vec::new();
+    for (index, cell) in length.cells.iter().enumerate() {
+        let AxisKind::Integer { interval, .. } = &cell.kind else {
+            return Err(Limit::Undetermined(
+                "the index axis is not uniform on a length cell".into(),
+            ));
+        };
+        let lo = interval.lo.unwrap_or(0).max(0);
+        if interval.hi.is_some_and(|hi| hi < reach) {
+            continue;
+        }
+        if lo >= reach {
+            live.push(index);
+        } else {
+            return Err(Limit::Undetermined(
+                "the index axis is not uniform on a length cell".into(),
+            ));
+        }
+    }
+    Ok(live)
+}
+
+fn index_axis(
+    slice_name: &str,
+    collected: &Collected,
+    plan: &IndexPlan,
+    elem: &Ty,
+    guard: AxisGuard,
+) -> Result<Axis, Limit> {
+    let name = format!("{slice_name}[{}]", plan.index);
+    let key = (plan.param, plan.index);
+    if collected.index_finite.contains(&key) || !elem.is_int() {
+        return Ok(finite_index_axis(name, plan, elem, guard));
+    }
+    let Some(span) = elem.anchor_span() else {
+        let type_name = elem.unclaimed_type_name().unwrap_or("integer");
+        return Err(Limit::Extraction(crate::ir::unclaimed_bound_reason(
+            &name, type_name,
+        )));
+    };
+    let mut flips = collected.index_flips.get(&key).cloned().unwrap_or_default();
+    flips.sort_unstable();
+    flips.dedup();
+    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let cells = int_cells(&name, span, &intervals, &[], &[])?;
+    Ok(Axis {
+        name,
+        source: AxisSource::Index {
+            param: plan.param,
+            index: plan.index,
+        },
+        cells,
+        rem_atoms: Vec::new(),
+        span: Some(span),
+        guard: Some(guard),
+    })
+}
+
+fn finite_index_axis(name: String, plan: &IndexPlan, elem: &Ty, guard: AxisGuard) -> Axis {
+    let values = if elem.is_bool() {
+        vec![Value::Bool(false), Value::Bool(true)]
+    } else {
+        elem.values()
+    };
+    let cells = if values.is_empty() {
+        vec![AxisCell {
+            label: format!("{name} (any)"),
+            representative: Value::Int(0),
+            kind: AxisKind::Any,
+        }]
+    } else {
+        values
+            .into_iter()
+            .map(|value| AxisCell {
+                label: format!("{name} = {}", value.render()),
+                representative: value,
+                kind: AxisKind::Discrete,
+            })
+            .collect()
+    };
+    Axis {
+        name,
+        source: AxisSource::Index {
+            param: plan.param,
+            index: plan.index,
+        },
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: Some(guard),
+    }
 }
 
 fn bool_factor(name: String, source: AxisSource, positive: &str) -> Axis {
@@ -1120,6 +1439,7 @@ fn bool_factor(name: String, source: AxisSource, positive: &str) -> Axis {
         ],
         rem_atoms: Vec::new(),
         span: None,
+        guard: None,
     }
 }
 
@@ -1158,6 +1478,7 @@ fn quant_axis(slice_name: &str, index: usize, kind: QuantKind, pred: &ElementPre
         ],
         rem_atoms: Vec::new(),
         span: None,
+        guard: None,
     }
 }
 
@@ -1169,7 +1490,265 @@ fn discrete_code(label: String, state: QuantState) -> AxisCell {
     }
 }
 
+fn build_sum_axes(
+    origin: usize,
+    index: usize,
+    name: &str,
+    ty: &Ty,
+    collected: &Collected,
+) -> Result<Vec<Axis>, Limit> {
+    let observed = sum_observed(collected, index);
+    if !observed {
+        return Ok(vec![whole_axis(index, name, ty)]);
+    }
+    let (kinds, err_unit) = match ty {
+        Ty::Option(_) => (vec![TagKind::None, TagKind::Some], false),
+        Ty::Result { err, .. } => (
+            vec![TagKind::Ok, TagKind::Err],
+            matches!(err.as_ref(), Ty::Unit),
+        ),
+        _ => {
+            return Err(Limit::Extraction(
+                "only Option<integer> and Result are dependent sums".into(),
+            ));
+        }
+    };
+    let mut axes = vec![tag_axis(index, name, ty, &kinds, err_unit)];
+    let tag_at = origin;
+    match ty {
+        Ty::Option(inner) if payload_observed(collected, index, PayloadSide::Some) => {
+            axes.push(payload_axis(
+                index,
+                name,
+                inner,
+                PayloadSide::Some,
+                AxisGuard {
+                    axis: tag_at,
+                    cells: vec![1],
+                },
+                collected,
+            )?);
+        }
+        Ty::Result { ok, err } => {
+            if payload_observed(collected, index, PayloadSide::Ok) {
+                axes.push(payload_axis(
+                    index,
+                    name,
+                    ok,
+                    PayloadSide::Ok,
+                    AxisGuard {
+                        axis: tag_at,
+                        cells: vec![0],
+                    },
+                    collected,
+                )?);
+            }
+            if payload_observed(collected, index, PayloadSide::Err)
+                && !matches!(err.as_ref(), Ty::Unit)
+            {
+                axes.push(payload_axis(
+                    index,
+                    name,
+                    err,
+                    PayloadSide::Err,
+                    AxisGuard {
+                        axis: tag_at,
+                        cells: vec![1],
+                    },
+                    collected,
+                )?);
+            }
+        }
+        _ => {}
+    }
+    Ok(axes)
+}
+
+fn sum_observed(collected: &Collected, index: usize) -> bool {
+    collected.tags.iter().any(|(param, _)| *param == index)
+        || collected
+            .payload_flips
+            .keys()
+            .any(|(param, _)| *param == index)
+        || collected
+            .payload_finite
+            .iter()
+            .any(|(param, _)| *param == index)
+}
+
+fn payload_observed(collected: &Collected, index: usize, side: PayloadSide) -> bool {
+    collected.payload_flips.contains_key(&(index, side))
+        || collected.payload_finite.contains(&(index, side))
+}
+
+fn whole_axis(index: usize, name: &str, ty: &Ty) -> Axis {
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
+        cells: vec![AxisCell {
+            label: format!("{name} (any)"),
+            representative: default_sum(ty, None),
+            kind: AxisKind::Any,
+        }],
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: None,
+    }
+}
+
+fn tag_axis(index: usize, name: &str, ty: &Ty, kinds: &[TagKind], err_unit: bool) -> Axis {
+    let cells = kinds
+        .iter()
+        .map(|kind| AxisCell {
+            label: tag_label(name, *kind, err_unit),
+            representative: default_sum(ty, Some(*kind)),
+            kind: AxisKind::Tag { kind: *kind },
+        })
+        .collect();
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: None,
+    }
+}
+
+fn tag_label(name: &str, kind: TagKind, err_unit: bool) -> String {
+    match kind {
+        TagKind::None => format!("{name} = None"),
+        TagKind::Some => format!("{name} = Some(_)"),
+        TagKind::Ok => format!("{name} = Ok(_)"),
+        TagKind::Err if err_unit => format!("{name} = Err(())"),
+        TagKind::Err => format!("{name} = Err(_)"),
+    }
+}
+
+fn payload_axis(
+    index: usize,
+    name: &str,
+    payload: &Ty,
+    side: PayloadSide,
+    guard: AxisGuard,
+    collected: &Collected,
+) -> Result<Axis, Limit> {
+    if payload.is_int() {
+        return integer_payload_axis(index, name, payload, side, guard, collected);
+    }
+    Ok(finite_payload_axis(index, name, payload, side, guard))
+}
+
+fn integer_payload_axis(
+    index: usize,
+    name: &str,
+    payload: &Ty,
+    side: PayloadSide,
+    guard: AxisGuard,
+    collected: &Collected,
+) -> Result<Axis, Limit> {
+    let Some(span) = payload.anchor_span() else {
+        let type_name = payload.unclaimed_type_name().unwrap_or("integer");
+        return Err(Limit::Extraction(crate::ir::unclaimed_bound_reason(
+            name, type_name,
+        )));
+    };
+    let mut flips = collected
+        .payload_flips
+        .get(&(index, side))
+        .cloned()
+        .unwrap_or_default();
+    flips.sort_unstable();
+    flips.dedup();
+    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let cells = int_cells(name, span, &intervals, &[], &[])?;
+    Ok(Axis {
+        name: name.to_owned(),
+        source: AxisSource::Payload { param: index, side },
+        cells,
+        rem_atoms: Vec::new(),
+        span: Some(span),
+        guard: Some(guard),
+    })
+}
+
+fn finite_payload_axis(
+    index: usize,
+    name: &str,
+    payload: &Ty,
+    side: PayloadSide,
+    guard: AxisGuard,
+) -> Axis {
+    let values = payload.values();
+    let cells = values
+        .into_iter()
+        .map(|value| AxisCell {
+            label: format!("{name} = {}", value.render()),
+            representative: value,
+            kind: AxisKind::Discrete,
+        })
+        .collect();
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Payload { param: index, side },
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: Some(guard),
+    }
+}
+
+fn default_sum(ty: &Ty, kind: Option<TagKind>) -> Value {
+    match (ty, kind) {
+        (Ty::Option(_), Some(TagKind::None) | None) => Value::OptionInt(None),
+        (Ty::Option(inner), Some(TagKind::Some)) => Value::OptionInt(Some(default_integer(inner))),
+        (Ty::Result { ok, .. }, Some(TagKind::Ok) | None) => {
+            Value::Ok(Box::new(default_payload(ok)))
+        }
+        (Ty::Result { err, .. }, Some(TagKind::Err)) => Value::Err(Box::new(default_payload(err))),
+        _ => Value::Unit,
+    }
+}
+
+fn default_payload(ty: &Ty) -> Value {
+    match ty {
+        Ty::Bool => Value::Bool(false),
+        Ty::Int { .. } => Value::Int(default_integer(ty)),
+        Ty::Option(_) => Value::Option(None),
+        Ty::Enum { name, variants } => {
+            let variant = variants.first().map_or("_", String::as_str);
+            Value::Variant(format!("{name}::{variant}"))
+        }
+        Ty::Str => Value::Str(String::new()),
+        Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } => Value::Unit,
+    }
+}
+
+fn default_integer(ty: &Ty) -> i128 {
+    let Ty::Int { name, .. } = ty else {
+        return 0;
+    };
+    let Some(limits) = crate::ir::integer_type_bounds(name) else {
+        return 0;
+    };
+    if limits.contains(0) { 0 } else { limits.min }
+}
+
+fn wrap_payload(side: PayloadSide, value: &Value) -> Value {
+    match side {
+        PayloadSide::Some => match value {
+            Value::Int(number) => Value::OptionInt(Some(*number)),
+            _ => Value::OptionInt(None),
+        },
+        PayloadSide::Ok => Value::Ok(Box::new(value.clone())),
+        PayloadSide::Err => Value::Err(Box::new(value.clone())),
+    }
+}
+
 fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<ProductCell>, Limit> {
+    if axes.iter().any(|axis| axis.guard.is_some()) {
+        return dependent_product(signature, body, axes);
+    }
     let sliced = signature
         .param_types()
         .iter()
@@ -1273,9 +1852,76 @@ fn project_product(
     Ok(cells)
 }
 
+fn dependent_product(
+    signature: &Signature,
+    body: &Body,
+    axes: &[Axis],
+) -> Result<Vec<ProductCell>, Limit> {
+    let mut cells = Vec::new();
+    let mut choices = Vec::new();
+    walk_sum(signature, body, axes, &mut choices, &mut cells)?;
+    Ok(cells)
+}
+
+fn walk_sum(
+    signature: &Signature,
+    body: &Body,
+    axes: &[Axis],
+    choices: &mut Vec<usize>,
+    cells: &mut Vec<ProductCell>,
+) -> Result<(), Limit> {
+    if choices.len() == axes.len() {
+        if cells.len() >= CELL_CAP {
+            return Err(Limit::Undetermined(format!(
+                "the cell product exceeds {CELL_CAP}, so the cells were not built"
+            )));
+        }
+        let Some(representative) = realize(signature, axes, choices)? else {
+            return Ok(());
+        };
+        if let Some(precondition) = signature.precondition()
+            && !eval(precondition, &representative)
+        {
+            return Ok(());
+        }
+        let behavior = behavior_at(body, &representative, signature.params());
+        cells.push(ProductCell {
+            label: cell_labels(axes, choices).join(", "),
+            representative,
+            axis_index: choices.clone(),
+            behavior,
+        });
+        return Ok(());
+    }
+    let position = choices.len();
+    let Some(factor) = axes.get(position) else {
+        return Ok(());
+    };
+    let live = factor.guard.as_ref().is_none_or(|guard| {
+        choices
+            .get(guard.axis)
+            .is_some_and(|choice| *choice != INACTIVE && guard.cells.contains(choice))
+    });
+    if !live {
+        choices.push(INACTIVE);
+        walk_sum(signature, body, axes, choices, cells)?;
+        choices.pop();
+        return Ok(());
+    }
+    for index in 0..factor.cells.len() {
+        choices.push(index);
+        walk_sum(signature, body, axes, choices, cells)?;
+        choices.pop();
+    }
+    Ok(())
+}
+
 fn cell_labels(axes: &[Axis], axis_index: &[usize]) -> Vec<String> {
     let mut labels = Vec::new();
     for (position, index) in axis_index.iter().enumerate() {
+        if *index == INACTIVE {
+            continue;
+        }
         let Some(label) = axes
             .get(position)
             .and_then(|axis| axis.cells.get(*index))
@@ -1299,16 +1945,34 @@ fn realize(
 ) -> Result<Option<Vec<Value>>, Limit> {
     let mut slots = vec![None; signature.arity()];
     for (position, chosen) in axis_index.iter().enumerate() {
+        if *chosen == INACTIVE {
+            continue;
+        }
         let Some(factor) = axes.get(position) else {
             continue;
         };
         let Some(cell) = factor.cells.get(*chosen) else {
             continue;
         };
-        if let AxisSource::Param(param) = factor.source {
-            if let Some(slot) = slots.get_mut(param) {
-                *slot = Some(cell.representative.clone());
+        match &factor.source {
+            AxisSource::Param(param) => {
+                if let Some(slot) = slots.get_mut(*param)
+                    && slot.is_none()
+                {
+                    *slot = Some(cell.representative.clone());
+                }
             }
+            AxisSource::Payload { param, side } => {
+                if let Some(slot) = slots.get_mut(*param) {
+                    *slot = Some(wrap_payload(*side, &cell.representative));
+                }
+            }
+            AxisSource::Length(_)
+            | AxisSource::Sorted(_)
+            | AxisSource::Contains { .. }
+            | AxisSource::Quant { .. }
+            | AxisSource::Relation { .. }
+            | AxisSource::Index { .. } => {}
         }
     }
     for (param, ty) in signature.param_types().iter().enumerate() {
@@ -1348,6 +2012,9 @@ fn realize(
 fn projection_of(axes: &[Axis], axis_index: &[usize], param: usize) -> SliceProjection {
     let mut projection = SliceProjection::unconstrained();
     for (position, chosen) in axis_index.iter().enumerate() {
+        if *chosen == INACTIVE {
+            continue;
+        }
         let Some(factor) = axes.get(position) else {
             continue;
         };
@@ -1384,12 +2051,22 @@ fn projection_of(axes: &[Axis], axis_index: &[usize], param: usize) -> SliceProj
                     });
                 }
             }
+            AxisSource::Index {
+                param: source,
+                index,
+            } if *source == param => {
+                projection
+                    .index_pins
+                    .push((*index, cell.representative.clone()));
+            }
             AxisSource::Param(_)
             | AxisSource::Length(_)
             | AxisSource::Sorted(_)
             | AxisSource::Contains { .. }
             | AxisSource::Quant { .. }
-            | AxisSource::Relation { .. } => {}
+            | AxisSource::Relation { .. }
+            | AxisSource::Payload { .. }
+            | AxisSource::Index { .. } => {}
         }
     }
     projection
@@ -1482,7 +2159,12 @@ fn relation_key_value(ty: &Ty, hit: bool) -> Option<Value> {
             };
             Some(Value::Int(miss))
         }
-        Ty::Option(_) | Ty::Enum { .. } | Ty::Str | Ty::Slice { .. } => None,
+        Ty::Option(_)
+        | Ty::Enum { .. }
+        | Ty::Str
+        | Ty::Slice { .. }
+        | Ty::Result { .. }
+        | Ty::Unit => None,
     }
 }
 
@@ -1534,7 +2216,12 @@ fn zero_fill(elem: &Ty) -> Value {
                 .map_or(0, |limits| if limits.contains(0) { 0 } else { limits.min });
             Value::Int(fill)
         }
-        Ty::Option(_) | Ty::Enum { .. } | Ty::Str | Ty::Slice { .. } => Value::Int(0),
+        Ty::Option(_)
+        | Ty::Enum { .. }
+        | Ty::Str
+        | Ty::Slice { .. }
+        | Ty::Result { .. }
+        | Ty::Unit => Value::Int(0),
     }
 }
 
@@ -1781,24 +2468,61 @@ fn locate(model: &Model, inputs: &[Value]) -> Option<usize> {
         cell.axis_index
             .iter()
             .enumerate()
-            .all(|(position, axis_index)| {
-                let Some(axis) = model.axes.get(position) else {
-                    return false;
-                };
-                let Some(axis_cell) = axis.cells.get(*axis_index) else {
-                    return false;
-                };
-                let Some(value) = project_value(axis, inputs) else {
-                    return false;
-                };
-                axis_contains(axis, axis_cell, &value)
-            })
+            .all(|(position, chosen)| choice_holds(&model.axes, position, *chosen, inputs))
+    })
+}
+
+/// An inactive choice matches when the guard is false, even if the
+/// index happens to exist at this particular length.
+fn choice_holds(axes: &[Axis], position: usize, chosen: usize, inputs: &[Value]) -> bool {
+    let Some(factor) = axes.get(position) else {
+        return false;
+    };
+    let active = guard_holds(axes, factor, inputs);
+    if chosen == INACTIVE {
+        return !active;
+    }
+    if !active {
+        return false;
+    }
+    let Some(cell) = factor.cells.get(chosen) else {
+        return false;
+    };
+    let Some(value) = project_value(factor, inputs) else {
+        return false;
+    };
+    axis_contains(factor, cell, &value)
+}
+
+fn guard_holds(axes: &[Axis], factor: &Axis, inputs: &[Value]) -> bool {
+    let Some(guard) = &factor.guard else {
+        return true;
+    };
+    let Some(guard_axis) = axes.get(guard.axis) else {
+        return false;
+    };
+    let Some(value) = project_value(guard_axis, inputs) else {
+        return false;
+    };
+    guard.cells.iter().any(|index| {
+        guard_axis
+            .cells
+            .get(*index)
+            .is_some_and(|cell| axis_contains(guard_axis, cell, &value))
     })
 }
 
 fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
     match &axis.source {
         AxisSource::Param(index) => inputs.get(*index).cloned(),
+        AxisSource::Payload { param, side } => payload_projection(inputs.get(*param)?, *side),
+        AxisSource::Index { param, index } => {
+            let Value::Slice(elements) = inputs.get(*param)? else {
+                return None;
+            };
+            let position = usize::try_from(*index).ok()?;
+            elements.get(position).cloned()
+        }
         AxisSource::Length(index) => {
             let Value::Slice(elements) = inputs.get(*index)? else {
                 return None;
@@ -1833,20 +2557,62 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
     }
 }
 
+fn payload_projection(value: &Value, side: PayloadSide) -> Option<Value> {
+    match (side, value) {
+        (PayloadSide::Some, Value::OptionInt(Some(number))) => Some(Value::Int(*number)),
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+            Some(payload.as_ref().clone())
+        }
+        _ => None,
+    }
+}
+
 fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
     match &axis.source {
         AxisSource::Param(index) => match inputs.get(*index)? {
             Value::Int(value) => Some(*value),
             Value::Bool(_)
             | Value::Option(_)
+            | Value::OptionInt(_)
+            | Value::Ok(_)
+            | Value::Err(_)
+            | Value::Unit
             | Value::Variant(_)
             | Value::Str(_)
             | Value::Slice(_) => None,
         },
+        AxisSource::Payload { param, side } => {
+            let Value::Int(number) = payload_projection(inputs.get(*param)?, *side)? else {
+                return None;
+            };
+            Some(number)
+        }
+        AxisSource::Index { param, index } => {
+            let Value::Slice(elements) = inputs.get(*param)? else {
+                return None;
+            };
+            let position = usize::try_from(*index).ok()?;
+            match elements.get(position)? {
+                Value::Int(number) => Some(*number),
+                Value::Bool(_)
+                | Value::Option(_)
+                | Value::OptionInt(_)
+                | Value::Ok(_)
+                | Value::Err(_)
+                | Value::Unit
+                | Value::Variant(_)
+                | Value::Str(_)
+                | Value::Slice(_) => None,
+            }
+        }
         AxisSource::Length(index) => match inputs.get(*index)? {
             Value::Slice(elements) => i128::try_from(elements.len()).ok(),
             Value::Bool(_)
             | Value::Option(_)
+            | Value::OptionInt(_)
+            | Value::Ok(_)
+            | Value::Err(_)
+            | Value::Unit
             | Value::Variant(_)
             | Value::Int(_)
             | Value::Str(_) => None,
@@ -1891,7 +2657,22 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
                 }
             }
         }
+        AxisKind::Tag { kind } => tag_matches(value, *kind),
+        AxisKind::Any => true,
     }
+}
+
+fn tag_matches(value: &Value, kind: TagKind) -> bool {
+    matches!(
+        (value, kind),
+        (Value::Option(None) | Value::OptionInt(None), TagKind::None)
+            | (
+                Value::Option(Some(_)) | Value::OptionInt(Some(_)),
+                TagKind::Some
+            )
+            | (Value::Ok(_), TagKind::Ok)
+            | (Value::Err(_), TagKind::Err)
+    )
 }
 
 fn interval_contains(interval: Interval, value: i128, span: crate::ir::IntSpan) -> bool {
@@ -2019,6 +2800,10 @@ enum SuggestWrite {
     Length { param: usize, base: SliceProjection },
     /// Replace the slice with a one-element slice holding the age.
     Element { param: usize },
+    /// Replace the integer payload inside `Some`, `Ok`, or `Err`.
+    Payload { param: usize, side: PayloadSide },
+    /// Replace one literal element of the slice.
+    Index { param: usize, index: u32 },
 }
 
 struct Boundary {
@@ -2141,6 +2926,22 @@ fn suggestion_text(signature: &Signature, boundary: &Boundary, age: i128) -> Opt
             *slot = Value::Slice(vec![Value::Int(age)]);
             Some(call_text(signature, &inputs))
         }
+        SuggestWrite::Payload { param, side } => {
+            let mut inputs = boundary.template.clone();
+            let slot = inputs.get_mut(*param)?;
+            *slot = wrap_payload(*side, &Value::Int(age));
+            Some(call_text(signature, &inputs))
+        }
+        SuggestWrite::Index { param, index } => {
+            let mut inputs = boundary.template.clone();
+            let Value::Slice(elements) = inputs.get_mut(*param)? else {
+                return None;
+            };
+            let position = usize::try_from(*index).ok()?;
+            let slot = elements.get_mut(position)?;
+            *slot = Value::Int(age);
+            Some(call_text(signature, &inputs))
+        }
     }
 }
 
@@ -2201,7 +3002,10 @@ fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
             .iter()
             .filter_map(|cell| match &cell.kind {
                 AxisKind::Integer { order_index, .. } => Some(*order_index),
-                AxisKind::Discrete | AxisKind::StringOther { .. } => None,
+                AxisKind::Discrete
+                | AxisKind::StringOther { .. }
+                | AxisKind::Tag { .. }
+                | AxisKind::Any => None,
             })
             .max();
         let Some(max_order) = max_order else {
@@ -2293,6 +3097,14 @@ fn one_boundary(
 fn suggest_write(model: &Model, axis: &Axis, template: &[Value]) -> Option<SuggestWrite> {
     match &axis.source {
         AxisSource::Param(index) => Some(SuggestWrite::IntSlot(*index)),
+        AxisSource::Payload { param, side } => Some(SuggestWrite::Payload {
+            param: *param,
+            side: *side,
+        }),
+        AxisSource::Index { param, index } => Some(SuggestWrite::Index {
+            param: *param,
+            index: *index,
+        }),
         AxisSource::Length(param) => {
             let base = locate(model, template)
                 .and_then(|cell_at| model.cells.get(cell_at))
@@ -2512,6 +3324,7 @@ fn synthetic_element_model(
         cells,
         rem_atoms: atoms,
         span: Some(span),
+        guard: None,
     };
     let product_cells = axis
         .cells

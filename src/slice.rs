@@ -91,6 +91,11 @@ pub(crate) struct SliceProjection {
     pub contains_false: Vec<Value>,
     /// Quantifier state, when the body has one `all` or `any`.
     pub quant: Option<QuantNeed>,
+    /// Literal indices pinned to a representative element.
+    ///
+    /// Applied after the other projections. An index past the length
+    /// makes that length impossible.
+    pub index_pins: Vec<(u32, Value)>,
 }
 
 impl SliceProjection {
@@ -103,6 +108,7 @@ impl SliceProjection {
             contains_true: Vec::new(),
             contains_false: Vec::new(),
             quant: None,
+            index_pins: Vec::new(),
         }
     }
 
@@ -113,6 +119,7 @@ impl SliceProjection {
             && self.contains_true.is_empty()
             && self.contains_false.is_empty()
             && self.quant.is_none()
+            && self.index_pins.is_empty()
     }
 }
 
@@ -520,11 +527,21 @@ fn build_at(elem: &Ty, projection: &SliceProjection, len: usize) -> Build {
         };
     }
     if len == 0 {
+        if !projection.index_pins.is_empty() {
+            return Build::Impossible;
+        }
         return if projection.sorted == Some(false) || !projection.contains_true.is_empty() {
             Build::Impossible
         } else {
             Build::Found(Vec::new())
         };
+    }
+    if projection.index_pins.iter().any(|(index, _)| {
+        usize::try_from(*index)
+            .ok()
+            .is_none_or(|position| position >= len)
+    }) {
+        return Build::Impossible;
     }
     let pool = match element_pool(elem, projection) {
         Ok(pool) => pool,
@@ -543,6 +560,15 @@ fn build_at(elem: &Ty, projection: &SliceProjection, len: usize) -> Build {
     }
     if projection.sorted == Some(false) && !make_unsorted(&mut elements, &pool.allowed) {
         return Build::Impossible;
+    }
+    for (index, value) in &projection.index_pins {
+        let Some(position) = usize::try_from(*index).ok() else {
+            return Build::Impossible;
+        };
+        let Some(slot) = elements.get_mut(position) else {
+            return Build::Impossible;
+        };
+        *slot = value.clone();
     }
     if !satisfies(projection, &elements) {
         return if pool.undecided {
@@ -653,7 +679,12 @@ fn candidates(elem: &Ty, pred: Option<&ElementPred>) -> Result<Vec<Value>, bool>
             numbers.dedup();
             Ok(numbers.into_iter().map(Value::Int).collect())
         }
-        Ty::Slice { .. } | Ty::Option(_) | Ty::Enum { .. } | Ty::Str => Err(false),
+        Ty::Slice { .. }
+        | Ty::Option(_)
+        | Ty::Enum { .. }
+        | Ty::Str
+        | Ty::Result { .. }
+        | Ty::Unit => Err(false),
     }
 }
 
@@ -852,7 +883,14 @@ fn value_rank(value: &Value) -> (u128, u8, i128) {
         Value::Bool(false) => (0, 0, 0),
         Value::Bool(true) => (1, 0, 0),
         Value::Int(number) => (number.unsigned_abs(), u8::from(*number < 0), *number),
-        Value::Option(_) | Value::Variant(_) | Value::Str(_) | Value::Slice(_) => (u128::MAX, 1, 0),
+        Value::Option(_)
+        | Value::Variant(_)
+        | Value::Str(_)
+        | Value::Slice(_)
+        | Value::OptionInt(_)
+        | Value::Ok(_)
+        | Value::Err(_)
+        | Value::Unit => (u128::MAX, 1, 0),
     }
 }
 
@@ -864,6 +902,11 @@ fn zero_element(elem: &Ty) -> Option<Value> {
             let value = if limits.contains(0) { 0 } else { limits.min };
             Some(Value::Int(value))
         }
-        Ty::Slice { .. } | Ty::Option(_) | Ty::Enum { .. } | Ty::Str => None,
+        Ty::Slice { .. }
+        | Ty::Option(_)
+        | Ty::Enum { .. }
+        | Ty::Str
+        | Ty::Result { .. }
+        | Ty::Unit => None,
     }
 }

@@ -6,7 +6,10 @@ use serde::Serialize;
 
 use crate::anchored::{self, AnchoredEvidence, Decomposition, ReasonTag, SuiteGate};
 use crate::candidate::{CandidateSpace, SpaceSummary, ValuedCandidateSpace};
-use crate::contract::{DiagnosticStatus, SkippedTest, TestCase, is_false, summarize_skipped};
+use crate::contract::{
+    DiagnosticStatus, SkippedReason, SkippedTest, TestCase, is_false, summarize_skipped,
+};
+use crate::depend;
 use crate::execute::ExecutionSection;
 use crate::ir::{Body, Expr, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr};
 use crate::semantics::{assignments, behavior, eval, try_eval_value, value_behavior};
@@ -388,6 +391,12 @@ pub const CLASS_SUFFICIENCY_NOTE: &str = "B の合否は変えない";
 /// Scope of the anchored verdict.
 pub(crate) const ANCHORED_SCOPE: &str = "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 
+/// [`ANCHORED_SCOPE`] plus the exclusion of lengths an unguarded index cannot read.
+pub(crate) const ANCHORED_SCOPE_EXCLUDING: &str = concat!(
+    "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time. ",
+    "Lengths shorter than an unguarded slice index are outside the function domain and are excluded from this decomposition."
+);
+
 pub(crate) const ANCHORED_CHECKS: [&str; 5] = [
     "Test Consistency",
     "Anchored feasibility",
@@ -564,8 +573,10 @@ pub fn analyze(
         signature.arity(),
         "candidate space arity must match implementation arity"
     );
-    let unreadable = tests.is_empty() && !skipped.is_empty();
-    let (tests, outside_domain) = partition_tests(signature, tests);
+    let prepared = prepare_suite(signature, body, tests, skipped);
+    let unreadable = prepared.unreadable;
+    let (tests, outside_domain) = partition_tests(signature, &prepared.tests);
+    let skipped = &prepared.skipped;
     let (expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
     let rows = if space.over_cap() {
         Vec::new()
@@ -646,8 +657,10 @@ pub fn analyze_valued(
         signature.arity(),
         "candidate space arity must match implementation arity"
     );
-    let unreadable = tests.is_empty() && !skipped.is_empty();
-    let (tests, outside_domain) = partition_tests(signature, tests);
+    let prepared = prepare_suite(signature, body, tests, skipped);
+    let unreadable = prepared.unreadable;
+    let (tests, outside_domain) = partition_tests(signature, &prepared.tests);
+    let skipped = &prepared.skipped;
     let (expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
     let rows = if space.over_cap() {
         Vec::new()
@@ -726,8 +739,10 @@ pub fn analyze_primary(
     max_nodes: usize,
     max_candidates: usize,
 ) -> Analysis {
-    let unreadable = tests.is_empty() && !skipped.is_empty();
-    let (tests, outside_domain) = partition_tests(signature, tests);
+    let prepared = prepare_suite(signature, body, tests, skipped);
+    let unreadable = prepared.unreadable;
+    let (tests, outside_domain) = partition_tests(signature, &prepared.tests);
+    let skipped = &prepared.skipped;
     let (_expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
     let (consistency, realisability, sufficiency) = if unreadable {
         (
@@ -780,6 +795,48 @@ pub fn analyze_primary(
         analysis.metadata.input_domain_size = count;
     }
     analysis
+}
+
+struct PreparedSuite {
+    tests: Vec<TestCase>,
+    skipped: Vec<SkippedTest>,
+    unreadable: bool,
+}
+
+/// Drops slices that are shorter than an unguarded index, and treats
+/// a suite emptied only by that exclusion as readable.
+fn prepare_suite(
+    signature: &Signature,
+    body: Result<&Body, &str>,
+    tests: &[TestCase],
+    skipped: &[SkippedTest],
+) -> PreparedSuite {
+    let floors = body.ok().and_then(|body| {
+        depend::index_plans(signature, body)
+            .ok()
+            .map(|plans| depend::domain_floors(&plans))
+    });
+    let (tests, short) = match &floors {
+        Some(floors) => depend::without_short_slices(floors, tests),
+        None => (tests.to_vec(), Vec::new()),
+    };
+    let mut skipped = skipped.to_vec();
+    skipped.extend(short);
+    let unreadable = tests.is_empty()
+        && skipped
+            .iter()
+            .any(|skip| skip.reason != SkippedReason::SliceTooShort);
+    PreparedSuite {
+        tests,
+        skipped,
+        unreadable,
+    }
+}
+
+fn excludes_short_slices(signature: &Signature, body: Result<&Body, &str>) -> bool {
+    body.ok()
+        .and_then(|body| depend::index_plans(signature, body).ok())
+        .is_some_and(|plans| !depend::domain_floors(&plans).is_empty())
 }
 
 fn suite_gate(
@@ -982,7 +1039,11 @@ fn finish(
     } = checks;
     metadata.input_domain_size = domain_size;
     let class_guarantee_scope = metadata.guarantee_scope;
-    metadata.guarantee_scope = ANCHORED_SCOPE;
+    metadata.guarantee_scope = if excludes_short_slices(signature, body) {
+        ANCHORED_SCOPE_EXCLUDING
+    } else {
+        ANCHORED_SCOPE
+    };
     let diagnosis = anchored::diagnose(signature, body, tests, gate);
     let anchored_feasibility = Check::from_anchored(diagnosis.feasibility);
     let type_determination = diagnosis.type_determination.map(Check::from_anchored);

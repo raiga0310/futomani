@@ -1,6 +1,6 @@
 //! Evaluates the IR and enumerates input domains in a fixed order.
 
-use crate::ir::{Arith, ArithOp, Expr, RemKind, Ty, Value, ValueExpr};
+use crate::ir::{Arith, ArithOp, Expr, PayloadSide, RemKind, TagKind, Ty, Value, ValueExpr};
 use crate::slice::{self, is_sorted};
 
 /// Evaluate an expression whose variable indices are valid for the supplied inputs.
@@ -91,9 +91,61 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
                     .any(|element| slice::pred_holds(pred, element)),
             }
         }
+        Expr::Tag { .. }
+        | Expr::PayloadCmp { .. }
+        | Expr::PayloadEq { .. }
+        | Expr::PayloadIs { .. }
+        | Expr::IndexCmp { .. }
+        | Expr::IndexEq { .. } => eval_observed(expr, inputs),
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
         Expr::Or(left, right) => eval(left, inputs) || eval(right, inputs),
+    }
+}
+
+fn eval_observed(expr: &Expr, inputs: &[Value]) -> bool {
+    match expr {
+        Expr::Tag { param, kind } => tag_holds(inputs, *param, *kind),
+        Expr::PayloadCmp {
+            param,
+            side,
+            op,
+            value,
+        } => payload_int(inputs, *param, *side).is_some_and(|payload| op.apply(payload, *value)),
+        Expr::PayloadEq { param, side, value } => {
+            payload_int(inputs, *param, *side) == Some(*value)
+        }
+        Expr::PayloadIs { param, side, value } => {
+            payload_value(inputs, *param, *side).is_some_and(|payload| payload == value)
+        }
+        Expr::IndexCmp {
+            param,
+            index,
+            op,
+            value,
+        } => {
+            let element = index_int(inputs, *param, *index);
+            op.apply(element, *value)
+        }
+        Expr::IndexEq {
+            param,
+            index,
+            value,
+        } => index_element(inputs, *param, *index) == value,
+        Expr::Lit(_)
+        | Expr::Var(_)
+        | Expr::Is(_, _)
+        | Expr::Cmp(_, _, _)
+        | Expr::Rem { .. }
+        | Expr::LenCmp { .. }
+        | Expr::LenEq { .. }
+        | Expr::Sorted(_)
+        | Expr::Contains { .. }
+        | Expr::ContainsParam { .. }
+        | Expr::Quant { .. }
+        | Expr::Not(_)
+        | Expr::And(_, _)
+        | Expr::Or(_, _) => false,
     }
 }
 
@@ -124,6 +176,107 @@ fn slice_elements(inputs: &[Value], index: usize) -> &[Value] {
         panic!("variable index {index} must hold a slice value");
     };
     elements
+}
+
+/// Whether the value at `param` has `kind`.
+///
+/// # Panics
+///
+/// Panics if `param` is outside `inputs`.
+fn tag_holds(inputs: &[Value], param: usize, kind: TagKind) -> bool {
+    let Some(value) = inputs.get(param) else {
+        panic!(
+            "variable index {param} must be below input count {}",
+            inputs.len()
+        );
+    };
+    matches!(
+        (value, kind),
+        (Value::Option(None) | Value::OptionInt(None), TagKind::None)
+            | (
+                Value::Option(Some(_)) | Value::OptionInt(Some(_)),
+                TagKind::Some
+            )
+            | (Value::Ok(_), TagKind::Ok)
+            | (Value::Err(_), TagKind::Err)
+    )
+}
+
+/// The integer payload on `side`, or `None` when the tag differs.
+///
+/// # Panics
+///
+/// Panics if `param` is outside `inputs`.
+fn payload_int(inputs: &[Value], param: usize, side: PayloadSide) -> Option<i128> {
+    let Some(value) = inputs.get(param) else {
+        panic!(
+            "variable index {param} must be below input count {}",
+            inputs.len()
+        );
+    };
+    match (side, value) {
+        (PayloadSide::Some, Value::OptionInt(Some(payload))) => Some(*payload),
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+            match payload.as_ref() {
+                Value::Int(payload) => Some(*payload),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The payload on `side`, or `None` when the tag differs.
+///
+/// # Panics
+///
+/// Panics if `param` is outside `inputs`.
+fn payload_value(inputs: &[Value], param: usize, side: PayloadSide) -> Option<&Value> {
+    let Some(value) = inputs.get(param) else {
+        panic!(
+            "variable index {param} must be below input count {}",
+            inputs.len()
+        );
+    };
+    match (side, value) {
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+            Some(payload)
+        }
+        _ => None,
+    }
+}
+
+/// The integer at a literal slice index.
+///
+/// # Panics
+///
+/// Panics if the argument is not a slice, or the slice is shorter
+/// than the index. A short slice is outside the function's domain
+/// and is removed before evaluation.
+fn index_int(inputs: &[Value], param: usize, index: u32) -> i128 {
+    let Value::Int(value) = index_element(inputs, param, index) else {
+        panic!("slice index {index} of parameter {param} must hold an integer");
+    };
+    *value
+}
+
+/// The element at a literal slice index.
+///
+/// # Panics
+///
+/// Panics under the same conditions as [`index_int`].
+fn index_element(inputs: &[Value], param: usize, index: u32) -> &Value {
+    let elements = slice_elements(inputs, param);
+    let Some(position) = usize::try_from(index).ok() else {
+        panic!("slice index {index} of parameter {param} must fit in usize");
+    };
+    let Some(element) = elements.get(position) else {
+        panic!(
+            "slice parameter {param} has length {}, which is shorter than index {index}",
+            elements.len()
+        );
+    };
+    element
 }
 
 /// The remainder `value` leaves with `modulus`.

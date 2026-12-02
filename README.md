@@ -2,7 +2,9 @@
 
 contract-lens diagnoses tests for a small Rust function from the cell
 decomposition its implementation already draws. Parameters may be `bool`,
-`Option<bool>`, an enum declared in the same file, an integer type,
+`Option<bool>`, `Option` of an integer, `Result<T, E>` whose payloads are
+`bool`, an integer, `Option<bool>`, a declared enum, or `()`, an enum
+declared in the same file, an integer type,
 `&str`, a named-field struct declared in the same file, a tuple of
 those scalars, a shared reference `&T`, a fixed-length array
 `[T; N]` of `bool`, an integer, or an enum (`N` from 1 to 4), or a
@@ -12,10 +14,14 @@ array argument is expanded into one axis per field path (`p.x`,
 string axis. A slice stays one declared argument. Only the
 projections the body observes become axes: length (`len` against a
 literal, and `is_empty`), `is_sorted`, `contains` of a literal,
-`iter().all` / `iter().any` of a per-element predicate, and
+`iter().all` / `iter().any` of a per-element predicate,
 `contains` of another parameter when that comparison is the whole
-body. Indexing, `windows`, `first`, `last`, `filter`, `map`, and any
-other scan of the slice are extraction limits. The signature line
+body, and a literal index compared with a literal (`xs[0] > 0`, at
+most four indices). The index axis is named `xs[0]` and lives only
+on length cells that contain that index. A variable index, a
+comparison of two slice elements, `windows`, `first`, `last`,
+`filter`, `map`, and any other scan of the slice are extraction
+limits. The signature line
 keeps the declaration. The return type may be `bool`,
 `Option<bool>`, an enum declared in the same file, or an integer
 type. A slice is not a return type. The absence of a
@@ -201,8 +207,24 @@ Each parameter is an axis, and a cell is one choice from every axis.
   when some integer in the interval has that residue.
 - `&str` contributes one point cell per string the body compares against,
   plus an "other" cell. Only equality with a literal is read.
+- `Option` of an integer, and `Result`, are a dependent sum. The tag
+  is one axis (`age = None`, `age = Some(_)`, `r = Ok(_)`, `r = Err(())`
+  when the error is `()`, otherwise `r = Err(_)`). A payload comparison
+  adds an axis only inside the tag the body reads, and the cell text
+  joins the two (`age = Some(_), age < 18`). A tag-only read
+  (`is_some`, `is_ok`, a pattern that ignores the payload) does not
+  add a payload axis. An unused parameter stays one cell. `Option<bool>`
+  stays the three-point axis it already had.
+- A literal slice index compared with a literal is an axis named
+  `xs[0]`, present only on the length cells that contain that index,
+  always together with a length axis. At most four literal indices
+  are read. Lengths shorter than an unguarded index are outside the
+  function domain and are excluded from the decomposition; a test in
+  that region is skipped because the slice is too short for the index.
 
-A product above 4096 cells, or a remainder period above 1,000,000, is
+When an axis is live only inside another axis's guard, the 4096-cell cap
+counts inhabited cells. A product above that cap, or a remainder period
+above 1,000,000, is
 **Unknown** with the tag `読めたが未決定`. The report does not substitute
 a coarser decomposition. A body that branches on a comparison between two
 parameters, a call, a loop, or `let` is **Unknown** with the tag
@@ -217,7 +239,9 @@ guard is an ordinary predicate; a binding of the parameter itself is read
 as that parameter. The first arm whose predicate holds supplies the cell's
 leaf, the same way an `if` / `else` chain does. A `bool`, `Option<bool>`,
 or enum parameter may be matched by its values, on the finite axis that
-parameter already has. A pattern, guard, or scrutinee that cannot be read,
+parameter already has. An `Option` of an integer or a `Result` is matched
+as a tag, and a payload binding is a predicate only inside that tag.
+A pattern, guard, or scrutinee that cannot be read,
 or a match that does not cover the scrutinee, is the same extraction
 limit: A2 and B stay **Unknown**, and the tool does not invent a coarser
 split. An integer or remainder match is covered when some arm is a
@@ -227,7 +251,9 @@ name every value.
 ## Grammar and limits
 
 The frontend accepts a plain function with one to four named parameters of
-type `bool`, `Option<bool>`, an enum declared in the implementation file,
+type `bool`, `Option<bool>`, `Option` of an integer, `Result<T, E>` with
+payloads `bool`, an integer, `Option<bool>`, a declared enum, or `()`,
+an enum declared in the implementation file,
 an integer type (`i8`–`i64`, `isize`, `u8`–`u64`, `usize`), `&str`, or a named-field
 struct declared in the same file. A struct parameter expands into one
 analysis axis per field path (`p.x`, and `w.inner.x` when a field is

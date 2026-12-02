@@ -67,6 +67,9 @@ pub enum SkippedReason {
     /// A struct literal uses `..` update syntax. The base value is
     /// not applied; the case is skipped and the other cases are read.
     StructUpdate,
+    /// The slice is shorter than an index the body reads with no
+    /// length guard, so the input is outside the function's domain.
+    SliceTooShort,
 }
 
 impl SkippedReason {
@@ -81,6 +84,7 @@ impl SkippedReason {
             Self::PropertyTest => "property-style test",
             Self::Unparseable => "unparseable assertion",
             Self::StructUpdate => "struct update syntax",
+            Self::SliceTooShort => "slice too short for the index",
         }
     }
 }
@@ -113,7 +117,7 @@ pub struct ParsedTests {
 /// summary such as `2 macro-generated, 1 non-literal arguments`.
 #[must_use]
 pub fn summarize_skipped(skipped: &[SkippedTest]) -> String {
-    const ORDER: [SkippedReason; 7] = [
+    const ORDER: [SkippedReason; 8] = [
         SkippedReason::MacroGenerated,
         SkippedReason::NonLiteralArguments,
         SkippedReason::UnsupportedAssertion,
@@ -121,6 +125,7 @@ pub fn summarize_skipped(skipped: &[SkippedTest]) -> String {
         SkippedReason::PropertyTest,
         SkippedReason::Unparseable,
         SkippedReason::StructUpdate,
+        SkippedReason::SliceTooShort,
     ];
     ORDER
         .into_iter()

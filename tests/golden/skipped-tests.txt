@@ -1,24 +1,24 @@
 Target: f
 Signature: fn f(a: bool) -> bool
-Candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
-Maximum nodes: 7; arity: 1
-Input domain: all 2 Boolean assignments
-Exploration: 8427 expressions visited (cap: 100000, truncated: false)
+Decomposition: 2 cells (extraction complete)
 Skipped tests: 2 (1 macro-generated, 1 non-literal arguments)
-Guarantee scope: C_k at the stated node bound
+Guarantee scope: the implementation's cell decomposition
 
 A1. Test Consistency: Unknown
   No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
   Duplicate test cases ignored: 0
 
-A2. Test Realisability: Unknown
-  No readable tests: realisability is not checked until at least one test can be read.
+A2. Anchored feasibility: Unknown
+  読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
 
-B. Test Sufficiency: Unknown
-  No readable tests: sufficiency is not meaningful until at least one test can be read.
+B1. Type determination: Unknown
+  読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
+
+B2. Coordinate determination: Unknown
+  読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).
 
 C. Implementation–Test Conformance: Satisfied
 
 Verified: Implementation–Test Conformance
-Not verified: Test Consistency, Test Realisability, Test Sufficiency
-Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Not verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination
+Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

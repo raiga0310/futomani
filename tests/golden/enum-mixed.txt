@@ -1,26 +1,25 @@
 Target: ready
 Signature: fn ready(c: Color, flag: bool) -> bool
-Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, !, &&, ||, and parentheses
-Maximum nodes: 7; arity: 2
-Input domain: all 6 domain assignments
-Exploration: 9468 expressions visited (cap: 100000, truncated: false)
-Guarantee scope: C_k at the stated node bound
+Decomposition: 6 cells (extraction complete)
+Guarantee scope: the implementation's cell decomposition
 
 A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 0
 
-A2. Test Realisability: Satisfied
+A2. Anchored feasibility: Satisfied
 
-B. Test Sufficiency: Violated
-  Witness: (flag && (c == Color::Red)) → false
-  Witness: (flag && !(c == Color::Green)) → true
-  Distinguishing input: (Color::Blue, true)
-  Suggested additional test:
-  assert_eq!(ready(Color::Blue, true), /* expected: your call */);
-  You decide the expected value because there is no specification.
+B1. Type determination: Violated
+  Unwitnessed cell: c = Color::Green, flag = false
+  Suggested input: ready(Color::Green, false)
+  Unwitnessed cell: c = Color::Blue, flag = false
+  Suggested input: ready(Color::Blue, false)
+  Unwitnessed cell: c = Color::Blue, flag = true
+  Suggested input: ready(Color::Blue, true)
+
+B2. Coordinate determination: Satisfied
 
 C. Implementation–Test Conformance: Satisfied
 
-Verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
+Verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination, Implementation–Test Conformance
 Not verified: none
-Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

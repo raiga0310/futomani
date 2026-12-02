@@ -7,24 +7,30 @@
       "contradictions": []
     }
   },
-  "realisability": {
-    "status": "Satisfied",
-    "reason": null,
-    "evidence": null
-  },
-  "sufficiency": {
+  "anchored_feasibility": {
     "status": "Satisfied",
     "reason": null,
     "evidence": {
-      "unique": {
-        "body": "(c == Color::Red)",
-        "truth_table": [
-          true,
-          false,
-          false
-        ]
-      }
+      "lines": []
     }
+  },
+  "type_determination": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "lines": []
+    }
+  },
+  "coordinate_determination": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "lines": []
+    }
+  },
+  "decomposition": {
+    "complete": true,
+    "cell_count": 3
   },
   "implementation_conformance": {
     "status": "Satisfied",
@@ -44,15 +50,16 @@
     },
     "input_domain_size": 3,
     "max_candidates": 100000,
-    "generated_count": 2839,
+    "generated_count": 0,
     "truncated": false,
     "verified": [
       "Test Consistency",
-      "Test Realisability",
-      "Test Sufficiency",
+      "Anchored feasibility",
+      "Type determination",
+      "Coordinate determination",
       "Implementation–Test Conformance"
     ],
     "not_verified": [],
-    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique behavior over the input domain within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+    "guarantee_scope": "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
   }
 }

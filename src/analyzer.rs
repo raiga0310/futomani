@@ -1,24 +1,28 @@
-//! Diagnoses test consistency, test realisability, test sufficiency, and implementation conformance.
+//! Diagnoses test consistency, anchored feasibility, cell determination, and implementation conformance.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use crate::anchored::{self, AnchoredEvidence, Decomposition, ReasonTag, SuiteGate};
 use crate::candidate::{CandidateSpace, SpaceSummary, ValuedCandidateSpace};
 use crate::contract::{DiagnosticStatus, SkippedTest, TestCase, is_false, summarize_skipped};
 use crate::execute::ExecutionSection;
 use crate::ir::{Body, Expr, Signature, Ty, Value, ValueExpr, render_expr, render_value_expr};
-use crate::semantics::{assignments, behavior, eval, eval_value, value_behavior};
+use crate::semantics::{assignments, behavior, eval, try_eval_value, value_behavior};
 
 use DiagnosticStatus::{Inconsistent, Satisfied, Unknown, Unsupported, Violated};
 
 /// Outcome and check-specific evidence for one diagnostic condition.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check<T> {
     /// Conclusion reached within the scope of this check.
     pub status: DiagnosticStatus,
     /// Explanation when the status or evidence needs additional context.
     pub reason: Option<String>,
+    /// Why an anchored check is unknown. Absent for the other statuses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_tag: Option<ReasonTag>,
     /// Check-specific comparisons or witness, when available.
     pub evidence: T,
 }
@@ -56,7 +60,7 @@ pub struct ConsistencyEvidence {
 /// Realisability carries no evidence beyond its status and
 /// reason: the candidates that realise the tests, when any do,
 /// are sufficiency's evidence.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RealisabilityEvidence;
 
 /// First test case that disagrees with the implementation.
@@ -77,7 +81,7 @@ pub struct FailingTest {
 }
 
 /// The smallest visited expression for a particular truth table.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Representative {
     /// Expression rendered with the target's parameter names.
     pub body: String,
@@ -86,7 +90,7 @@ pub struct Representative {
 }
 
 /// Two passing representatives and the first input where their outputs differ.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DistinguishingTest {
     /// The first two passing representatives in enumeration order.
     pub witnesses: [String; 2],
@@ -100,7 +104,7 @@ pub struct DistinguishingTest {
 
 /// The smallest visited expression for a particular output column
 /// of a valued candidate.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValuedRepresentative {
     /// Expression rendered with the target's parameter names.
     pub body: String,
@@ -109,7 +113,7 @@ pub struct ValuedRepresentative {
 }
 
 /// Evidence that the passing candidates determine one table or disagree.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SufficiencyEvidence {
     /// A representative for the single passing table.
@@ -249,26 +253,69 @@ pub struct Metadata {
     pub guarantee_scope: &'static str,
 }
 
-/// Four diagnostic outcomes together with the scope of the analysis.
+/// The opt-in candidate enumeration. It does not change the anchored verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClassSufficiency {
+    /// Fixed note that this section leaves check B unchanged.
+    pub note: &'static str,
+    /// Whether some candidate in `C_k` realises the tests.
+    pub realisability: Check<RealisabilityEvidence>,
+    /// Whether passing candidates determine one behavior in `C_k`.
+    pub sufficiency: Check<Option<SufficiencyEvidence>>,
+    /// Expressions visited before deduplication.
+    pub generated_count: usize,
+    /// Whether the candidate cap stopped the enumeration.
+    pub truncated: bool,
+    /// The `C_k` scope sentence for this section.
+    pub guarantee_scope: &'static str,
+}
+
+/// Anchored diagnosis, with the candidate checks kept for callers that
+/// still pass a candidate space.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Analysis {
     /// Whether the tests contradict each other or assert behavior
     /// outside the precondition domain.
     pub consistency: Check<ConsistencyEvidence>,
+    /// Whether the tests contradict a constant cell of the decomposition.
+    pub anchored_feasibility: Check<AnchoredEvidence>,
+    /// Whether the tests witness every Boolean cell. Absent for valued returns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_determination: Option<Check<AnchoredEvidence>>,
+    /// Whether ordering cuts are pinned. Absent for valued returns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinate_determination: Option<Check<AnchoredEvidence>>,
+    /// Whether valued cells and their cuts are determined. Absent for Boolean returns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition_determination: Option<Check<AnchoredEvidence>>,
+    /// The decomposition the anchored checks are relative to.
+    pub decomposition: Decomposition,
     /// Whether some candidate in the candidate class realises the
-    /// in-domain tests.
+    /// in-domain tests. Omitted from reports; use [`ClassSufficiency`]
+    /// when the enumeration was requested.
+    #[serde(skip)]
     pub realisability: Check<RealisabilityEvidence>,
     /// Whether passing candidates determine one truth table.
+    /// Omitted from reports unless [`Analysis::publish_class_sufficiency`]
+    /// copies it into [`Analysis::class_sufficiency`].
+    #[serde(skip)]
     pub sufficiency: Check<Option<SufficiencyEvidence>>,
+    /// Candidate enumeration, present only after
+    /// [`Analysis::publish_class_sufficiency`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_sufficiency: Option<ClassSufficiency>,
     /// Whether the implementation body passes the tests.
     pub implementation_conformance: Check<Option<FailingTest>>,
     /// Target signature, candidate scope, and completeness of exploration.
     pub metadata: Metadata,
+    /// `C_k` wording for the class-sufficiency section. Not part of the
+    /// anchored verdict.
+    #[serde(skip)]
+    pub class_guarantee_scope: &'static str,
     /// Results of the opt-in execution layer (redesign D24), when
-    /// it ran. Execution is a separate layer over the finished
-    /// analysis: it never feeds back into the checks above, and
-    /// the field is omitted from JSON when execution did not run,
-    /// so reports without execution serialize exactly as before.
+    /// it ran. Execution is a development trace: it never feeds back
+    /// into the checks above, and the field is omitted from JSON when
+    /// execution did not run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionSection>,
 }
@@ -278,6 +325,7 @@ impl<T> Check<T> {
         Self {
             status,
             reason: None,
+            reason_tag: None,
             evidence,
         }
     }
@@ -286,10 +334,53 @@ impl<T> Check<T> {
         Self {
             status,
             reason: Some(reason.into()),
+            reason_tag: None,
             evidence,
         }
     }
 }
+
+impl Check<AnchoredEvidence> {
+    fn from_anchored(raw: anchored::RawCheck) -> Self {
+        Self {
+            status: raw.status,
+            reason: raw.reason,
+            reason_tag: raw.reason_tag,
+            evidence: AnchoredEvidence { lines: raw.lines },
+        }
+    }
+}
+
+impl Analysis {
+    /// Copy the candidate checks into the report section. The anchored
+    /// verdict is left as it is.
+    pub fn publish_class_sufficiency(&mut self) {
+        self.class_sufficiency = Some(ClassSufficiency {
+            note: CLASS_SUFFICIENCY_NOTE,
+            realisability: self.realisability.clone(),
+            sufficiency: self.sufficiency.clone(),
+            generated_count: self.metadata.generated_count,
+            truncated: self.metadata.truncated,
+            guarantee_scope: self.class_guarantee_scope,
+        });
+    }
+}
+
+/// Note required in the class-sufficiency heading and JSON.
+pub const CLASS_SUFFICIENCY_NOTE: &str = "B の合否は変えない";
+
+/// Scope of the anchored verdict.
+pub(crate) const ANCHORED_SCOPE: &str = "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
+
+pub(crate) const ANCHORED_CHECKS: [&str; 5] = [
+    "Test Consistency",
+    "Anchored feasibility",
+    "Type determination",
+    "Coordinate determination",
+    "Implementation–Test Conformance",
+];
+
+pub(crate) const PARTITION_CHECK: &str = "Partition determination";
 
 pub(crate) const GRAMMAR: &str = "Boolean literals, parameters, !, &&, ||, and parentheses";
 pub(crate) const GRAMMAR_TYPED: &str =
@@ -304,18 +395,12 @@ pub(crate) const GUARANTEE_SCOPE_INT: &str = "Candidate guarantees are relative 
 pub(crate) const GUARANTEE_SCOPE_VALUED_INT: &str = "Candidate guarantees are relative to C_k. Sufficiency means the tests determine unique outputs over the input domain within C_k. The constants available to candidates for an integer return are the values appearing in the tests and the body; a behavior whose outputs use a value appearing nowhere is outside C_k and can leave sufficiency unknown. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_VALUED_INFERRED: &str = "Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred domains. An inferred domain is split by its cut points, the literals the tests and the body compare against the parameter, and the analysis ranges over the cut points and one representative of each interval between them. For a valued return those rows are samples: sufficiency speaks about the sampled rows, not about a span. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
 pub(crate) const GUARANTEE_SCOPE_VALUED_INT_INFERRED: &str = "Candidate guarantees are relative to C_k, to the integer domains stated by the function's precondition, and to the inferred domains. An inferred domain is split by its cut points, the literals the tests and the body compare against the parameter, and the analysis ranges over the cut points and one representative of each interval between them. For a valued return those rows are samples: sufficiency speaks about the sampled rows, not about a span. The constants available to candidates for an integer return are the values appearing in the tests and the body; a behavior whose outputs use a value appearing nowhere is outside C_k and can leave sufficiency unknown. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.";
-pub(crate) const CHECK_NAMES: [&str; 4] = [
-    "Test Consistency",
-    "Test Realisability",
-    "Test Sufficiency",
-    "Implementation–Test Conformance",
-];
-
 const TRUNCATED: &str = "The candidate exploration limit was reached before enumeration finished.";
 const UNREALISABLE: &str = "The tests are mutually consistent, but no expression in C_k realises them. A function outside C_k may still realise them.";
 const NO_PASSING: &str =
     "No candidate passes the tests; sufficiency is not meaningful until the tests are realisable.";
 const NOT_CHECKED_INCONSISTENT: &str = "Not checked: the tests are inconsistent, so whether a candidate in C_k realises them is not meaningful.";
+const NOT_REQUESTED: &str = "Class sufficiency was not requested.";
 const NO_READABLE_REALISABILITY: &str =
     "No readable tests: realisability is not checked until at least one test can be read.";
 const NO_READABLE_SUFFICIENCY: &str =
@@ -499,13 +584,20 @@ pub fn analyze(
         rows.len()
     };
     let implementation_conformance = check_implementation(body, &tests);
+    let gate = suite_gate(unreadable, &consistency.evidence, signature, skipped);
     finish(
         Metadata::new(signature, space, skipped),
         domain_size,
-        consistency,
-        realisability,
-        sufficiency,
-        implementation_conformance,
+        signature,
+        body,
+        &tests,
+        gate,
+        RecordedChecks {
+            consistency,
+            realisability,
+            sufficiency,
+            conformance: implementation_conformance,
+        },
     )
 }
 
@@ -569,14 +661,113 @@ pub fn analyze_valued(
         rows.len()
     };
     let implementation_conformance = check_implementation_valued(body, &tests);
+    let gate = suite_gate(unreadable, &consistency.evidence, signature, skipped);
     finish(
         Metadata::new_valued(signature, space, skipped),
         domain_size,
-        consistency,
-        realisability,
-        sufficiency,
-        implementation_conformance,
+        signature,
+        body,
+        &tests,
+        gate,
+        RecordedChecks {
+            consistency,
+            realisability,
+            sufficiency,
+            conformance: implementation_conformance,
+        },
     )
+}
+
+/// Diagnose without enumerating candidates.
+///
+/// The candidate fields stay unrequested and are omitted from the
+/// report. Pass a space to [`analyze`] or [`analyze_valued`] and then
+/// [`Analysis::publish_class_sufficiency`] to add that section.
+///
+/// # Panics
+///
+/// Panics if a test arity differs from the signature, under the same
+/// conditions as [`analyze`].
+#[must_use]
+pub fn analyze_primary(
+    signature: &Signature,
+    body: Result<&Body, &str>,
+    tests: &[TestCase],
+    skipped: &[SkippedTest],
+    max_nodes: usize,
+    max_candidates: usize,
+) -> Analysis {
+    let unreadable = tests.is_empty() && !skipped.is_empty();
+    let (tests, outside_domain) = partition_tests(signature, tests);
+    let (_expectations, evidence) = expectations_and_evidence(signature, &tests, outside_domain);
+    let (consistency, realisability, sufficiency) = if unreadable {
+        (
+            Check::with_reason(Unknown, evidence, no_readable_reason(signature, skipped)),
+            Check::with_reason(Unknown, RealisabilityEvidence, NOT_REQUESTED),
+            Check::with_reason(Unknown, None, NOT_REQUESTED),
+        )
+    } else if !evidence.contradictions.is_empty() {
+        (
+            Check::with_reason(Inconsistent, evidence, "Tests require conflicting outputs."),
+            Check::with_reason(Unknown, RealisabilityEvidence, NOT_CHECKED_INCONSISTENT),
+            Check::with_reason(Unknown, None, NO_PASSING),
+        )
+    } else {
+        (
+            consistency_verdict(evidence),
+            Check::with_reason(Unknown, RealisabilityEvidence, NOT_REQUESTED),
+            Check::with_reason(Unknown, None, NOT_REQUESTED),
+        )
+    };
+    let gate = suite_gate(unreadable, &consistency.evidence, signature, skipped);
+    let valued = !signature.return_ty().is_bool();
+    let summary = SpaceSummary {
+        max_nodes,
+        arity: signature.arity(),
+        max_candidates,
+        domain_size: 0,
+        generated_count: 0,
+        truncated: false,
+    };
+    let mut analysis = finish(
+        Metadata::build(signature, summary, valued, skipped),
+        0,
+        signature,
+        body,
+        &tests,
+        gate,
+        RecordedChecks {
+            consistency,
+            realisability,
+            sufficiency,
+            conformance: if valued {
+                check_implementation_valued(body, &tests)
+            } else {
+                check_implementation(body, &tests)
+            },
+        },
+    );
+    if let Some(count) = analysis.decomposition.cell_count {
+        analysis.metadata.input_domain_size = count;
+    }
+    analysis
+}
+
+fn suite_gate(
+    unreadable: bool,
+    evidence: &ConsistencyEvidence,
+    signature: &Signature,
+    skipped: &[SkippedTest],
+) -> SuiteGate {
+    if unreadable {
+        SuiteGate::Unreadable {
+            reason: no_readable_reason(signature, skipped),
+        }
+    } else if !evidence.contradictions.is_empty() {
+        SuiteGate::Inconsistent
+    } else {
+        SuiteGate::Ready
+    }
 }
 
 /// Redesign D28: tests mention the target, but none could be read,
@@ -720,31 +911,68 @@ fn expectations_and_evidence<'a>(
     (expectations, evidence)
 }
 
-/// Records the check outcomes on the metadata and assembles the
-/// analysis.
-fn finish(
-    mut metadata: Metadata,
-    domain_size: usize,
+/// The checks [`finish`] records without rebuilding them.
+struct RecordedChecks {
     consistency: Check<ConsistencyEvidence>,
     realisability: Check<RealisabilityEvidence>,
     sufficiency: Check<Option<SufficiencyEvidence>>,
-    implementation_conformance: Check<Option<FailingTest>>,
+    conformance: Check<Option<FailingTest>>,
+}
+
+/// Records the anchored check outcomes on the metadata and assembles
+/// the analysis. Candidate statuses stay on the struct for callers
+/// that passed a space, and are not part of the verdict list.
+fn finish(
+    mut metadata: Metadata,
+    domain_size: usize,
+    signature: &Signature,
+    body: Result<&Body, &str>,
+    tests: &[TestCase],
+    gate: SuiteGate,
+    checks: RecordedChecks,
 ) -> Analysis {
-    metadata.input_domain_size = domain_size;
-    for (name, status) in CHECK_NAMES.into_iter().zip([
-        consistency.status,
-        realisability.status,
-        sufficiency.status,
-        implementation_conformance.status,
-    ]) {
-        metadata.record(name, status);
-    }
-    Analysis {
+    let RecordedChecks {
         consistency,
         realisability,
         sufficiency,
+        conformance: implementation_conformance,
+    } = checks;
+    metadata.input_domain_size = domain_size;
+    let class_guarantee_scope = metadata.guarantee_scope;
+    metadata.guarantee_scope = ANCHORED_SCOPE;
+    let diagnosis = anchored::diagnose(signature, body, tests, gate);
+    let anchored_feasibility = Check::from_anchored(diagnosis.feasibility);
+    let type_determination = diagnosis.type_determination.map(Check::from_anchored);
+    let coordinate_determination = diagnosis.coordinate_determination.map(Check::from_anchored);
+    let partition_determination = diagnosis.partition_determination.map(Check::from_anchored);
+    metadata.record("Test Consistency", consistency.status);
+    metadata.record("Anchored feasibility", anchored_feasibility.status);
+    if let Some(check) = &type_determination {
+        metadata.record("Type determination", check.status);
+    }
+    if let Some(check) = &coordinate_determination {
+        metadata.record("Coordinate determination", check.status);
+    }
+    if let Some(check) = &partition_determination {
+        metadata.record(PARTITION_CHECK, check.status);
+    }
+    metadata.record(
+        "Implementation–Test Conformance",
+        implementation_conformance.status,
+    );
+    Analysis {
+        consistency,
+        anchored_feasibility,
+        type_determination,
+        coordinate_determination,
+        partition_determination,
+        decomposition: diagnosis.decomposition,
+        realisability,
+        sufficiency,
+        class_sufficiency: None,
         implementation_conformance,
         metadata,
+        class_guarantee_scope,
         execution: None,
     }
 }
@@ -801,26 +1029,29 @@ fn check_implementation_valued(
         }
         Err(reason) => return Check::with_reason(Unsupported, None, reason),
     };
-    let failure = tests.iter().find_map(|test| {
-        let implementation_output = eval_value(body, &test.inputs);
+    for test in tests {
+        let implementation_output = match try_eval_value(body, &test.inputs) {
+            Ok(output) => output,
+            Err(reason) => return Check::with_reason(Unsupported, None, reason),
+        };
         let failed = if test.negative {
             implementation_output == test.expected
         } else {
             implementation_output != test.expected
         };
-        failed.then(|| FailingTest {
-            inputs: test.inputs.clone(),
-            implementation_output,
-            expected: test.expected.clone(),
-            negative: test.negative,
-        })
-    });
-    let status = if failure.is_some() {
-        Violated
-    } else {
-        Satisfied
-    };
-    Check::new(status, failure)
+        if failed {
+            return Check::new(
+                Violated,
+                Some(FailingTest {
+                    inputs: test.inputs.clone(),
+                    implementation_output,
+                    expected: test.expected.clone(),
+                    negative: test.negative,
+                }),
+            );
+        }
+    }
+    Check::new(Satisfied, None)
 }
 
 /// Enumerates the analysis domain: every assignment of the parameter

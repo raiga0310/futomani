@@ -1,23 +1,20 @@
 Target: is_zero
 Signature: fn is_zero(n: i32) -> bool
-Candidate class C_k: Boolean literals, parameters, parameter == literal predicates, parameter ordering predicates, !, &&, ||, and parentheses
-Maximum nodes: 7; arity: 1
-Input domain: all 4 domain assignments
+Decomposition: 2 cells (extraction complete)
 Precondition domains: n in 0..=3
-Exploration: 6698 expressions visited (cap: 100000, truncated: false)
-Guarantee scope: C_k at the stated node bound
+Guarantee scope: the implementation's cell decomposition
 
 A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 0
 
-A2. Test Realisability: Satisfied
+A2. Anchored feasibility: Satisfied
 
-B. Test Sufficiency: Satisfied
-  Representative: (n == 0)
-  Truth table (domain order): [true, false, false, false]
+B1. Type determination: Satisfied
+
+B2. Coordinate determination: Satisfied
 
 C. Implementation–Test Conformance: Satisfied
 
-Verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
+Verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination, Implementation–Test Conformance
 Not verified: none
-Guarantee scope: Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

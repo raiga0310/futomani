@@ -3,8 +3,10 @@
 //! These pin the exact output bytes for a spread of scenarios, so any
 //! drift in wording, JSON keys, representative expressions, or the
 //! exploration counters fails here instead of slipping through. This is
-//! the mechanical guard behind the design rule that existing Boolean
-//! reports stay byte-identical unless a change is deliberate.
+//! the mechanical guard behind the design rule that existing reports
+//! stay byte-identical unless a change is deliberate. Phase 8 replaced
+//! the default candidate-class checks with the anchored cell
+//! decomposition, and these goldens were regenerated for that layout.
 //!
 //! Regenerate the goldens with `UPDATE_GOLDEN=1 cargo test --test snapshots`
 //! and review the diff like any other intentional output change.

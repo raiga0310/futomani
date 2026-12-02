@@ -7,25 +7,30 @@
       "contradictions": []
     }
   },
-  "realisability": {
-    "status": "Satisfied",
-    "reason": null,
-    "evidence": null
-  },
-  "sufficiency": {
+  "anchored_feasibility": {
     "status": "Satisfied",
     "reason": null,
     "evidence": {
-      "unique": {
-        "body": "(n == 0)",
-        "truth_table": [
-          true,
-          false,
-          false,
-          false
-        ]
-      }
+      "lines": []
     }
+  },
+  "type_determination": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "lines": []
+    }
+  },
+  "coordinate_determination": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "lines": []
+    }
+  },
+  "decomposition": {
+    "complete": true,
+    "cell_count": 2
   },
   "implementation_conformance": {
     "status": "Satisfied",
@@ -50,17 +55,18 @@
       "max_nodes": 7,
       "arity": 1
     },
-    "input_domain_size": 4,
+    "input_domain_size": 2,
     "max_candidates": 100000,
-    "generated_count": 6698,
+    "generated_count": 0,
     "truncated": false,
     "verified": [
       "Test Consistency",
-      "Test Realisability",
-      "Test Sufficiency",
+      "Anchored feasibility",
+      "Type determination",
+      "Coordinate determination",
       "Implementation–Test Conformance"
     ],
     "not_verified": [],
-    "guarantee_scope": "Candidate guarantees are relative to C_k and to the integer domains stated by the function's precondition. Sufficiency means the tests determine a unique behavior over the precondition domain within C_k; behavior outside that domain is unconstrained, and a predicate that holds on the whole domain is indistinguishable from a constant there. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+    "guarantee_scope": "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
   }
 }

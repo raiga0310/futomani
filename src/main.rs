@@ -1,4 +1,4 @@
-//! Command-line entry point for diagnosing Boolean Rust contracts from source files.
+//! Command-line entry point for diagnosing a small Rust function from source files.
 
 use std::{
     env,
@@ -11,17 +11,19 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use contract_lens::{
-    analyzer::{Analysis, analyze, analyze_valued},
+    analyzer::{Analysis, analyze, analyze_primary, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
-    contract::TestCase,
+    contract::{SkippedTest, TestCase},
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
-    frontend::{parse_embedded_tests, parse_implementation, parse_tests, return_constants},
-    ir::Ty,
+    frontend::{
+        FrontendError, parse_embedded_tests, parse_implementation, parse_tests, return_constants,
+    },
+    ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
 };
 
 #[derive(Parser)]
-#[command(about = "Analyze tests for Boolean Rust functions")]
+#[command(about = "Diagnose tests for a small Rust function")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -52,11 +54,12 @@ struct AnalyzeArgs {
     /// Control ANSI styling for text reports.
     #[arg(long, value_enum, default_value = "auto")]
     color: Color,
-    /// Execute the target function in a generated harness and add
-    /// an execution section to the report. Off by default: without
-    /// this flag nothing is executed and the report is unchanged.
-    /// The harness includes the implementation file, unless
-    /// --manifest-path selects the target crate instead.
+    /// Execute the target function in a generated harness and append
+    /// a development trace. The trace is not part of the verdict and
+    /// is omitted from Verified and Not verified. Off by default:
+    /// without this flag nothing is executed. The harness includes
+    /// the implementation file, unless --manifest-path selects the
+    /// target crate instead.
     #[arg(long)]
     execute: bool,
     /// Path to the target crate's Cargo.toml. With --execute, the
@@ -75,6 +78,11 @@ struct AnalyzeArgs {
     /// that does not finish in time is recorded as a timeout.
     #[arg(long, requires = "execute", default_value_t = DEFAULT_TIMEOUT_MS)]
     execute_timeout_ms: u64,
+    /// Also enumerate the candidate class and print it as 「クラス十分性」.
+    /// The heading states that the section does not change check B.
+    /// `--max-candidates` applies only there.
+    #[arg(long)]
+    class_sufficiency: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -143,6 +151,51 @@ fn attach_execution(
     ));
 }
 
+fn diagnose(
+    args: &AnalyzeArgs,
+    signature: &Signature,
+    body: Result<&Body, &str>,
+    implementation_body: &Result<Body, FrontendError>,
+    tests: &[TestCase],
+    skipped: &[SkippedTest],
+) -> Analysis {
+    let mut analysis = if args.class_sufficiency {
+        if signature.return_ty().is_bool() {
+            // The all-Boolean generator is frozen; signatures with a
+            // typed parameter use the typed generator.
+            let space = if signature.param_types().iter().all(Ty::is_bool) {
+                generate(signature.arity(), args.max_nodes, args.max_candidates)
+            } else {
+                generate_typed(signature.param_types(), args.max_nodes, args.max_candidates)
+            };
+            analyze(signature, body, tests, skipped, &space)
+        } else {
+            let constants = return_constants(signature, tests, implementation_body);
+            let space = generate_valued(
+                signature.param_types(),
+                signature.return_ty(),
+                &constants,
+                args.max_nodes,
+                args.max_candidates,
+            );
+            analyze_valued(signature, body, tests, skipped, &space)
+        }
+    } else {
+        analyze_primary(
+            signature,
+            body,
+            tests,
+            skipped,
+            args.max_nodes,
+            args.max_candidates,
+        )
+    };
+    if args.class_sufficiency {
+        analysis.publish_class_sufficiency();
+    }
+    analysis
+}
+
 fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     let read = |path: &PathBuf| {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
@@ -177,32 +230,14 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                             let signature = &implementation.signature;
                             let body = implementation.body.as_ref().map_err(ToString::to_string);
                             let body = body.as_ref().map_err(String::as_str).copied();
-                            let mut analysis = if signature.return_ty().is_bool() {
-                                // The all-Boolean generator is frozen;
-                                // signatures with a typed parameter use
-                                // the typed generator.
-                                let space = if signature.param_types().iter().all(Ty::is_bool) {
-                                    generate(signature.arity(), args.max_nodes, args.max_candidates)
-                                } else {
-                                    generate_typed(
-                                        signature.param_types(),
-                                        args.max_nodes,
-                                        args.max_candidates,
-                                    )
-                                };
-                                analyze(signature, body, &tests, &skipped, &space)
-                            } else {
-                                let constants =
-                                    return_constants(signature, &tests, &implementation.body);
-                                let space = generate_valued(
-                                    signature.param_types(),
-                                    signature.return_ty(),
-                                    &constants,
-                                    args.max_nodes,
-                                    args.max_candidates,
-                                );
-                                analyze_valued(signature, body, &tests, &skipped, &space)
-                            };
+                            let mut analysis = diagnose(
+                                args,
+                                signature,
+                                body,
+                                &implementation.body,
+                                &tests,
+                                &skipped,
+                            );
                             if args.execute {
                                 attach_execution(
                                     args,

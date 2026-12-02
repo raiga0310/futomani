@@ -6,8 +6,10 @@ use serde::Serialize;
 ///
 /// The frontend's allowlist decides which variants a signature may
 /// actually use, and it rejects everything else before a descriptor
-/// is built. Today that is `bool`, `Option<bool>`, and enums declared
-/// in the same file, with a `bool` return.
+/// is built. Parameters may be `bool`, `Option<bool>`, an enum
+/// declared in the same file, an integer type, or `&str`. The return
+/// type may be `bool`, `Option<bool>`, a declared enum, or an integer
+/// type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
@@ -28,6 +30,45 @@ pub enum Ty {
         /// The domain's values and where they came from.
         domain: IntDomain,
     },
+    /// A shared string (`&str`).
+    ///
+    /// Equality with a string literal is the only supported
+    /// predicate. The domain is not enumerated: candidate checks
+    /// treat it as larger than their row cap.
+    Str,
+}
+
+/// Inclusive integer bounds used by the anchored decomposition.
+///
+/// A stated span comes from a precondition guard. An inferred span
+/// is the integer type's own range; open ends stay open in cell
+/// descriptions so a full-width cell is not printed as
+/// `[i64::MIN, i64::MAX]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntSpan {
+    /// Smallest value the parameter can take.
+    pub min: i64,
+    /// Largest value the parameter can take.
+    pub max: i64,
+    /// Whether a precondition guard closed both ends.
+    pub stated: bool,
+}
+
+/// The value range of a supported integer type name.
+///
+/// `u64` and `usize` are excluded: their values can exceed `i64`.
+#[must_use]
+pub(crate) fn integer_type_bounds(name: &str) -> Option<(i64, i64)> {
+    Some(match name {
+        "i8" => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        "i16" => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        "i32" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        "i64" | "isize" => (i64::MIN, i64::MAX),
+        "u8" => (0, i64::from(u8::MAX)),
+        "u16" => (0, i64::from(u16::MAX)),
+        "u32" => (0, i64::from(u32::MAX)),
+        _ => return None,
+    })
 }
 
 /// The domain of an integer parameter: the values the analysis
@@ -193,7 +234,7 @@ impl Ty {
     #[must_use]
     pub fn same_type(&self, other: &Ty) -> bool {
         match (self, other) {
-            (Ty::Bool, Ty::Bool) => true,
+            (Ty::Bool, Ty::Bool) | (Ty::Str, Ty::Str) => true,
             (Ty::Option(left), Ty::Option(right)) => left.same_type(right),
             (Ty::Enum { name: left, .. }, Ty::Enum { name: right, .. })
             | (Ty::Int { name: left, .. }, Ty::Int { name: right, .. }) => left == right,
@@ -208,6 +249,7 @@ impl Ty {
             Self::Bool => "bool".to_owned(),
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
             Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
+            Self::Str => "&str".to_owned(),
         }
     }
 
@@ -221,6 +263,10 @@ impl Ty {
             Self::Option(inner) => inner.domain_len().saturating_add(1),
             Self::Enum { variants, .. } => u64::try_from(variants.len()).unwrap_or(u64::MAX),
             Self::Int { domain, .. } => u64::try_from(domain.rows().len()).unwrap_or(u64::MAX),
+            // Strings are not row-enumerated. `u64::MAX` makes the
+            // candidate product exceed the row cap before any value
+            // list is built.
+            Self::Str => u64::MAX,
         }
     }
 
@@ -252,6 +298,7 @@ impl Ty {
                 .map(|variant| Value::Variant(format!("{name}::{variant}")))
                 .collect(),
             Self::Int { domain, .. } => domain.rows().iter().copied().map(Value::Int).collect(),
+            Self::Str => Vec::new(),
         }
     }
 
@@ -276,7 +323,9 @@ impl Ty {
     #[must_use]
     pub fn contains_value(&self, value: &Value) -> bool {
         match (self, value) {
-            (Self::Bool, Value::Bool(_)) | (Self::Option(_), Value::Option(_)) => true,
+            (Self::Bool, Value::Bool(_))
+            | (Self::Option(_), Value::Option(_))
+            | (Self::Str, Value::Str(_)) => true,
             (Self::Enum { name, variants }, Value::Variant(path)) => variants
                 .iter()
                 .any(|variant| *path == format!("{name}::{variant}")),
@@ -314,8 +363,33 @@ impl Ty {
     #[must_use]
     pub fn enumerated_constants(&self) -> Option<Vec<Value>> {
         match self {
-            Self::Int { .. } => None,
+            Self::Int { .. } | Self::Str => None,
             _ => Some(self.values()),
+        }
+    }
+
+    /// Bounds the anchored decomposition uses for an integer
+    /// parameter: the stated precondition span, or the type's own
+    /// range when the domain was inferred.
+    #[must_use]
+    pub fn anchor_span(&self) -> Option<IntSpan> {
+        let Self::Int { name, domain } = self else {
+            return None;
+        };
+        match domain {
+            IntDomain::Stated { min, max, .. } => Some(IntSpan {
+                min: *min,
+                max: *max,
+                stated: true,
+            }),
+            IntDomain::Inferred { .. } => {
+                let (min, max) = integer_type_bounds(name)?;
+                Some(IntSpan {
+                    min,
+                    max,
+                    stated: false,
+                })
+            }
         }
     }
 
@@ -364,6 +438,8 @@ pub enum Value {
     Variant(String),
     /// An integer argument within its parameter's domain.
     Int(i64),
+    /// A string argument.
+    Str(String),
 }
 
 impl Value {
@@ -376,6 +452,7 @@ impl Value {
             Self::Option(Some(value)) => format!("Some({value})"),
             Self::Variant(path) => path.clone(),
             Self::Int(value) => value.to_string(),
+            Self::Str(value) => format!("{value:?}"),
         }
     }
 }
@@ -387,6 +464,7 @@ impl Serialize for Value {
         match self {
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::Int(value) => serializer.serialize_i64(*value),
+            Self::Str(value) => serializer.serialize_str(value),
             Self::Option(_) | Self::Variant(_) => serializer.serialize_str(&self.render()),
         }
     }
@@ -493,6 +571,28 @@ pub enum Expr {
     And(Box<Expr>, Box<Expr>),
     /// Disjunction evaluated from left to right with short-circuiting.
     Or(Box<Expr>, Box<Expr>),
+    /// Remainder predicate: the parameter leaves remainder `residue`
+    /// with `modulus`. This is the `==` form; `!=` is [`Expr::Not`]
+    /// of it. Candidates never contain it.
+    Rem {
+        /// Parameter index in signature order.
+        param: usize,
+        /// Positive modulus.
+        modulus: i64,
+        /// Expected remainder.
+        residue: i64,
+        /// Which remainder the source wrote.
+        kind: RemKind,
+    },
+}
+
+/// How a remainder predicate divides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RemKind {
+    /// Rust `%`: the remainder has the sign of the dividend.
+    Trunc,
+    /// [`i64::rem_euclid`]: the remainder is non-negative.
+    Euclid,
 }
 
 /// An ordering comparison between an integer parameter and a literal.
@@ -554,6 +654,8 @@ pub fn node_count(expr: &Expr) -> usize {
         Expr::Lit(_) | Expr::Var(_) => 1,
         // Parameter, literal, and the equality itself: three nodes.
         Expr::Is(..) | Expr::Cmp(..) => 3,
+        // Parameter, modulus, remainder operator, residue, equality.
+        Expr::Rem { .. } => 5,
         Expr::Not(child) => node_count(child).saturating_add(1),
         Expr::And(left, right) | Expr::Or(left, right) => node_count(left)
             .saturating_add(node_count(right))
@@ -608,6 +710,28 @@ pub fn render_expr(expr: &Expr, params: &[String]) -> String {
                 out.push_str(&value.to_string());
                 out.push(')');
             }
+            Expr::Rem {
+                param,
+                modulus,
+                residue,
+                kind,
+            } => {
+                let Some(name) = params.get(*param) else {
+                    panic!(
+                        "variable index {param} must be below parameter count {}",
+                        params.len()
+                    );
+                };
+                let head = match kind {
+                    RemKind::Trunc => format!("{name} % {modulus}"),
+                    RemKind::Euclid => format!("{name}.rem_euclid({modulus})"),
+                };
+                out.push('(');
+                out.push_str(&head);
+                out.push_str(" == ");
+                out.push_str(&residue.to_string());
+                out.push(')');
+            }
             Expr::Not(child) => {
                 out.push('!');
                 write_expr(out, child, params);
@@ -631,9 +755,66 @@ pub fn render_expr(expr: &Expr, params: &[String]) -> String {
     body
 }
 
+/// An arithmetic operator in a value-producing leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithOp {
+    /// Addition.
+    Add,
+    /// Subtraction.
+    Sub,
+    /// Multiplication.
+    Mul,
+    /// Division.
+    Div,
+    /// Remainder (`%`).
+    Rem,
+}
+
+impl ArithOp {
+    /// Renders the operator as written in Rust.
+    #[must_use]
+    pub fn rust_source(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+        }
+    }
+}
+
+/// Integer arithmetic over literals and integer parameters.
+///
+/// Candidates never contain it. A leaf with no parameter is a
+/// constant; a leaf that mentions a parameter varies inside a cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arith {
+    /// An integer literal.
+    Lit(i64),
+    /// An integer parameter, by signature index.
+    Param(usize),
+    /// Arithmetic negation.
+    Neg(Box<Arith>),
+    /// A binary arithmetic operation.
+    Bin(ArithOp, Box<Arith>, Box<Arith>),
+}
+
+/// Whether the arithmetic mentions no parameter.
+#[must_use]
+pub fn arith_is_constant(arith: &Arith) -> bool {
+    match arith {
+        Arith::Lit(_) => true,
+        Arith::Param(_) => false,
+        Arith::Neg(inner) => arith_is_constant(inner),
+        Arith::Bin(_, left, right) => arith_is_constant(left) && arith_is_constant(right),
+    }
+}
+
 /// A value-producing expression for functions with a non-Boolean
 /// return type: a constant, a parameter of the return type passed
-/// through, or a conditional whose condition is a Boolean [`Expr`].
+/// through, a conditional whose condition is a Boolean [`Expr`], or
+/// integer arithmetic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueExpr {
     /// A constant result independent of the input assignment.
@@ -643,6 +824,8 @@ pub enum ValueExpr {
     Param(usize),
     /// Conditional: condition, then-branch, else-branch.
     If(Box<Expr>, Box<ValueExpr>, Box<ValueExpr>),
+    /// Integer arithmetic. Candidates never contain it.
+    Arith(Arith),
 }
 
 /// A lowered function body: a Boolean expression for `bool`
@@ -664,6 +847,17 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
         ValueExpr::If(condition, then_branch, else_branch) => node_count(condition)
             .saturating_add(value_node_count(then_branch))
             .saturating_add(value_node_count(else_branch))
+            .saturating_add(1),
+        ValueExpr::Arith(arith) => arith_node_count(arith),
+    }
+}
+
+fn arith_node_count(arith: &Arith) -> usize {
+    match arith {
+        Arith::Lit(_) | Arith::Param(_) => 1,
+        Arith::Neg(inner) => arith_node_count(inner).saturating_add(1),
+        Arith::Bin(_, left, right) => arith_node_count(left)
+            .saturating_add(arith_node_count(right))
             .saturating_add(1),
     }
 }
@@ -691,6 +885,35 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
             render_expr(condition, params),
             render_value_expr(then_branch, params),
             render_value_expr(else_branch, params)
+        ),
+        ValueExpr::Arith(arith) => render_arith(arith, params),
+    }
+}
+
+/// Render arithmetic with names from the target signature.
+///
+/// # Panics
+///
+/// Panics if a variable index is outside the supplied parameter names.
+#[must_use]
+pub fn render_arith(arith: &Arith, params: &[String]) -> String {
+    match arith {
+        Arith::Lit(value) => value.to_string(),
+        Arith::Param(index) => {
+            let Some(name) = params.get(*index) else {
+                panic!(
+                    "variable index {index} must be below parameter count {}",
+                    params.len()
+                );
+            };
+            name.clone()
+        }
+        Arith::Neg(inner) => format!("(-{})", render_arith(inner, params)),
+        Arith::Bin(op, left, right) => format!(
+            "({} {} {})",
+            render_arith(left, params),
+            op.rust_source(),
+            render_arith(right, params)
         ),
     }
 }

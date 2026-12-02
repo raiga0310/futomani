@@ -53,41 +53,51 @@ fn eligible_text_is_deterministic_and_proposes_only_an_input() {
     assert_eq!(first, success(eligible("text")));
     let text = String::from_utf8(first).unwrap();
     assert!(text.contains("A1. Test Consistency: Satisfied"));
-    assert!(text.contains("A2. Test Realisability: Satisfied"));
-    assert!(text.contains("B. Test Sufficiency: Violated"));
+    assert!(text.contains("A2. Anchored feasibility: Satisfied"));
+    assert!(text.contains("B1. Type determination: Violated"));
+    assert!(text.contains("B2. Coordinate determination: Satisfied"));
     assert!(text.contains("C. Implementation–Test Conformance: Satisfied"));
-    assert!(text.contains("Witness: is_adult → true"));
-    assert!(text.contains("Witness: (is_adult && has_consent) → false"));
-    assert!(text.contains("assert_eq!(eligible(true, false), /* expected: your call */);"));
-    assert!(text.contains("You decide the expected value because there is no specification."));
+    assert!(text.contains("Suggested input: eligible(false, false)"));
+    assert!(text.contains("Suggested input: eligible(true, false)"));
+    assert!(!text.contains("You decide the expected value"));
+    assert!(!text.contains("Witness:"));
+    assert!(!text.contains("クラス十分性"));
 }
 
 #[test]
 fn eligible_json_reports_check_statuses_scope_and_witnesses() {
     let report: Value = serde_json::from_slice(&success(eligible("json"))).unwrap();
     assert_eq!(report["consistency"]["status"], "Satisfied");
-    assert_eq!(report["realisability"]["status"], "Satisfied");
-    assert_eq!(report["sufficiency"]["status"], "Violated");
+    assert_eq!(report["anchored_feasibility"]["status"], "Satisfied");
+    assert_eq!(report["type_determination"]["status"], "Violated");
+    assert_eq!(report["coordinate_determination"]["status"], "Satisfied");
     assert_eq!(report["implementation_conformance"]["status"], "Satisfied");
-    let evidence = &report["sufficiency"]["evidence"]["ambiguous"];
-    assert_eq!(evidence["inputs"], json!([true, false]));
-    assert_eq!(
-        evidence["witnesses"],
-        json!(["is_adult", "(is_adult && has_consent)"])
-    );
-    assert_eq!(evidence["outputs"], json!([true, false]));
-    assert!(evidence.get("expected").is_none());
+    assert!(report.get("realisability").is_none());
+    assert!(report.get("sufficiency").is_none());
+    assert!(report.get("class_sufficiency").is_none());
+    assert!(report.get("partition_determination").is_none());
+    let lines = report["type_determination"]["evidence"]["lines"]
+        .as_array()
+        .unwrap();
+    let rendered = lines
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("eligible(false, false)"), "{rendered}");
+    assert!(rendered.contains("eligible(true, false)"), "{rendered}");
 
     let metadata = &report["metadata"];
     assert_eq!(metadata["parameters"], json!(["is_adult", "has_consent"]));
     assert_eq!(metadata["input_domain_size"], 4);
     assert_eq!(metadata["max_candidates"], 100_000);
     assert_eq!(metadata["truncated"], false);
+    assert_eq!(metadata["generated_count"], 0);
     assert!(
         metadata["guarantee_scope"]
             .as_str()
             .unwrap()
-            .contains("relative to C_k")
+            .contains("cell decomposition")
     );
 }
 
@@ -123,8 +133,19 @@ fn unsupported_body_and_unparseable_inputs_have_different_reports() {
     fs::remove_dir(&temp).unwrap();
 
     assert_eq!(partial["consistency"]["status"], "Satisfied");
-    assert_eq!(partial["realisability"]["status"], "Satisfied");
-    assert_eq!(partial["sufficiency"]["status"], "Violated");
+    assert_eq!(partial["anchored_feasibility"]["status"], "Unknown");
+    assert_eq!(
+        partial["anchored_feasibility"]["reason_tag"],
+        "extraction_limit"
+    );
+    assert!(
+        partial["anchored_feasibility"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("抽出の限界")
+    );
+    assert_eq!(partial["type_determination"]["status"], "Unknown");
+    assert_eq!(partial["coordinate_determination"]["status"], "Unknown");
     assert_eq!(
         partial["implementation_conformance"]["status"],
         "Unsupported"
@@ -135,6 +156,7 @@ fn unsupported_body_and_unparseable_inputs_have_different_reports() {
             .unwrap()
             .contains("expected a parameter")
     );
+    assert_eq!(partial["metadata"]["truncated"], false);
 
     assert_eq!(malformed_tests["status"], "Unsupported");
     assert!(

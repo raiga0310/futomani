@@ -1,3 +1,3 @@
-fn f(a: &str) -> bool {
+fn f(a: String) -> bool {
     true
 }

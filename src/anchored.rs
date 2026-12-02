@@ -1,0 +1,1589 @@
+//! Cell decomposition read from the implementation's own predicates.
+//!
+//! Each parameter is an axis. Integer order and remainder predicates
+//! split that axis; finite parameters contribute one cell per value;
+//! `&str` contributes one cell per equality literal plus an "other"
+//! cell. The diagnosis is about that decomposition: whether the tests
+//! contradict a constant cell, whether every cell is witnessed, and
+//! whether shared cut positions are pinned. It does not enumerate
+//! candidate expressions.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::contract::{DiagnosticStatus, TestCase};
+use crate::ir::{
+    Arith, Body, CmpOp, Expr, RemKind, Signature, Ty, Value, ValueExpr, arith_is_constant,
+    render_arith,
+};
+use crate::semantics::eval;
+
+/// Upper bound on the product of axis lengths. A larger product is
+/// reported as undetermined instead of being materialised.
+const CELL_CAP: usize = 4096;
+
+/// Remainder periods above this are not grouped. The leap-year
+/// moduli (4, 100, 400) have least common multiple 400, far below it.
+const LCM_CAP: i64 = 1_000_000;
+
+/// Japanese tag for a body the decomposition cannot read.
+pub const TAG_EXTRACTION: &str = "抽出の限界";
+
+/// Japanese tag for a decomposition that was read but not settled.
+pub const TAG_UNDETERMINED: &str = "読めたが未決定";
+
+/// Why an anchored check is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonTag {
+    /// The implementation could not be read as a decomposition.
+    ExtractionLimit,
+    /// The decomposition was read, but the tests do not settle it.
+    Undetermined,
+}
+
+/// How far predicate extraction got.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Decomposition {
+    /// Whether every predicate the body uses was turned into cells.
+    pub complete: bool,
+    /// Number of cells, when the product was built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_count: Option<usize>,
+    /// Factual notes. Empty when extraction finished quietly.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Lines of evidence for one anchored check.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default)]
+pub struct AnchoredEvidence {
+    /// Report lines, in display order.
+    pub lines: Vec<String>,
+}
+
+/// Whether the suite can be judged, or a prior check blocks it.
+#[derive(Debug)]
+pub(crate) enum SuiteGate {
+    /// Consistency passed and at least the readable-suite rules allow a verdict.
+    Ready,
+    /// Tests mention the target, but none could be read.
+    Unreadable { reason: String },
+    /// The same input is required to produce two outputs.
+    Inconsistent,
+}
+
+/// One anchored check before it is wrapped in [`crate::analyzer::Check`].
+#[derive(Debug, Clone)]
+pub(crate) struct RawCheck {
+    pub status: DiagnosticStatus,
+    pub reason: Option<String>,
+    pub reason_tag: Option<ReasonTag>,
+    pub lines: Vec<String>,
+}
+
+/// The anchored checks for one signature.
+#[derive(Debug)]
+pub(crate) struct Diagnosis {
+    pub decomposition: Decomposition,
+    pub feasibility: RawCheck,
+    pub type_determination: Option<RawCheck>,
+    pub coordinate_determination: Option<RawCheck>,
+    pub partition_determination: Option<RawCheck>,
+}
+
+/// Sentence printed with every partition verdict, including a pass.
+const PARTITION_SCOPE: &str = "This check decides which shape sits on which cell and whether boundary positions are pinned. The value a non-constant shape takes at an untested point is outside this check.";
+
+/// Diagnose the anchored checks.
+///
+/// `body` is the lowered implementation, or the frontend's reason.
+/// `tests` are the in-domain cases. `gate` forces the checks to
+/// Unknown when the suite itself cannot be judged.
+#[must_use]
+pub(crate) fn diagnose(
+    signature: &Signature,
+    body: Result<&Body, &str>,
+    tests: &[TestCase],
+    gate: SuiteGate,
+) -> Diagnosis {
+    let bool_return = signature.return_ty().is_bool();
+    let body = match body {
+        Ok(body) => body,
+        Err(reason) => {
+            return failed(bool_return, ReasonTag::ExtractionLimit, reason);
+        }
+    };
+    let model = match build_model(signature, body) {
+        Ok(model) => model,
+        Err(limit) => {
+            return failed(bool_return, limit.tag(), limit.detail());
+        }
+    };
+    judge(signature, &model, tests, gate, bool_return)
+}
+
+fn failed(bool_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
+    let check = RawCheck::unknown(tag, detail);
+    let decomposition = Decomposition {
+        complete: false,
+        cell_count: None,
+        notes: vec![format!("{}: {detail}", tag.phrase())],
+    };
+    branched(bool_return, decomposition, check.clone(), check)
+}
+
+fn branched(
+    bool_return: bool,
+    decomposition: Decomposition,
+    feasibility: RawCheck,
+    other: RawCheck,
+) -> Diagnosis {
+    if bool_return {
+        Diagnosis {
+            decomposition,
+            feasibility,
+            type_determination: Some(other.clone()),
+            coordinate_determination: Some(other),
+            partition_determination: None,
+        }
+    } else {
+        let mut partition = other;
+        partition.lines.push(PARTITION_SCOPE.to_owned());
+        Diagnosis {
+            decomposition,
+            feasibility,
+            type_determination: None,
+            coordinate_determination: None,
+            partition_determination: Some(partition),
+        }
+    }
+}
+
+impl ReasonTag {
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::ExtractionLimit => TAG_EXTRACTION,
+            Self::Undetermined => TAG_UNDETERMINED,
+        }
+    }
+}
+
+impl RawCheck {
+    fn satisfied(lines: Vec<String>) -> Self {
+        Self {
+            status: DiagnosticStatus::Satisfied,
+            reason: None,
+            reason_tag: None,
+            lines,
+        }
+    }
+
+    fn violated(lines: Vec<String>) -> Self {
+        Self {
+            status: DiagnosticStatus::Violated,
+            reason: None,
+            reason_tag: None,
+            lines,
+        }
+    }
+
+    fn unknown(tag: ReasonTag, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            status: DiagnosticStatus::Unknown,
+            reason: Some(format!("{}: {detail}", tag.phrase())),
+            reason_tag: Some(tag),
+            lines: Vec::new(),
+        }
+    }
+}
+
+enum Limit {
+    Extraction(String),
+    Undetermined(String),
+}
+
+impl Limit {
+    fn tag(&self) -> ReasonTag {
+        match self {
+            Self::Extraction(_) => ReasonTag::ExtractionLimit,
+            Self::Undetermined(_) => ReasonTag::Undetermined,
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Extraction(detail) | Self::Undetermined(detail) => detail,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Interval {
+    lo: Option<i128>,
+    hi: Option<i128>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RemAtom {
+    modulus: i64,
+    residue: i64,
+    kind: RemKind,
+}
+
+struct RemClass {
+    vector: Vec<bool>,
+    residues: Vec<i64>,
+}
+
+enum AxisKind {
+    Discrete,
+    StringOther {
+        excluded: Vec<String>,
+    },
+    Integer {
+        interval: Interval,
+        order_index: usize,
+        rem_vector: Option<Vec<bool>>,
+    },
+}
+
+struct AxisCell {
+    label: String,
+    representative: Value,
+    kind: AxisKind,
+}
+
+struct Axis {
+    cells: Vec<AxisCell>,
+    rem_atoms: Vec<RemAtom>,
+    span: Option<crate::ir::IntSpan>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Behavior {
+    Constant(Value),
+    Varying(String),
+}
+
+struct ProductCell {
+    label: String,
+    representative: Vec<Value>,
+    axis_index: Vec<usize>,
+    behavior: Behavior,
+}
+
+struct Model {
+    axes: Vec<Axis>,
+    cells: Vec<ProductCell>,
+}
+
+struct Collected {
+    flips: Vec<(usize, i128)>,
+    rems: Vec<(usize, RemAtom)>,
+    strings: BTreeMap<usize, Vec<String>>,
+}
+
+fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
+    let mut collected = Collected {
+        flips: Vec::new(),
+        rems: Vec::new(),
+        strings: BTreeMap::new(),
+    };
+    if let Some(precondition) = signature.precondition() {
+        collect_expr(precondition, &mut collected);
+    }
+    match body {
+        Body::Bool(expr) => collect_expr(expr, &mut collected),
+        Body::Valued(expr) => collect_value(expr, &mut collected),
+    }
+    let axes = build_axes(signature, &collected)?;
+    let cells = product(signature, body, &axes)?;
+    Ok(Model { axes, cells })
+}
+
+fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
+    match expr {
+        ValueExpr::Const(_) | ValueExpr::Param(_) | ValueExpr::Arith(_) => {}
+        ValueExpr::If(condition, then_branch, else_branch) => {
+            collect_expr(condition, collected);
+            collect_value(then_branch, collected);
+            collect_value(else_branch, collected);
+        }
+    }
+}
+
+fn collect_expr(expr: &Expr, collected: &mut Collected) {
+    match expr {
+        Expr::Is(index, Value::Int(value)) => {
+            let bound = i128::from(*value);
+            collected.flips.push((*index, bound));
+            if let Some(next) = bound.checked_add(1) {
+                collected.flips.push((*index, next));
+            }
+        }
+        Expr::Is(index, Value::Str(literal)) => {
+            collected
+                .strings
+                .entry(*index)
+                .or_default()
+                .push(literal.clone());
+        }
+        Expr::Cmp(index, op, value) => {
+            for flip in cmp_flips(*op, *value) {
+                collected.flips.push((*index, flip));
+            }
+        }
+        Expr::Rem {
+            param,
+            modulus,
+            residue,
+            kind,
+        } => collected.rems.push((
+            *param,
+            RemAtom {
+                modulus: *modulus,
+                residue: *residue,
+                kind: *kind,
+            },
+        )),
+        Expr::Lit(_) | Expr::Var(_) | Expr::Is(_, _) => {}
+        Expr::Not(inner) => collect_expr(inner, collected),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            collect_expr(left, collected);
+            collect_expr(right, collected);
+        }
+    }
+}
+
+fn cmp_flips(op: CmpOp, value: i64) -> Vec<i128> {
+    let bound = i128::from(value);
+    match op {
+        CmpOp::Lt | CmpOp::Ge => vec![bound],
+        CmpOp::Le | CmpOp::Gt => bound.checked_add(1).into_iter().collect(),
+    }
+}
+
+fn build_axes(signature: &Signature, collected: &Collected) -> Result<Vec<Axis>, Limit> {
+    let mut axes = Vec::new();
+    for (index, ty) in signature.param_types().iter().enumerate() {
+        let name = signature.params().get(index).map_or("_", String::as_str);
+        axes.push(build_axis(index, name, ty, collected)?);
+    }
+    Ok(axes)
+}
+
+fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Result<Axis, Limit> {
+    match ty {
+        Ty::Bool | Ty::Option(_) | Ty::Enum { .. } => Ok(discrete_axis(name, ty.values())),
+        Ty::Str => Ok(string_axis(
+            name,
+            collected.strings.get(&index).cloned().unwrap_or_default(),
+        )),
+        Ty::Int { .. } => build_int_axis(index, name, ty, collected),
+    }
+}
+
+fn discrete_axis(name: &str, values: Vec<Value>) -> Axis {
+    let cells = values
+        .into_iter()
+        .map(|value| AxisCell {
+            label: format!("{name} = {}", value.render()),
+            representative: value,
+            kind: AxisKind::Discrete,
+        })
+        .collect();
+    Axis {
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+    }
+}
+
+fn string_axis(name: &str, mut literals: Vec<String>) -> Axis {
+    let mut seen = BTreeSet::new();
+    literals.retain(|literal| seen.insert(literal.clone()));
+    if literals.is_empty() {
+        return Axis {
+            cells: vec![AxisCell {
+                label: format!("{name} (any)"),
+                representative: Value::Str(String::from("other")),
+                kind: AxisKind::StringOther {
+                    excluded: Vec::new(),
+                },
+            }],
+            rem_atoms: Vec::new(),
+            span: None,
+        };
+    }
+    let mut cells: Vec<AxisCell> = literals
+        .iter()
+        .map(|literal| AxisCell {
+            label: format!("{name} == {literal:?}"),
+            representative: Value::Str(literal.clone()),
+            kind: AxisKind::Discrete,
+        })
+        .collect();
+    let representative = other_representative(&literals);
+    cells.push(AxisCell {
+        label: other_label(name, &literals),
+        representative: Value::Str(representative),
+        kind: AxisKind::StringOther { excluded: literals },
+    });
+    Axis {
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+    }
+}
+
+fn other_representative(literals: &[String]) -> String {
+    let mut candidate = String::from("other");
+    while literals.iter().any(|literal| literal == &candidate) {
+        candidate.push('_');
+    }
+    candidate
+}
+
+fn other_label(name: &str, literals: &[String]) -> String {
+    let listed = literals
+        .iter()
+        .map(|literal| format!("{literal:?}"))
+        .collect::<Vec<_>>()
+        .join(" nor ");
+    format!("{name} is neither {listed}")
+}
+
+fn build_int_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Result<Axis, Limit> {
+    let Some(span) = ty.anchor_span() else {
+        return Err(Limit::Extraction(format!(
+            "parameter `{name}` has no integer range"
+        )));
+    };
+    let mut flips: Vec<i128> = collected
+        .flips
+        .iter()
+        .filter(|(param, _)| *param == index)
+        .map(|(_, flip)| *flip)
+        .collect();
+    flips.sort_unstable();
+    flips.dedup();
+    let mut atoms: Vec<RemAtom> = collected
+        .rems
+        .iter()
+        .filter(|(param, _)| *param == index)
+        .map(|(_, atom)| atom.clone())
+        .collect();
+    atoms.sort_by(|left, right| {
+        (left.modulus, left.residue, rem_kind_ord(left.kind)).cmp(&(
+            right.modulus,
+            right.residue,
+            rem_kind_ord(right.kind),
+        ))
+    });
+    atoms.dedup();
+    let classes = if atoms.is_empty() {
+        Vec::new()
+    } else {
+        rem_classes(&atoms)?
+    };
+    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let cells = int_cells(name, span, &intervals, &atoms, &classes)?;
+    Ok(Axis {
+        cells,
+        rem_atoms: atoms,
+        span: Some(span),
+    })
+}
+
+fn rem_kind_ord(kind: RemKind) -> u8 {
+    match kind {
+        RemKind::Trunc => 0,
+        RemKind::Euclid => 1,
+    }
+}
+
+fn intervals_from_flips(flips: &[i128]) -> Vec<Interval> {
+    if flips.is_empty() {
+        return vec![Interval { lo: None, hi: None }];
+    }
+    let mut intervals = Vec::new();
+    if let Some(first) = flips.first() {
+        intervals.push(Interval {
+            lo: None,
+            hi: first.checked_sub(1),
+        });
+    }
+    for pair in flips.windows(2) {
+        let Some(start) = pair.first().copied() else {
+            continue;
+        };
+        let Some(end_flip) = pair.get(1).copied() else {
+            continue;
+        };
+        intervals.push(Interval {
+            lo: Some(start),
+            hi: end_flip.checked_sub(1),
+        });
+    }
+    if let Some(last) = flips.last().copied() {
+        intervals.push(Interval {
+            lo: Some(last),
+            hi: None,
+        });
+    }
+    intervals
+}
+
+fn clip_intervals(intervals: &[Interval], span: crate::ir::IntSpan) -> Vec<Interval> {
+    intervals
+        .iter()
+        .filter_map(|interval| clip_interval(*interval, span))
+        .collect()
+}
+
+fn clip_interval(interval: Interval, span: crate::ir::IntSpan) -> Option<Interval> {
+    let min = i128::from(span.min);
+    let max = i128::from(span.max);
+    let lo_bound = interval.lo.unwrap_or(min).max(min);
+    let hi_bound = interval.hi.unwrap_or(max).min(max);
+    if lo_bound > hi_bound {
+        return None;
+    }
+    let lo = match interval.lo {
+        Some(lo) => Some(lo.max(min)),
+        None if span.stated => Some(min),
+        None => None,
+    };
+    let hi = match interval.hi {
+        Some(hi) => Some(hi.min(max)),
+        None if span.stated => Some(max),
+        None => None,
+    };
+    Some(Interval { lo, hi })
+}
+
+fn int_cells(
+    name: &str,
+    span: crate::ir::IntSpan,
+    intervals: &[Interval],
+    atoms: &[RemAtom],
+    classes: &[RemClass],
+) -> Result<Vec<AxisCell>, Limit> {
+    if atoms.is_empty() {
+        return Ok(intervals
+            .iter()
+            .enumerate()
+            .filter_map(|(order_index, interval)| {
+                integer_cell(name, span, *interval, order_index, None, None, None)
+            })
+            .collect());
+    }
+    let period = lcm_of(atoms)?;
+    let mut cells = Vec::new();
+    for (order_index, interval) in intervals.iter().enumerate() {
+        for class in classes {
+            let Some(representative) =
+                representative_in_class(*interval, span, &class.residues, period)
+            else {
+                continue;
+            };
+            let Some(cell) = integer_cell(
+                name,
+                span,
+                *interval,
+                order_index,
+                Some(class.vector.clone()),
+                Some(atoms),
+                Some(representative),
+            ) else {
+                continue;
+            };
+            cells.push(cell);
+        }
+    }
+    Ok(cells)
+}
+
+fn integer_cell(
+    name: &str,
+    span: crate::ir::IntSpan,
+    interval: Interval,
+    order_index: usize,
+    rem_vector: Option<Vec<bool>>,
+    atoms: Option<&[RemAtom]>,
+    forced: Option<i64>,
+) -> Option<AxisCell> {
+    let representative = forced.or_else(|| representative_int(interval, span))?;
+    let mut label = render_interval(name, interval);
+    if let (Some(vector), Some(atoms)) = (rem_vector.as_ref(), atoms) {
+        let rem = render_rem(name, atoms, vector);
+        if label.ends_with("(any)") {
+            label = rem;
+        } else {
+            label = format!("{label}, {rem}");
+        }
+    }
+    Some(AxisCell {
+        label,
+        representative: Value::Int(representative),
+        kind: AxisKind::Integer {
+            interval,
+            order_index,
+            rem_vector,
+        },
+    })
+}
+
+fn render_interval(name: &str, interval: Interval) -> String {
+    match (interval.lo, interval.hi) {
+        (None, None) => format!("{name} (any)"),
+        (None, Some(hi)) => match hi.checked_add(1).and_then(|next| i64::try_from(next).ok()) {
+            Some(next) => format!("{name} < {next}"),
+            None => format!("{name} <= {}", display_i128(hi)),
+        },
+        (Some(lo), None) => format!("{name} >= {}", display_i128(lo)),
+        (Some(lo), Some(hi)) if lo == hi => format!("{name} == {}", display_i128(lo)),
+        (Some(lo), Some(hi)) => {
+            format!("{} <= {name} <= {}", display_i128(lo), display_i128(hi))
+        }
+    }
+}
+
+fn display_i128(value: i128) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+}
+
+fn render_rem(name: &str, atoms: &[RemAtom], vector: &[bool]) -> String {
+    atoms
+        .iter()
+        .zip(vector)
+        .map(|(atom, holds)| {
+            let relation = if *holds { "==" } else { "!=" };
+            let head = match atom.kind {
+                RemKind::Trunc => format!("{name} % {}", atom.modulus),
+                RemKind::Euclid => format!("{name}.rem_euclid({})", atom.modulus),
+            };
+            format!("{head} {relation} {}", atom.residue)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn representative_int(interval: Interval, span: crate::ir::IntSpan) -> Option<i64> {
+    let min = i128::from(span.min);
+    let max = i128::from(span.max);
+    let lo = interval.lo.unwrap_or(min).max(min);
+    let hi = interval.hi.unwrap_or(max).min(max);
+    if lo > hi {
+        return None;
+    }
+    let preferred = interval.lo.or(interval.hi).unwrap_or(0);
+    let chosen = preferred.clamp(lo, hi);
+    i64::try_from(chosen).ok()
+}
+
+fn representative_in_class(
+    interval: Interval,
+    span: crate::ir::IntSpan,
+    residues: &[i64],
+    period: i64,
+) -> Option<i64> {
+    let min = i128::from(span.min);
+    let max = i128::from(span.max);
+    let lo = interval.lo.unwrap_or(min).max(min);
+    let hi = interval.hi.unwrap_or(max).min(max);
+    let mut best: Option<i128> = None;
+    for residue in residues {
+        let Some(candidate) = first_congruent(lo, hi, *residue, period) else {
+            continue;
+        };
+        best = Some(match best {
+            Some(previous) if previous.abs() <= candidate.abs() => previous,
+            _ => candidate,
+        });
+    }
+    best.and_then(|value| i64::try_from(value).ok())
+}
+
+fn first_congruent(lo: i128, hi: i128, residue: i64, modulus: i64) -> Option<i128> {
+    if modulus <= 0 || lo > hi {
+        return None;
+    }
+    let modulus = i128::from(modulus);
+    let mut residue = i128::from(residue).checked_rem(modulus)?;
+    if residue < 0 {
+        residue = residue.checked_add(modulus)?;
+    }
+    let delta = residue.checked_sub(lo)?.rem_euclid(modulus);
+    let start = lo.checked_add(delta)?;
+    (start <= hi).then_some(start)
+}
+
+fn rem_classes(atoms: &[RemAtom]) -> Result<Vec<RemClass>, Limit> {
+    let period = lcm_of(atoms)?;
+    // Divisibility (`% m == 0` / `!= 0`) and pure Euclidean remainders
+    // agree on `0..period`. A nonzero truncating residue does not hold
+    // for a negative dividend, so those classes are sampled on both signs.
+    let divisibility = atoms
+        .iter()
+        .all(|atom| atom.kind == RemKind::Trunc && atom.residue == 0);
+    let all_euclid = atoms.iter().all(|atom| atom.kind == RemKind::Euclid);
+    let signed = !divisibility && !all_euclid;
+    let start = if signed {
+        1_i64.checked_sub(period).unwrap_or(0)
+    } else {
+        0
+    };
+    let end = period.checked_sub(1).unwrap_or(0);
+    let mut groups: BTreeMap<Vec<bool>, Vec<i64>> = BTreeMap::new();
+    let mut sample = start;
+    loop {
+        let vector: Vec<bool> = atoms.iter().map(|atom| holds(sample, atom)).collect();
+        groups
+            .entry(vector)
+            .or_default()
+            .push(normalize_residue(sample, period));
+        if sample == end {
+            break;
+        }
+        let Some(next) = sample.checked_add(1) else {
+            break;
+        };
+        sample = next;
+    }
+    let mut classes: Vec<RemClass> = groups
+        .into_iter()
+        .map(|(vector, mut residues)| {
+            residues.sort_unstable();
+            residues.dedup();
+            RemClass { vector, residues }
+        })
+        .collect();
+    classes.sort_by(|left, right| left.vector.cmp(&right.vector));
+    Ok(classes)
+}
+
+fn normalize_residue(residue: i64, period: i64) -> i64 {
+    if period <= 0 {
+        return residue;
+    }
+    let Some(mut reduced) = residue.checked_rem(period) else {
+        return residue;
+    };
+    if reduced < 0 {
+        reduced = reduced.saturating_add(period);
+    }
+    reduced
+}
+
+fn holds(value: i64, atom: &RemAtom) -> bool {
+    if atom.modulus <= 0 {
+        return false;
+    }
+    match atom.kind {
+        RemKind::Trunc => value.checked_rem(atom.modulus) == Some(atom.residue),
+        RemKind::Euclid => value.rem_euclid(atom.modulus) == atom.residue,
+    }
+}
+
+fn lcm_of(atoms: &[RemAtom]) -> Result<i64, Limit> {
+    let mut period = 1_i64;
+    for atom in atoms {
+        period = lcm(period, atom.modulus).ok_or_else(|| {
+            Limit::Undetermined(format!(
+                "the remainder period exceeds {LCM_CAP}, so the cells were not built"
+            ))
+        })?;
+        if period > LCM_CAP {
+            return Err(Limit::Undetermined(format!(
+                "the remainder period exceeds {LCM_CAP}, so the cells were not built"
+            )));
+        }
+    }
+    Ok(period)
+}
+
+fn lcm(left: i64, right: i64) -> Option<i64> {
+    if left <= 0 || right <= 0 {
+        return None;
+    }
+    let divisor = gcd(left, right);
+    left.checked_div(divisor)?.checked_mul(right)
+}
+
+fn gcd(mut left: i64, mut right: i64) -> i64 {
+    while right != 0 {
+        let Some(reduced) = left.checked_rem(right) else {
+            return 1;
+        };
+        left = right;
+        right = reduced;
+    }
+    left
+}
+
+fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<ProductCell>, Limit> {
+    let mut count: usize = 1;
+    for axis in axes {
+        count = count
+            .checked_mul(axis.cells.len())
+            .filter(|count| *count <= CELL_CAP)
+            .ok_or_else(|| {
+                Limit::Undetermined(format!(
+                    "the cell product exceeds {CELL_CAP}, so the cells were not built"
+                ))
+            })?;
+    }
+    let mut partials: Vec<(Vec<usize>, Vec<Value>, Vec<String>)> =
+        vec![(Vec::new(), Vec::new(), Vec::new())];
+    for axis in axes {
+        let mut next = Vec::new();
+        for (indices, values, labels) in &partials {
+            for (index, cell) in axis.cells.iter().enumerate() {
+                let mut indices = indices.clone();
+                let mut values = values.clone();
+                let mut labels = labels.clone();
+                indices.push(index);
+                values.push(cell.representative.clone());
+                labels.push(cell.label.clone());
+                next.push((indices, values, labels));
+            }
+        }
+        partials = next;
+    }
+    let mut cells = Vec::new();
+    for (axis_index, representative, labels) in partials {
+        if let Some(precondition) = signature.precondition()
+            && !eval(precondition, &representative)
+        {
+            continue;
+        }
+        let behavior = behavior_at(body, &representative, signature.params());
+        cells.push(ProductCell {
+            label: labels.join(", "),
+            representative,
+            axis_index,
+            behavior,
+        });
+    }
+    Ok(cells)
+}
+
+fn behavior_at(body: &Body, inputs: &[Value], params: &[String]) -> Behavior {
+    match body {
+        Body::Bool(expr) => Behavior::Constant(Value::Bool(eval(expr, inputs))),
+        Body::Valued(expr) => value_behavior(expr, inputs, params),
+    }
+}
+
+fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Behavior {
+    match expr {
+        ValueExpr::Const(value) => Behavior::Constant(value.clone()),
+        ValueExpr::Param(index) => Behavior::Varying(
+            params
+                .get(*index)
+                .cloned()
+                .unwrap_or_else(|| format!("param {index}")),
+        ),
+        ValueExpr::Arith(arith) => arith_behavior(arith, inputs, params),
+        ValueExpr::If(condition, then_branch, else_branch) => {
+            if eval(condition, inputs) {
+                value_behavior(then_branch, inputs, params)
+            } else {
+                value_behavior(else_branch, inputs, params)
+            }
+        }
+    }
+}
+
+fn arith_behavior(arith: &Arith, inputs: &[Value], params: &[String]) -> Behavior {
+    if arith_is_constant(arith) {
+        match crate::semantics::eval_arith(arith, inputs) {
+            Ok(value) => Behavior::Constant(Value::Int(value)),
+            Err(reason) => Behavior::Varying(reason),
+        }
+    } else {
+        Behavior::Varying(render_arith(arith, params))
+    }
+}
+
+fn judge(
+    signature: &Signature,
+    model: &Model,
+    tests: &[TestCase],
+    gate: SuiteGate,
+    bool_return: bool,
+) -> Diagnosis {
+    let decomposition = Decomposition {
+        complete: true,
+        cell_count: Some(model.cells.len()),
+        notes: Vec::new(),
+    };
+    let located = match locate_tests(model, tests) {
+        Ok(located) => located,
+        Err(detail) => {
+            let check = RawCheck::unknown(ReasonTag::Undetermined, detail);
+            return branched(bool_return, decomposition, check.clone(), check);
+        }
+    };
+    if let SuiteGate::Unreadable { reason } = gate {
+        let check = RawCheck::unknown(ReasonTag::Undetermined, reason);
+        return branched(bool_return, decomposition, check.clone(), check);
+    }
+    if matches!(gate, SuiteGate::Inconsistent) {
+        let check = RawCheck::unknown(
+            ReasonTag::Undetermined,
+            "the tests are inconsistent, so the anchored checks are not meaningful",
+        );
+        return branched(bool_return, decomposition, check.clone(), check);
+    }
+    let witnessed = witnessed_flags(model, &located);
+    let feasibility = feasibility_check(model, &located, bool_return);
+    let feasibility_violated = feasibility.status == DiagnosticStatus::Violated;
+    if bool_return {
+        let type_determination = type_check(signature, model, &witnessed, feasibility_violated);
+        let coordinate_determination =
+            coordinate_check(signature, model, &located, feasibility_violated);
+        Diagnosis {
+            decomposition,
+            feasibility,
+            type_determination: Some(type_determination),
+            coordinate_determination: Some(coordinate_determination),
+            partition_determination: None,
+        }
+    } else {
+        let partition =
+            partition_check(signature, model, &located, &witnessed, feasibility_violated);
+        Diagnosis {
+            decomposition,
+            feasibility,
+            type_determination: None,
+            coordinate_determination: None,
+            partition_determination: Some(partition),
+        }
+    }
+}
+
+fn locate_tests<'a>(
+    model: &Model,
+    tests: &'a [TestCase],
+) -> Result<Vec<(usize, &'a TestCase)>, String> {
+    let mut located = Vec::new();
+    for test in tests {
+        match locate(model, &test.inputs) {
+            Some(index) => located.push((index, test)),
+            None => {
+                return Err("a test input did not fall in any cell of the decomposition".to_owned());
+            }
+        }
+    }
+    Ok(located)
+}
+
+fn locate(model: &Model, inputs: &[Value]) -> Option<usize> {
+    model.cells.iter().position(|cell| {
+        cell.axis_index
+            .iter()
+            .enumerate()
+            .all(|(param, axis_index)| {
+                let Some(axis) = model.axes.get(param) else {
+                    return false;
+                };
+                let Some(axis_cell) = axis.cells.get(*axis_index) else {
+                    return false;
+                };
+                let Some(value) = inputs.get(param) else {
+                    return false;
+                };
+                axis_contains(axis, axis_cell, value)
+            })
+    })
+}
+
+fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
+    match &cell.kind {
+        AxisKind::Discrete => cell.representative == *value,
+        AxisKind::StringOther { excluded } => match value {
+            Value::Str(text) => excluded.iter().all(|literal| literal != text),
+            _ => false,
+        },
+        AxisKind::Integer {
+            interval,
+            rem_vector,
+            ..
+        } => {
+            let Value::Int(number) = value else {
+                return false;
+            };
+            let Some(span) = axis.span else {
+                return false;
+            };
+            if !interval_contains(*interval, *number, span) {
+                return false;
+            }
+            match rem_vector {
+                None => true,
+                Some(vector) => {
+                    let actual: Vec<bool> = axis
+                        .rem_atoms
+                        .iter()
+                        .map(|atom| holds(*number, atom))
+                        .collect();
+                    actual == *vector
+                }
+            }
+        }
+    }
+}
+
+fn interval_contains(interval: Interval, value: i64, span: crate::ir::IntSpan) -> bool {
+    let value = i128::from(value);
+    let min = i128::from(span.min);
+    let max = i128::from(span.max);
+    if value < min || value > max {
+        return false;
+    }
+    if let Some(lo) = interval.lo
+        && value < lo
+    {
+        return false;
+    }
+    if let Some(hi) = interval.hi
+        && value > hi
+    {
+        return false;
+    }
+    true
+}
+
+fn witnessed_flags(model: &Model, located: &[(usize, &TestCase)]) -> Vec<bool> {
+    let mut witnessed = vec![false; model.cells.len()];
+    for (index, _) in located {
+        if let Some(slot) = witnessed.get_mut(*index) {
+            *slot = true;
+        }
+    }
+    witnessed
+}
+
+struct Allowance {
+    required: BTreeSet<Value>,
+    excluded: BTreeSet<Value>,
+    conflict: bool,
+}
+
+impl Allowance {
+    fn new() -> Self {
+        Self {
+            required: BTreeSet::new(),
+            excluded: BTreeSet::new(),
+            conflict: false,
+        }
+    }
+
+    fn observe(&mut self, test: &TestCase, bool_domain: bool) {
+        if test.negative && bool_domain {
+            let Value::Bool(excluded) = &test.expected else {
+                self.conflict = true;
+                return;
+            };
+            self.require(Value::Bool(!excluded));
+            return;
+        }
+        if test.negative {
+            if self.required.contains(&test.expected) {
+                self.conflict = true;
+            }
+            self.excluded.insert(test.expected.clone());
+            return;
+        }
+        self.require(test.expected.clone());
+    }
+
+    fn require(&mut self, value: Value) {
+        if self.excluded.contains(&value) {
+            self.conflict = true;
+        }
+        self.required.insert(value);
+        if self.required.len() > 1 {
+            self.conflict = true;
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = self.required.iter().map(Value::render).collect();
+        for value in &self.excluded {
+            parts.push(format!("not {}", value.render()));
+        }
+        parts.join(" and ")
+    }
+}
+
+fn feasibility_check(model: &Model, located: &[(usize, &TestCase)], bool_return: bool) -> RawCheck {
+    let mut lines = Vec::new();
+    for (index, cell) in model.cells.iter().enumerate() {
+        if !matches!(cell.behavior, Behavior::Constant(_)) {
+            continue;
+        }
+        let mut allowance = Allowance::new();
+        for (at, test) in located {
+            if *at == index {
+                allowance.observe(test, bool_return);
+            }
+        }
+        if allowance.conflict {
+            lines.push(format!(
+                "Tests in cell {} require incompatible values ({}). The cause may be the tests, or an intent finer than this decomposition.",
+                cell.label,
+                allowance.describe()
+            ));
+        }
+    }
+    if lines.is_empty() {
+        RawCheck::satisfied(lines)
+    } else {
+        RawCheck::violated(lines)
+    }
+}
+
+fn type_check(
+    signature: &Signature,
+    model: &Model,
+    witnessed: &[bool],
+    feasibility_violated: bool,
+) -> RawCheck {
+    if feasibility_violated {
+        return RawCheck::unknown(
+            ReasonTag::Undetermined,
+            "anchored feasibility failed, so no single labeling of the cells is fixed",
+        );
+    }
+    let mut lines = Vec::new();
+    for (cell, seen) in model.cells.iter().zip(witnessed) {
+        if *seen {
+            continue;
+        }
+        lines.push(format!("Unwitnessed cell: {}", cell.label));
+        lines.push(format!(
+            "Suggested input: {}",
+            call_text(signature.name(), &cell.representative)
+        ));
+    }
+    if lines.is_empty() {
+        RawCheck::satisfied(lines)
+    } else {
+        RawCheck::violated(lines)
+    }
+}
+
+struct Boundary {
+    parameter: usize,
+    pivot: i64,
+    lo: i128,
+    hi: i128,
+    template: Vec<Value>,
+}
+
+fn coordinate_check(
+    signature: &Signature,
+    model: &Model,
+    located: &[(usize, &TestCase)],
+    feasibility_violated: bool,
+) -> RawCheck {
+    let boundaries = boundaries(model, located);
+    if feasibility_violated && boundaries.is_empty() {
+        return RawCheck::unknown(
+            ReasonTag::Undetermined,
+            "anchored feasibility failed, and no clean boundary has undetermined points",
+        );
+    }
+    render_boundaries(signature, &boundaries)
+}
+
+fn partition_check(
+    signature: &Signature,
+    model: &Model,
+    located: &[(usize, &TestCase)],
+    witnessed: &[bool],
+    feasibility_violated: bool,
+) -> RawCheck {
+    let boundaries = boundaries(model, located);
+    let mut lines = Vec::new();
+    if !feasibility_violated {
+        for (cell, seen) in model.cells.iter().zip(witnessed) {
+            if *seen {
+                continue;
+            }
+            lines.push(format!("Unwitnessed cell: {}", cell.label));
+            lines.push(format!(
+                "Suggested input: {}",
+                call_text(signature.name(), &cell.representative)
+            ));
+        }
+    }
+    let mut rendered = render_boundaries(signature, &boundaries);
+    lines.append(&mut rendered.lines);
+    lines.push(PARTITION_SCOPE.to_owned());
+    if feasibility_violated && boundaries.is_empty() {
+        let mut check = RawCheck::unknown(
+            ReasonTag::Undetermined,
+            "anchored feasibility failed, so the partition is not fixed",
+        );
+        check.lines = lines;
+        return check;
+    }
+    if lines
+        .iter()
+        .any(|line| line.starts_with("Unwitnessed") || line.starts_with("Boundary"))
+    {
+        RawCheck::violated(lines)
+    } else {
+        RawCheck::satisfied(lines)
+    }
+}
+
+fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck {
+    let mut lines = Vec::new();
+    for boundary in boundaries {
+        let name = signature
+            .params()
+            .get(boundary.parameter)
+            .map_or("_", String::as_str);
+        lines.push(format!(
+            "Boundary at {} on {name}: {}.",
+            boundary.pivot,
+            point_phrase(boundary.lo, boundary.hi)
+        ));
+        let suggestions = suggest_ages(boundary.lo, boundary.hi, i128::from(boundary.pivot));
+        let rendered = suggestions
+            .iter()
+            .map(|age| {
+                let mut inputs = boundary.template.clone();
+                if let Some(Value::Int(slot)) = inputs.get_mut(boundary.parameter) {
+                    *slot = *age;
+                }
+                call_text(signature.name(), &inputs)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if rendered.is_empty() {
+            continue;
+        }
+        let label = if suggestions.len() == 1 {
+            "Suggested input:"
+        } else {
+            "Suggested inputs:"
+        };
+        lines.push(format!("{label} {rendered}"));
+    }
+    if boundaries.is_empty() {
+        RawCheck::satisfied(lines)
+    } else {
+        RawCheck::violated(lines)
+    }
+}
+
+fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
+    let mut found = Vec::new();
+    for (param, axis) in model.axes.iter().enumerate() {
+        let max_order = axis
+            .cells
+            .iter()
+            .filter_map(|cell| match &cell.kind {
+                AxisKind::Integer { order_index, .. } => Some(*order_index),
+                _ => None,
+            })
+            .max();
+        let Some(max_order) = max_order else {
+            continue;
+        };
+        let mut left_index = 0_usize;
+        while left_index < max_order {
+            if let Some(boundary) = one_boundary(param, left_index, model, located) {
+                found.push(boundary);
+            }
+            left_index = left_index.saturating_add(1);
+        }
+    }
+    found
+}
+
+fn one_boundary(
+    param: usize,
+    order_index: usize,
+    model: &Model,
+    located: &[(usize, &TestCase)],
+) -> Option<Boundary> {
+    let mut acc: Option<(i128, i128)> = None;
+    let mut pivot = None;
+    let mut template = None;
+    let mut saw = false;
+    for (left_at, left) in model.cells.iter().enumerate() {
+        for (right_at, right) in model.cells.iter().enumerate() {
+            if !adjacent(model, left, right, param, order_index) {
+                continue;
+            }
+            if left.behavior == right.behavior {
+                continue;
+            }
+            if !cell_is_clean(left_at, &left.behavior, located)
+                || !cell_is_clean(right_at, &right.behavior, located)
+            {
+                continue;
+            }
+            let Some(last_left) = extreme(located, left_at, param, true) else {
+                continue;
+            };
+            let Some(first_right) = extreme(located, right_at, param, false) else {
+                continue;
+            };
+            let Some(lo) = i128::from(last_left).checked_add(1) else {
+                continue;
+            };
+            let Some(hi) = i128::from(first_right).checked_sub(1) else {
+                continue;
+            };
+            saw = true;
+            // This slice's tests already sit on adjacent points, so the
+            // shared cut cannot move.
+            if lo > hi {
+                return None;
+            }
+            acc = Some(match acc {
+                None => (lo, hi),
+                Some((acc_lo, acc_hi)) => (acc_lo.max(lo), acc_hi.min(hi)),
+            });
+            if pivot.is_none() {
+                pivot = right_bound(model, right, param);
+                template = Some(right.representative.clone());
+            }
+        }
+    }
+    if !saw {
+        return None;
+    }
+    let (lo, hi) = acc?;
+    if lo > hi {
+        return None;
+    }
+    let pivot = pivot?;
+    Some(Boundary {
+        parameter: param,
+        pivot,
+        lo,
+        hi,
+        template: template?,
+    })
+}
+
+fn cell_is_clean(index: usize, behavior: &Behavior, located: &[(usize, &TestCase)]) -> bool {
+    let bool_domain = matches!(behavior, Behavior::Constant(Value::Bool(_)));
+    let mut allowance = Allowance::new();
+    let mut saw = false;
+    for (at, test) in located {
+        if *at != index {
+            continue;
+        }
+        saw = true;
+        allowance.observe(test, bool_domain);
+    }
+    saw && !allowance.conflict
+}
+
+fn adjacent(
+    model: &Model,
+    left: &ProductCell,
+    right: &ProductCell,
+    param: usize,
+    order_index: usize,
+) -> bool {
+    for (index, axis) in model.axes.iter().enumerate() {
+        let Some(left_index) = left.axis_index.get(index) else {
+            return false;
+        };
+        let Some(right_index) = right.axis_index.get(index) else {
+            return false;
+        };
+        if index != param {
+            if left_index != right_index {
+                return false;
+            }
+            continue;
+        }
+        let Some(left_order) = order_of(axis, *left_index) else {
+            return false;
+        };
+        let Some(right_order) = order_of(axis, *right_index) else {
+            return false;
+        };
+        if left_order != order_index || right_order != order_index.saturating_add(1) {
+            return false;
+        }
+        if rem_of(axis, *left_index) != rem_of(axis, *right_index) {
+            return false;
+        }
+    }
+    true
+}
+
+fn order_of(axis: &Axis, index: usize) -> Option<usize> {
+    match axis.cells.get(index).map(|cell| &cell.kind) {
+        Some(AxisKind::Integer { order_index, .. }) => Some(*order_index),
+        _ => None,
+    }
+}
+
+fn rem_of(axis: &Axis, index: usize) -> Option<Vec<bool>> {
+    match axis.cells.get(index).map(|cell| &cell.kind) {
+        Some(AxisKind::Integer { rem_vector, .. }) => rem_vector.clone(),
+        _ => None,
+    }
+}
+
+fn right_bound(model: &Model, cell: &ProductCell, param: usize) -> Option<i64> {
+    let axis = model.axes.get(param)?;
+    let index = cell.axis_index.get(param)?;
+    let axis_cell = axis.cells.get(*index)?;
+    let AxisKind::Integer { interval, .. } = &axis_cell.kind else {
+        return None;
+    };
+    let lo = interval.lo?;
+    i64::try_from(lo).ok()
+}
+
+fn extreme(
+    located: &[(usize, &TestCase)],
+    cell: usize,
+    param: usize,
+    maximum: bool,
+) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    for (index, test) in located {
+        if *index != cell {
+            continue;
+        }
+        let Value::Int(value) = test.inputs.get(param)? else {
+            continue;
+        };
+        best = Some(match best {
+            None => *value,
+            Some(previous) if maximum => previous.max(*value),
+            Some(previous) => previous.min(*value),
+        });
+    }
+    best
+}
+
+fn point_phrase(lo: i128, hi: i128) -> String {
+    let count = inclusive_count(lo, hi);
+    if count > 8 {
+        return format!("{count} undetermined points");
+    }
+    let mut values = Vec::new();
+    let mut cursor = lo;
+    loop {
+        if let Ok(value) = i64::try_from(cursor) {
+            values.push(value.to_string());
+        }
+        if cursor == hi {
+            break;
+        }
+        let Some(next) = cursor.checked_add(1) else {
+            break;
+        };
+        cursor = next;
+    }
+    let noun = if count == 1 { "point" } else { "points" };
+    format!("{count} undetermined {noun} {{{}}}", values.join(", "))
+}
+
+fn inclusive_count(lo: i128, hi: i128) -> u128 {
+    if hi < lo {
+        return 0;
+    }
+    let Some(diff) = hi.checked_sub(lo) else {
+        return u128::MAX;
+    };
+    u128::try_from(diff.saturating_add(1)).unwrap_or(u128::MAX)
+}
+
+fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i64> {
+    let mut ages = Vec::new();
+    let mut distance = 0_i128;
+    loop {
+        if ages.len() == 5 {
+            break;
+        }
+        let mut candidates = Vec::new();
+        if distance == 0 {
+            candidates.push(pivot);
+        } else {
+            if let Some(left) = pivot.checked_sub(distance) {
+                candidates.push(left);
+            }
+            if let Some(right) = pivot.checked_add(distance) {
+                candidates.push(right);
+            }
+        }
+        for candidate in candidates {
+            if (lo..=hi).contains(&candidate)
+                && let Ok(age) = i64::try_from(candidate)
+                && !ages.contains(&age)
+            {
+                ages.push(age);
+            }
+            if ages.len() == 5 {
+                return ages;
+            }
+        }
+        let span = hi.saturating_sub(lo);
+        if distance > span {
+            break;
+        }
+        let Some(next) = distance.checked_add(1) else {
+            break;
+        };
+        distance = next;
+    }
+    ages
+}
+
+fn call_text(name: &str, inputs: &[Value]) -> String {
+    let rendered = inputs
+        .iter()
+        .map(Value::render)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{name}({rendered})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncating_divisibility_agrees_on_both_signs() {
+        for modulus in [4_i64, 100, 400] {
+            assert_eq!((-modulus).checked_rem(modulus), Some(0), "{modulus}");
+            assert_eq!(modulus.checked_rem(modulus), Some(0), "{modulus}");
+        }
+        assert_ne!((-1_i64).checked_rem(4), Some(1));
+    }
+
+    #[test]
+    fn teen_cuts_leave_thirteen_and_the_upper_pair() {
+        let flips = {
+            let mut flips = cmp_flips(CmpOp::Ge, 13);
+            flips.extend(cmp_flips(CmpOp::Le, 19));
+            flips.sort_unstable();
+            flips.dedup();
+            flips
+        };
+        let intervals = intervals_from_flips(&flips);
+        assert_eq!(intervals.len(), 3);
+        assert_eq!(intervals[1].lo, Some(13));
+        assert_eq!(intervals[1].hi, Some(19));
+        assert_eq!(intervals[2].lo, Some(20));
+    }
+}

@@ -1,29 +1,47 @@
 # contract-lens
 
-contract-lens diagnoses tests for a small Rust function using its signature
-and a bounded class of candidate expressions. Parameters may be `bool`,
-`Option<bool>`, an enum declared in the same file, or an integer type whose
-domain is stated by a precondition guard in the function body or inferred
-from the literals in play. The return type may be `bool`, `Option<bool>`, an enum declared in the same file, or an integer type. The absence of a specification
-is intentional. Tests are the only statement of intended behavior, and the
-tool measures what those tests require and distinguish. The implementation
-body is evaluated separately against the tests.
+contract-lens diagnoses tests for a small Rust function from the cell
+decomposition its implementation already draws. Parameters may be `bool`,
+`Option<bool>`, an enum declared in the same file, an integer type, or
+`&str`. The return type may be `bool`, `Option<bool>`, an enum declared in
+the same file, or an integer type. The absence of a specification is
+intentional. Tests are the only statement of intended behavior. The
+implementation supplies the predicates that cut the input space into cells,
+and the tool asks what those tests fix about that decomposition.
 
-## The three checks
+Refinements and coarsenings of the decomposition are outside the family.
+There is no separate specification to establish whether the behavior matches
+the author's intent. The human supplies that intent one test at a time.
+
+## The checks
 
 | Check | Question | Evidence |
 | --- | --- | --- |
-| A. Test Soundness | Are the tests consistent, and can an expression in `C_k` pass them all? | Conflicting expectations for the same input make the suite **Inconsistent**. Identical cases count once. At least one passing candidate makes it **Satisfied**. If a complete search finds none, it is **Violated** at the stated bound. |
-| B. Test Sufficiency | Do all passing candidates in `C_k` determine one behavior over the input domain? | A complete search with one passing behavior is **Satisfied** and reports its smallest representative. Two passing behaviors make this check **Violated** and supply two witnesses and the first input where they disagree. You decide the expected output for that input. |
-| C. Implementation–Test Conformance | Does the supplied implementation pass its own tests? | **Satisfied** if every case passes. A **Violated** report shows the first failure in file order. An unsupported body makes only this check **Unsupported**. |
+| A1. Test Consistency | Do the tests contradict each other, or assert behavior outside the precondition domain? | Conflicting expectations for the same input make the suite **Inconsistent**. Identical cases count once. A test outside the domain is a violation and is excluded from the later checks. |
+| A2. Anchored feasibility | Do the tests contradict a cell whose behavior the decomposition already fixes? | Boolean cells, and valued cells whose leaf is a constant, must agree on one value. A conflict is **Violated** and names the cell. The cause may be the tests or an intent finer than this decomposition. |
+| B1. Type determination | For a Boolean return, do the tests witness every cell? | An unwitnessed cell, or another labeling of the cells that still passes every test, is **Violated**. Suggestions are inputs only. |
+| B2. Coordinate determination | For a Boolean return, is each cut pinned by the tests in the two adjacent cells? | Undetermined points in the open interval between those tests are **Violated**. The report counts them and suggests a few inputs nearest the boundary. |
+| Partition determination | For any other return, which shape sits on which cell, and are the cuts pinned? | The same questions as B1 and B2, with their own verdict. The value a non-constant shape takes at an untested point is outside this check, even when the verdict is **Satisfied**. |
+| C. Implementation–Test Conformance | Does the implementation pass its own tests? | **Satisfied** if every in-domain case passes. A **Violated** report shows the first failure in file order. A body the evaluator cannot run makes only this check **Unsupported**. |
 
-A capped search leaves candidate checks **Unknown** when the visited
-candidates do not settle the result. One passing table proves soundness and two
-prove insufficiency even when the search is truncated. Sufficiency is
-**Unknown** when no candidate passes. A signature the frontend cannot
-lower, or a source that does not parse at all, produces an **Unsupported**
-report for the run. Individual tests the frontend cannot read are
-reported as skipped, with a reason; the checks run on the readable ones.
+B1 and B2 are printed for a Boolean return. Partition determination is
+printed instead for any other return. They do not share a verdict.
+
+**Unknown** is a third verdict. It carries a reason tag, in the text and in
+JSON (`reason_tag`): `抽出の限界` (`extraction_limit`) when a predicate
+could not be read, and `読めたが未決定` (`undetermined`) when the
+decomposition was read but the tests do not settle the check. A check that
+was skipped because an earlier check failed is **Unknown**, not
+**Satisfied**. The summary lists every check that reached a verdict under
+Verified, and every Unknown or Unsupported check under Not verified.
+
+A signature the frontend cannot lower, or a source that does not parse,
+produces an **Unsupported** report for the run. Individual tests the
+frontend cannot read are reported as skipped, with a reason; the checks run
+on the readable ones. A suite that mentions the target but yields no
+readable test stays **Unknown** on A2 and B, rather than taking the verdict
+a genuinely empty suite would earn. A genuinely empty suite leaves every
+cell unwitnessed, so B1 (or partition determination) is **Violated**.
 
 ## Usage
 
@@ -31,44 +49,46 @@ reported as skipped, with a reason; the checks run on the readable ones.
 cargo run -- analyze \
   --implementation examples/eligible/implementation.rs \
   --tests examples/eligible/tests.rs \
-  --function eligible --max-nodes 7
+  --function eligible
 ```
 
-The eligible tests are sound and the implementation passes them. They leave
-`eligible(true, false)` open because `is_adult` and
-`is_adult && has_consent` both pass the existing suite and disagree there.
+The implementation is `is_adult`, so the four Boolean pairs are the cells.
+The tests witness `(true, true)` and `(false, true)`. The other two cells
+are unwitnessed, so type determination is **Violated** and the report
+suggests `eligible(false, false)` and `eligible(true, false)`. It does not
+suggest an expected value. Coordinate determination is **Satisfied**: a
+Boolean axis has no cut to slide. Conformance is **Satisfied**.
 
 ```sh
 cargo run -- analyze \
   --implementation examples/xor/implementation.rs \
   --tests examples/xor/tests.rs \
-  --function xor --max-nodes 5 --format json
+  --function xor --max-nodes 5
 ```
 
-The XOR implementation passes all four cases. No candidate of at most five nodes
-passes them, so soundness is **Violated** and sufficiency is **Unknown**.
+The four XOR tests witness every cell and match the implementation, so the
+anchored checks are **Satisfied**. `--max-nodes` does not change that
+verdict.
 
 ```sh
 cargo run -- analyze \
   --implementation examples/option/implementation.rs \
   --tests examples/option/tests.rs \
-  --function is_ready --max-nodes 7
+  --function is_ready
 ```
 
-The `is_ready` example takes an `Option<bool>` parameter. Its three tests
-cover the whole domain, so sufficiency is **Satisfied** with the
-representative `(x == Some(true))`.
+`is_ready` takes `Option<bool>`. Its three tests witness every variant, so
+type determination is **Satisfied**.
 
 ```sh
 cargo run -- analyze \
   --implementation examples/enum/implementation.rs \
   --tests examples/enum/tests.rs \
-  --function is_red --max-nodes 7
+  --function is_red
 ```
 
-The `is_red` example takes a `Color` enum declared in the implementation
-file. Its three tests cover the whole domain, so sufficiency is
-**Satisfied** with the representative `(c == Color::Red)`.
+`is_red` takes a `Color` enum declared in the implementation file. Its
+three tests witness every variant, so type determination is **Satisfied**.
 
 ```sh
 cargo run -- analyze \
@@ -77,24 +97,40 @@ cargo run -- analyze \
   --function is_zero
 ```
 
-The `is_zero` example takes an `i32` parameter whose domain is stated by a
-precondition guard in its body, `assert!((0..=3).contains(&n))`. Its four
-tests cover that domain, so sufficiency is **Satisfied** with the
-representative `(n == 0)`. A test naming a value outside the domain is
-reported as a soundness violation rather than being silently dropped, and
-the remaining checks proceed on the in-domain tests.
+`is_zero` takes an `i32` whose domain is the precondition
+`assert!((0..=3).contains(&n))`. The body `n == 0` splits that domain into
+`{0}` and `1..=3`. The four tests witness both cells and pin the cut, so
+type and coordinate determination are **Satisfied**. A test naming a value
+outside the domain is a consistency violation, and the remaining checks
+proceed on the in-domain tests.
 
-`--max-nodes` defaults to 7. `--max-candidates` defaults to 100,000 and caps
-the number of expressions visited before truth-table deduplication.
+### Class sufficiency (opt-in)
 
-### Executing the implementation (opt-in)
+`--class-sufficiency` adds a separate section, クラス十分性. The heading
+states that the section does not change check B (`B の合否は変えない`).
+The section repeats the older question: whether some expression of at most
+`--max-nodes` nodes (default 7) realises the tests, and whether every such
+expression agrees on the sampled input rows. `--max-candidates` (default
+100,000) caps that enumeration only. Truncation is reported in the section
+and does not mark the default verdict as truncated.
 
-Static conformance only reaches bodies in the supported grammar. With
-`--execute`, the real function is also run in a generated harness and the
-measured outputs are reported as an additional section: agreement with the
-readable tests on their inputs, and — when the sufficiency check pinned a
-unique candidate — agreement with that candidate. Nothing is executed
-unless the flag is given, and the static checks are unchanged either way.
+```sh
+cargo run -- analyze \
+  --implementation examples/xor/implementation.rs \
+  --tests examples/xor/tests.rs \
+  --function xor --max-nodes 5 --class-sufficiency
+```
+
+At five nodes no candidate realises XOR, so the section's realisability is
+**Violated** and its sufficiency is **Unknown**. The anchored checks above
+it stay **Satisfied**.
+
+### Development trace (opt-in)
+
+`--execute` runs the real function in a generated harness and appends a
+development trace (開発用トレース). The trace is not part of the verdict:
+it is omitted from Verified and Not verified, and it does not change the
+checks. Nothing is executed unless the flag is given.
 
 ```sh
 cargo run -- analyze \
@@ -112,87 +148,77 @@ Each point runs in its own process under `--execute-timeout-ms` (default
 5000): a panic or a timeout is recorded as a failure row for that point,
 never as a crash of the tool. `--execute-sample-stated` additionally runs
 untested points of stated domains and reports their outputs as concrete
-samples; inferred domains are never sampled, because their rows are
-interval representatives rather than points the code stated.
+samples. Inferred domains are not sampled.
 
 ## Output
 
-`--format text` is the default. `--format json` emits the three checks with
-their statuses, reasons and evidence, plus target and exploration metadata.
-Text output supports `--color auto|always|never`. In `auto` mode, ANSI styling
-is used for terminals when `NO_COLOR` is absent. `always` forces styling for
-text, and JSON is always plain.
+`--format text` is the default. `--format json` emits the checks with their
+statuses, reasons, reason tags, and evidence, plus the decomposition and
+the target metadata. Text output supports `--color auto|always|never`. In
+`auto` mode, ANSI styling is used for terminals when `NO_COLOR` is absent.
+`always` forces styling for text, and JSON is always plain.
 
-## Guarantee scope and limitations
+## What the decomposition contains
 
-`C_k` consists of expressions of at most `k` nodes over the named parameters,
-Boolean literals, `!`, `&&` and `||`. Parentheses group expressions. For a
-non-Boolean parameter, candidates may also use point predicates
-`param == literal` (such as `param == None`, `param == Some(bool)`, or
-`param == Color::Red`); a predicate counts as three nodes (parameter,
-literal, and the equality itself). Signatures whose parameters are all
-`bool` use exactly the original candidate class.
+Each parameter is an axis, and a cell is one choice from every axis.
 
-The frontend accepts plain functions with one to four named parameters of
+- `bool`, `Option<bool>`, and an enum contribute one cell per value, even
+  when the body never mentions the parameter.
+- An integer axis is split at the flip points of the body's ordering and
+  equality comparisons. Open ends of the type range stay open (`age < 18`);
+  a stated precondition closes them.
+- A remainder predicate (`%` or `rem_euclid`) groups residues by the
+  pattern of remainders. The period is the least common multiple of the
+  moduli. Ordering and remainder on the same parameter keep a cell only
+  when some integer in the interval has that residue.
+- `&str` contributes one point cell per string the body compares against,
+  plus an "other" cell. Only equality with a literal is read.
+
+A product above 4096 cells, or a remainder period above 1,000,000, is
+**Unknown** with the tag `読めたが未決定`. The report does not substitute
+a coarser decomposition. A body that branches on a comparison between two
+parameters, a call, a loop, `let`, or `match` is **Unknown** with the tag
+`抽出の限界`.
+
+## Grammar and limits
+
+The frontend accepts a plain function with one to four named parameters of
 type `bool`, `Option<bool>`, an enum declared in the implementation file,
-or an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), and a return type
-of `bool`, `Option<bool>`, a declared enum, or an integer type, with at
-most 64 input assignments in total. An enum declaration must
-be plain: no attributes, visibility, generics, or discriminants, and one
-to eight unit variants. An integer parameter's domain is read from the
-function's own precondition: the `assert!` and `debug_assert!` statements
-at the head of the body, whose conditions may bound parameters with
-comparisons and range containment joined by `&&`. The domain is the set of
-inputs satisfying the precondition, intersected with each type's own
-range. A guard whose shape the frontend cannot read makes the run
-**Unsupported** with the reason stated. An integer parameter no guard
-bounds gets an inferred domain instead: the point set of literals the
-tests and the body compare against the parameter, plus one
-representative value standing for every value equal to no literal.
-Within the candidate grammar those other values are indistinguishable
-from the representative, so the set is complete for soundness and
-sufficiency, but the report marks the domain as inferred and scopes
-its guarantees to the point set rather than to a span the code never
-stated. Stating the domain with a guard remains available whenever
-the stronger, span-wide guarantee is wanted. A guard that bounds an
-integer parameter on one side only composes with inference: the
-bound stays as a precondition condition filtering the domain rows,
-and the parameter takes an inferred point set.
+an integer type (`i8`–`i64`, `isize`, `u8`–`u32`), or `&str`, and a return
+type of `bool`, `Option<bool>`, a declared enum, or an integer type. An
+enum declaration may carry attributes. It may not have visibility,
+generics, discriminants, or a payload, and it has one to eight unit
+variants. `&str` is not a return type.
 
-For a non-`bool` return type the candidate class changes shape:
-candidates are constants and parameters of the return type, combined
-by `if` expressions whose conditions use the Boolean candidate
-grammar, and behaviors are compared as output columns rather than
-truth tables. `Option<bool>` and enum returns draw their constants
-from the type itself. An integer return has no stated domain, so its
-candidates draw constants from the values appearing in the tests and
-the body; the report's guarantee scope says so, and a behavior whose
-outputs use a value appearing nowhere is outside the class. The
-implementation body for such a function is a literal, a parameter of
-the return type, or an `if` / `else if` / `else` chain over those;
-a `match` body leaves conformance Unsupported while soundness and
-sufficiency still run.
-Conformance evaluates a single tail expression in that grammar, plus `==`
-and `!=` between a non-Boolean parameter and a literal of its domain.
+An integer parameter's domain is read from the `assert!` and
+`debug_assert!` statements at the head of the body. Their conditions may
+bound parameters with comparisons and range containment joined by `&&`.
+The domain is the set of inputs satisfying the precondition, intersected
+with each type's range. A guard whose shape the frontend cannot read makes
+the run **Unsupported**.
+
+A Boolean body may use literals, parameters, `!`, `&&`, `||`, parentheses,
+ordering comparisons, equality, remainder predicates, and `if` / `else`.
+A non-Boolean body is a literal, a parameter, an arithmetic expression
+(`+`, `-`, `*`, `/`, `%`, unary `-`), or an `if` / `else if` / `else`
+chain over those. Conformance evaluates arithmetic at the test points.
+Loops, recursion, calls, `let`, and `match` stay unsupported.
+
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,
-`Enum::Variant`, integer literals) and literal expected values. The
-reader accepts `assert_eq!` and `assert_ne!` with the target call on
-either side, `assert!` around a (possibly negated) call, and trailing
-message arguments; a negative case excludes its value instead of
-requiring it, so it eliminates candidates and can contradict a positive
-case for the same value. Calls through a `use ... as ...` alias count
-as calls to the target, and a helper function whose body is a single
-such assertion is inlined once at its call sites. Tests are read from
-the `--tests` file and from `#[cfg(test)]` modules in the
-implementation file, combined. A test that mentions the target in any
-other shape — a variable or table entry instead of a literal, a macro
-generating the test, a `#[should_panic]` or property-style test — is
-not read; the report counts it as skipped with its reason, and when no
-test could be read at all, soundness and sufficiency say so instead of
-reporting the verdicts a genuinely empty suite would earn. The tool
-interprets those expressions directly from source.
+`Enum::Variant`, integer literals, string literals) and literal expected
+values. The reader accepts `assert_eq!` and `assert_ne!` with the target
+call on either side, `assert!` around a (possibly negated) call, and
+trailing message arguments. A negative case excludes its value instead of
+requiring it. Calls through a `use ... as ...` alias count as calls to the
+target, and a helper function whose body is a single such assertion is
+inlined once at its call sites. Tests are read from the `--tests` file and
+from `#[cfg(test)]` modules in the implementation file, combined. A test
+that mentions the target in any other shape is skipped with its reason.
 
-Soundness and sufficiency are relative to `C_k`. A function outside `C_k` may
-realise a consistent suite. A unique passing behavior within `C_k` says
-nothing about whether it captures the author's intent. The human supplies
-that intent one test at a time.
+The class-sufficiency section, when requested, still enumerates `C_k`:
+expressions of at most `k` nodes over the named parameters, Boolean
+literals, `!`, `&&`, and `||`, plus `param == literal` for a non-Boolean
+parameter. Its guarantees are relative to that class and to the sampled
+rows, not to the cells. An "Inferred domains" line in the header names
+those sampled rows. The anchored cells cover the intervals between the
+body's own cuts, over the type range or the stated precondition.

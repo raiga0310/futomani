@@ -1,12 +1,10 @@
 Target: f
 Signature: unavailable
-Requested candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
-Maximum nodes: 7
-Arity and input domain: unavailable
-Exploration: skipped (candidate cap: 100000)
+Decomposition: extraction incomplete
+Guarantee scope: the implementation's cell decomposition
 
-Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool, Option<bool>, declared enum, or integer parameter
+Unsupported: tests/fixtures/unsupported-file/implementation.rs: Unsupported: expected an unannotated bool, Option<bool>, &str, declared enum, or integer parameter
 
 Verified: none
-Not verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
-Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Not verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination, Implementation–Test Conformance
+Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

@@ -7,31 +7,37 @@
       "contradictions": []
     }
   },
-  "realisability": {
+  "anchored_feasibility": {
     "status": "Satisfied",
     "reason": null,
-    "evidence": null
+    "evidence": {
+      "lines": []
+    }
   },
-  "sufficiency": {
+  "type_determination": {
     "status": "Violated",
     "reason": null,
     "evidence": {
-      "ambiguous": {
-        "witnesses": [
-          "true",
-          "a"
-        ],
-        "inputs": [
-          false,
-          false
-        ],
-        "outputs": [
-          true,
-          false
-        ],
-        "expected_value_guidance": "You decide the expected value because there is no specification."
-      }
+      "lines": [
+        "Unwitnessed cell: a = false, b = false",
+        "Suggested input: both(false, false)",
+        "Unwitnessed cell: a = false, b = true",
+        "Suggested input: both(false, true)",
+        "Unwitnessed cell: a = true, b = false",
+        "Suggested input: both(true, false)"
+      ]
     }
+  },
+  "coordinate_determination": {
+    "status": "Satisfied",
+    "reason": null,
+    "evidence": {
+      "lines": []
+    }
+  },
+  "decomposition": {
+    "complete": true,
+    "cell_count": 4
   },
   "implementation_conformance": {
     "status": "Satisfied",
@@ -52,15 +58,16 @@
     },
     "input_domain_size": 4,
     "max_candidates": 100000,
-    "generated_count": 22140,
+    "generated_count": 0,
     "truncated": false,
     "verified": [
       "Test Consistency",
-      "Test Realisability",
-      "Test Sufficiency",
+      "Anchored feasibility",
+      "Type determination",
+      "Coordinate determination",
       "Implementation–Test Conformance"
     ],
     "not_verified": [],
-    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+    "guarantee_scope": "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
   }
 }

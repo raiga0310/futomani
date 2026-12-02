@@ -1,6 +1,6 @@
 //! Evaluates the IR and enumerates input domains in a fixed order.
 
-use crate::ir::{Expr, Ty, Value, ValueExpr};
+use crate::ir::{Arith, ArithOp, Expr, RemKind, Ty, Value, ValueExpr};
 
 /// Evaluate an expression whose variable indices are valid for the supplied inputs.
 ///
@@ -45,9 +45,45 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
             };
             op.apply(*value, *expected)
         }
+        Expr::Rem {
+            param,
+            modulus,
+            residue,
+            kind,
+        } => {
+            let Some(value) = inputs.get(*param) else {
+                panic!(
+                    "variable index {param} must be below input count {}",
+                    inputs.len()
+                );
+            };
+            let Value::Int(value) = value else {
+                panic!("variable index {param} must hold an integer value");
+            };
+            remainder(*value, *modulus, *kind) == *residue
+        }
         Expr::Not(child) => !eval(child, inputs),
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
         Expr::Or(left, right) => eval(left, inputs) || eval(right, inputs),
+    }
+}
+
+/// The remainder `value` leaves with `modulus`.
+///
+/// # Panics
+///
+/// Panics if `modulus` is not positive. The frontend only builds
+/// remainder predicates with a positive modulus.
+fn remainder(value: i64, modulus: i64, kind: RemKind) -> i64 {
+    assert!(
+        modulus > 0,
+        "remainder modulus must be positive, got {modulus}"
+    );
+    match kind {
+        RemKind::Trunc => value.checked_rem(modulus).unwrap_or_else(|| {
+            panic!("remainder {value} % {modulus} must be defined for a positive modulus")
+        }),
+        RemKind::Euclid => value.rem_euclid(modulus),
     }
 }
 
@@ -115,8 +151,25 @@ pub fn behavior(expr: &Expr, rows: &[Vec<Value>]) -> Vec<bool> {
 /// non-Boolean value.
 #[must_use]
 pub fn eval_value(expr: &ValueExpr, inputs: &[Value]) -> Value {
+    try_eval_value(expr, inputs).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Evaluate a value expression, returning an error when arithmetic
+/// overflows or divides by zero.
+///
+/// # Errors
+///
+/// Returns an error when an arithmetic operation overflows or
+/// divides by zero. The message names the operation.
+///
+/// # Panics
+///
+/// Panics if an evaluated variable index is outside the supplied
+/// inputs, or if a Boolean condition uses a variable holding a
+/// non-Boolean value. Arithmetic failure is an error, not a panic.
+pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, String> {
     match expr {
-        ValueExpr::Const(value) => value.clone(),
+        ValueExpr::Const(value) => Ok(value.clone()),
         ValueExpr::Param(index) => {
             let Some(value) = inputs.get(*index) else {
                 panic!(
@@ -124,14 +177,62 @@ pub fn eval_value(expr: &ValueExpr, inputs: &[Value]) -> Value {
                     inputs.len()
                 );
             };
-            value.clone()
+            Ok(value.clone())
         }
         ValueExpr::If(condition, then_branch, else_branch) => {
             if eval(condition, inputs) {
-                eval_value(then_branch, inputs)
+                try_eval_value(then_branch, inputs)
             } else {
-                eval_value(else_branch, inputs)
+                try_eval_value(else_branch, inputs)
             }
+        }
+        ValueExpr::Arith(arith) => eval_arith(arith, inputs).map(Value::Int),
+    }
+}
+
+/// Evaluate integer arithmetic with checked operations.
+///
+/// # Errors
+///
+/// Returns an error when an operation overflows or divides by zero,
+/// or when a parameter index does not hold an integer.
+pub fn eval_arith(arith: &Arith, inputs: &[Value]) -> Result<i64, String> {
+    match arith {
+        Arith::Lit(value) => Ok(*value),
+        Arith::Param(index) => {
+            let Some(value) = inputs.get(*index) else {
+                return Err(format!(
+                    "variable index {index} must be below input count {}",
+                    inputs.len()
+                ));
+            };
+            let Value::Int(value) = value else {
+                return Err(format!("variable index {index} must hold an integer value"));
+            };
+            Ok(*value)
+        }
+        Arith::Neg(inner) => {
+            let value = eval_arith(inner, inputs)?;
+            value
+                .checked_neg()
+                .ok_or_else(|| format!("arithmetic overflow evaluating the negation of {value}"))
+        }
+        Arith::Bin(op, left, right) => {
+            let left = eval_arith(left, inputs)?;
+            let right = eval_arith(right, inputs)?;
+            let result = match op {
+                ArithOp::Add => left.checked_add(right),
+                ArithOp::Sub => left.checked_sub(right),
+                ArithOp::Mul => left.checked_mul(right),
+                ArithOp::Div => left.checked_div(right),
+                ArithOp::Rem => left.checked_rem(right),
+            };
+            result.ok_or_else(|| {
+                format!(
+                    "arithmetic overflow or division by zero evaluating {left} {} {right}",
+                    op.rust_source()
+                )
+            })
         }
     }
 }

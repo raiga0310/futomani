@@ -445,10 +445,11 @@ fn enum_declaration_restrictions_are_enforced() {
         "enum E { A, B, C, D, F, G, H, I, J } fn f(e: E) -> bool { true }",
         // An explicit discriminant.
         "enum E { A = 1, B } fn f(e: E) -> bool { true }",
-        // A derived attribute.
-        "#[derive(Debug)] enum E { A, B } fn f(e: E) -> bool { true }",
         // No variants at all.
         "enum E {} fn f(e: E) -> bool { true }",
+        // Visibility and generics stay rejected. Attributes do not.
+        "pub enum E { A } fn f(e: E) -> bool { true }",
+        "enum E<T> { A } fn f(e: E<bool>) -> bool { true }",
     ] {
         assert!(
             matches!(
@@ -458,6 +459,20 @@ fn enum_declaration_restrictions_are_enforced() {
             "source must be unsupported: {source}"
         );
     }
+}
+
+#[test]
+fn derived_enum_declarations_are_accepted() {
+    let implementation = parse_implementation(
+        "#[derive(Clone, Copy, PartialEq, Eq)]
+         enum Tier { Free, Pro, Premium }
+         fn discount_rate(age: i64, tier: Tier) -> i64 {
+             if tier == Tier::Premium { 20 } else { 0 }
+         }",
+        "discount_rate",
+    )
+    .expect("a derive on the enum must parse");
+    assert!(implementation.body.is_ok(), "{:?}", implementation.body);
 }
 
 #[test]
@@ -820,9 +835,15 @@ fn inferred_domain_merges_body_and_test_literals() {
     );
     assert_eq!(ambiguity.inputs, [Value::Int(11)]);
     assert_eq!(ambiguity.outputs, [Value::Bool(true), Value::Bool(false)]);
-    // The body itself uses ordering comparisons, which conformance
-    // cannot lower; inference still used their literals.
-    assert_eq!(result.implementation_conformance.status, Unsupported);
+    // Ordering comparisons now lower, so conformance evaluates the
+    // body. `age > 13` is false at 13, and that test expects true.
+    assert_eq!(result.implementation_conformance.status, Violated);
+    let failure = result
+        .implementation_conformance
+        .evidence
+        .as_ref()
+        .expect("the test at 13 disagrees with the body");
+    assert_eq!(failure.inputs, [Value::Int(13)]);
 }
 
 #[test]

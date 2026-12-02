@@ -8,8 +8,8 @@ use std::{
 use serde::Serialize;
 
 use crate::analyzer::{
-    Analysis, CHECK_NAMES, Check, GUARANTEE_SCOPE, GUARANTEE_SCOPE_INT, GUARANTEE_SCOPE_TYPED,
-    Grammar, Metadata, SufficiencyEvidence,
+    ANCHORED_CHECKS, ANCHORED_SCOPE, Analysis, Check, ClassSufficiency, Grammar, Metadata,
+    SufficiencyEvidence,
 };
 use crate::contract::{DiagnosticStatus, summarize_skipped};
 use crate::execute::{CandidateAgreement, ExecutionSection, PointOutcome, TestedPoint};
@@ -80,7 +80,7 @@ struct UnsupportedMetadata<'a> {
     generated_count: usize,
     truncated: Option<bool>,
     verified: [&'static str; 0],
-    not_verified: [&'static str; 4],
+    not_verified: [&'static str; 5],
     guarantee_scope: &'static str,
 }
 
@@ -136,14 +136,8 @@ impl<'a> UnsupportedReport<'a> {
                 generated_count: 0,
                 truncated: None,
                 verified: [],
-                not_verified: CHECK_NAMES,
-                guarantee_scope: if has_int {
-                    GUARANTEE_SCOPE_INT
-                } else if typed {
-                    GUARANTEE_SCOPE_TYPED
-                } else {
-                    GUARANTEE_SCOPE
-                },
+                not_verified: ANCHORED_CHECKS,
+                guarantee_scope: ANCHORED_SCOPE,
             },
         }
     }
@@ -164,7 +158,6 @@ impl<'a> UnsupportedReport<'a> {
     /// Returns the underlying write error if output fails.
     pub fn write_styled_text(&self, out: &mut impl Write, style: TextStyle) -> io::Result<()> {
         let meta = &self.metadata;
-        let class = &meta.candidate_class;
         writeln!(out, "{} {}", style.label("Target:"), meta.function_name)?;
         writeln!(
             out,
@@ -175,41 +168,14 @@ impl<'a> UnsupportedReport<'a> {
         writeln!(
             out,
             "{}",
-            style.metadata(
-                "Requested candidate class C_k:",
-                format_args!(" {}", class.grammar.describe())
-            )
+            style.metadata("Decomposition:", " extraction incomplete")
         )?;
         writeln!(
             out,
             "{}",
-            style.metadata("Maximum nodes:", format_args!(" {}", class.max_nodes))
-        )?;
-        if let (Some(arity), Some(size)) = (class.arity, meta.input_domain_size) {
-            let assignments = if class.grammar == Grammar::Boolean {
-                "Boolean assignments"
-            } else {
-                "domain assignments"
-            };
-            writeln!(
-                out,
-                "{}{}",
-                style.metadata("Arity:", format_args!(" {arity}; ")),
-                style.metadata("input domain:", format_args!(" all {size} {assignments}"))
-            )?;
-        } else {
-            writeln!(
-                out,
-                "{}",
-                style.metadata("Arity and input domain:", " unavailable")
-            )?;
-        }
-        writeln!(
-            out,
-            "{}",
             style.metadata(
-                "Exploration:",
-                format_args!(" skipped (candidate cap: {})", meta.max_candidates)
+                "Guarantee scope:",
+                " the implementation's cell decomposition"
             )
         )?;
         writeln!(out, "\n{}: {}", style.status(self.status), self.reason)?;
@@ -309,10 +275,9 @@ pub fn write_styled_text(
     style: TextStyle,
 ) -> io::Result<()> {
     let meta = &analysis.metadata;
-    write_analysis_header(out, meta, style)?;
+    write_analysis_header(out, analysis, style)?;
 
-    let [consistency, realisability, sufficiency, conformance] = CHECK_NAMES;
-    write_check(out, "A1", consistency, &analysis.consistency, style)?;
+    write_check(out, "A1", "Test Consistency", &analysis.consistency, style)?;
     let evidence = &analysis.consistency.evidence;
     writeln!(
         out,
@@ -347,15 +312,32 @@ pub fn write_styled_text(
         )?;
     }
 
-    write_check(out, "A2", realisability, &analysis.realisability, style)?;
+    write_check(
+        out,
+        "A2",
+        "Anchored feasibility",
+        &analysis.anchored_feasibility,
+        style,
+    )?;
+    write_lines(out, &analysis.anchored_feasibility.evidence.lines)?;
 
-    write_check(out, "B", sufficiency, &analysis.sufficiency, style)?;
-    write_sufficiency_evidence(out, meta, analysis.sufficiency.evidence.as_ref(), style)?;
+    if let Some(check) = &analysis.type_determination {
+        write_check(out, "B1", "Type determination", check, style)?;
+        write_lines(out, &check.evidence.lines)?;
+    }
+    if let Some(check) = &analysis.coordinate_determination {
+        write_check(out, "B2", "Coordinate determination", check, style)?;
+        write_lines(out, &check.evidence.lines)?;
+    }
+    if let Some(check) = &analysis.partition_determination {
+        write_plain_check(out, "Partition determination", check, style)?;
+        write_lines(out, &check.evidence.lines)?;
+    }
 
     write_check(
         out,
         "C",
-        conformance,
+        "Implementation–Test Conformance",
         &analysis.implementation_conformance,
         style,
     )?;
@@ -379,6 +361,10 @@ pub fn write_styled_text(
             style.label(expected_label),
             failure.expected.render()
         )?;
+    }
+
+    if let Some(class) = &analysis.class_sufficiency {
+        write_class_section(out, meta, class, style)?;
     }
 
     if let Some(execution) = &analysis.execution {
@@ -408,13 +394,16 @@ fn write_execution_section(
     let normal = style.escape("\x1b[22m");
     match execution {
         ExecutionSection::Unavailable { reason } => {
-            writeln!(out, "\n{bold}Execution (opt-in): unavailable{normal}")?;
+            writeln!(
+                out,
+                "\n{bold}Development trace (開発用トレース, not part of the verdict): unavailable{normal}"
+            )?;
             writeln!(out, "  {reason}")?;
         }
         ExecutionSection::Ran(results) => {
             writeln!(
                 out,
-                "\n{bold}Execution (opt-in): {}{normal}",
+                "\n{bold}Development trace (開発用トレース, not part of the verdict): {}{normal}",
                 results.path.describe()
             )?;
             if results.tested.is_empty() {
@@ -512,7 +501,7 @@ fn write_candidate_agreement(
     candidate: &CandidateAgreement,
     style: TextStyle,
 ) -> io::Result<()> {
-    let label = style.label("Unique candidate (check B):");
+    let label = style.label("Unique candidate in the class-sufficiency trace:");
     if candidate.compared_points == 0 {
         writeln!(
             out,
@@ -548,37 +537,18 @@ fn outcome_text(outcome: &PointOutcome) -> String {
 
 fn write_analysis_header(
     out: &mut impl Write,
-    meta: &Metadata,
+    analysis: &Analysis,
     style: TextStyle,
 ) -> io::Result<()> {
-    let class = &meta.candidate_class;
+    let meta = &analysis.metadata;
     writeln!(out, "{} {}", style.label("Target:"), meta.function_name)?;
     writeln!(out, "{} {}", style.label("Signature:"), meta.signature)?;
     writeln!(
         out,
         "{}",
         style.metadata(
-            "Candidate class C_k:",
-            format_args!(" {}", class.grammar.describe())
-        )
-    )?;
-    writeln!(
-        out,
-        "{}{}",
-        style.metadata("Maximum nodes:", format_args!(" {}; ", class.max_nodes)),
-        style.metadata("arity:", format_args!(" {}", class.arity))
-    )?;
-    let assignments = if class.grammar == Grammar::Boolean {
-        "Boolean assignments"
-    } else {
-        "domain assignments"
-    };
-    writeln!(
-        out,
-        "{}",
-        style.metadata(
-            "Input domain:",
-            format_args!(" all {} {assignments}", meta.input_domain_size)
+            "Decomposition:",
+            format_args!(" {}", decomposition_line(analysis))
         )
     )?;
     if !meta.domains.is_empty() {
@@ -595,17 +565,6 @@ fn write_analysis_header(
         )?;
     }
     write_inferred_domains(out, meta, style)?;
-    writeln!(
-        out,
-        "{}",
-        style.metadata(
-            "Exploration:",
-            format_args!(
-                " {} expressions visited (cap: {}, truncated: {})",
-                meta.generated_count, meta.max_candidates, meta.truncated
-            )
-        )
-    )?;
     if !meta.skipped_tests.is_empty() {
         writeln!(
             out,
@@ -623,8 +582,77 @@ fn write_analysis_header(
     writeln!(
         out,
         "{}",
-        style.metadata("Guarantee scope:", " C_k at the stated node bound")
+        style.metadata(
+            "Guarantee scope:",
+            " the implementation's cell decomposition"
+        )
     )
+}
+
+fn decomposition_line(analysis: &Analysis) -> String {
+    let decomposition = &analysis.decomposition;
+    match (decomposition.complete, decomposition.cell_count) {
+        (true, Some(count)) => format!("{count} cells (extraction complete)"),
+        (true, None) => "extraction complete".to_owned(),
+        (false, _) => "extraction incomplete".to_owned(),
+    }
+}
+
+fn write_lines(out: &mut impl Write, lines: &[String]) -> io::Result<()> {
+    for line in lines {
+        writeln!(out, "  {line}")?;
+    }
+    Ok(())
+}
+
+fn write_plain_check(
+    out: &mut impl Write,
+    name: &str,
+    check: &Check<impl Sized>,
+    style: TextStyle,
+) -> io::Result<()> {
+    let bold = style.escape("\x1b[1m");
+    let normal = style.escape("\x1b[22m");
+    writeln!(
+        out,
+        "\n{bold}{name}: {}{normal}",
+        style.status(check.status)
+    )?;
+    if let Some(reason) = &check.reason {
+        writeln!(out, "  {reason}")?;
+    }
+    Ok(())
+}
+
+fn write_class_section(
+    out: &mut impl Write,
+    meta: &Metadata,
+    class: &ClassSufficiency,
+    style: TextStyle,
+) -> io::Result<()> {
+    let bold = style.escape("\x1b[1m");
+    let normal = style.escape("\x1b[22m");
+    writeln!(
+        out,
+        "\n{bold}クラス十分性 ({note}):{normal}",
+        note = class.note
+    )?;
+    writeln!(
+        out,
+        "  {}",
+        style.metadata(
+            "Exploration:",
+            format_args!(
+                " {} expressions visited (cap: {}, truncated: {})",
+                class.generated_count, meta.max_candidates, class.truncated
+            )
+        )
+    )?;
+    write_check(out, "A2", "Test Realisability", &class.realisability, style)?;
+    write_check(out, "B", "Test Sufficiency", &class.sufficiency, style)?;
+    write_sufficiency_evidence(out, meta, class.sufficiency.evidence.as_ref(), style)?;
+    writeln!(out, "  {}", class.guarantee_scope)?;
+    Ok(())
 }
 
 /// The "Inferred domains:" header line: each inferred partition

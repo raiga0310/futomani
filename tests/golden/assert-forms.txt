@@ -1,22 +1,19 @@
 Target: f
 Signature: fn f(a: bool) -> bool
-Candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
-Maximum nodes: 7; arity: 1
-Input domain: all 2 Boolean assignments
-Exploration: 8427 expressions visited (cap: 100000, truncated: false)
-Guarantee scope: C_k at the stated node bound
+Decomposition: 2 cells (extraction complete)
+Guarantee scope: the implementation's cell decomposition
 
 A1. Test Consistency: Satisfied
   Duplicate test cases ignored: 1
 
-A2. Test Realisability: Satisfied
+A2. Anchored feasibility: Satisfied
 
-B. Test Sufficiency: Satisfied
-  Representative: a
-  Truth table (false-first input order): [false, true]
+B1. Type determination: Satisfied
+
+B2. Coordinate determination: Satisfied
 
 C. Implementation–Test Conformance: Satisfied
 
-Verified: Test Consistency, Test Realisability, Test Sufficiency, Implementation–Test Conformance
+Verified: Test Consistency, Anchored feasibility, Type determination, Coordinate determination, Implementation–Test Conformance
 Not verified: none
-Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

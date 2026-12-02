@@ -749,6 +749,8 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .iter()
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
+        // `&str` is a parameter type, not a supported return type.
+        Ty::Str => None,
     }
 }
 
@@ -918,6 +920,7 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> String {
                 .join(", ");
             format!("match {call} {{ {arms} }}")
         }
+        Ty::Str => format!("format!(\"{{:?}}\", {call})"),
     }
 }
 
@@ -1002,7 +1005,7 @@ fn run_crate(
 fn enum_in_signature(signature: &Signature) -> Option<String> {
     let enum_name = |ty: &Ty| match ty {
         Ty::Enum { name, .. } => Some(name.clone()),
-        _ => None,
+        Ty::Bool | Ty::Option(_) | Ty::Int { .. } | Ty::Str => None,
     };
     signature
         .param_types()

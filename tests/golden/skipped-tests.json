@@ -7,15 +7,33 @@
       "contradictions": []
     }
   },
-  "realisability": {
+  "anchored_feasibility": {
     "status": "Unknown",
-    "reason": "No readable tests: realisability is not checked until at least one test can be read.",
-    "evidence": null
+    "reason": "読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
+    "reason_tag": "undetermined",
+    "evidence": {
+      "lines": []
+    }
   },
-  "sufficiency": {
+  "type_determination": {
     "status": "Unknown",
-    "reason": "No readable tests: sufficiency is not meaningful until at least one test can be read.",
-    "evidence": null
+    "reason": "読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
+    "reason_tag": "undetermined",
+    "evidence": {
+      "lines": []
+    }
+  },
+  "coordinate_determination": {
+    "status": "Unknown",
+    "reason": "読めたが未決定: No readable tests: all 2 test(s) mentioning `f` were skipped (1 macro-generated, 1 non-literal arguments).",
+    "reason_tag": "undetermined",
+    "evidence": {
+      "lines": []
+    }
+  },
+  "decomposition": {
+    "complete": true,
+    "cell_count": 2
   },
   "implementation_conformance": {
     "status": "Satisfied",
@@ -44,16 +62,17 @@
     },
     "input_domain_size": 2,
     "max_candidates": 100000,
-    "generated_count": 8427,
+    "generated_count": 0,
     "truncated": false,
     "verified": [
       "Implementation–Test Conformance"
     ],
     "not_verified": [
       "Test Consistency",
-      "Test Realisability",
-      "Test Sufficiency"
+      "Anchored feasibility",
+      "Type determination",
+      "Coordinate determination"
     ],
-    "guarantee_scope": "Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
+    "guarantee_scope": "Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time."
   }
 }

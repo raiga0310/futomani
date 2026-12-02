@@ -180,6 +180,7 @@ fn representatives_never_become_predicate_constants() {
     fn constants(expr: &Expr, found: &mut Vec<i64>) {
         match expr {
             Expr::Is(_, Value::Int(value)) | Expr::Cmp(_, _, value) => found.push(*value),
+            Expr::Rem { residue, .. } => found.push(*residue),
             Expr::Is(_, _) | Expr::Lit(_) | Expr::Var(_) => {}
             Expr::Not(child) => constants(child, found),
             Expr::And(left, right) | Expr::Or(left, right) => {

@@ -1,26 +1,26 @@
 Target: f
 Signature: fn f(a: bool) -> bool
-Candidate class C_k: Boolean literals, parameters, !, &&, ||, and parentheses
-Maximum nodes: 7; arity: 1
-Input domain: all 2 Boolean assignments
-Exploration: 8427 expressions visited (cap: 100000, truncated: false)
-Guarantee scope: C_k at the stated node bound
+Decomposition: 2 cells (extraction complete)
+Guarantee scope: the implementation's cell decomposition
 
 A1. Test Consistency: Inconsistent
   Tests require conflicting outputs.
   Duplicate test cases ignored: 0
   Conflicting input: (true) requires both false, true
 
-A2. Test Realisability: Unknown
-  Not checked: the tests are inconsistent, so whether a candidate in C_k realises them is not meaningful.
+A2. Anchored feasibility: Unknown
+  読めたが未決定: the tests are inconsistent, so the anchored checks are not meaningful
 
-B. Test Sufficiency: Unknown
-  No candidate passes the tests; sufficiency is not meaningful until the tests are realisable.
+B1. Type determination: Unknown
+  読めたが未決定: the tests are inconsistent, so the anchored checks are not meaningful
+
+B2. Coordinate determination: Unknown
+  読めたが未決定: the tests are inconsistent, so the anchored checks are not meaningful
 
 C. Implementation–Test Conformance: Violated
   First failing test input: (true)
   Implementation output: true; expected output: false
 
 Verified: Test Consistency, Implementation–Test Conformance
-Not verified: Test Realisability, Test Sufficiency
-Guarantee scope: Candidate guarantees are relative to C_k. Sufficiency means the tests determine a unique truth table within C_k. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.
+Not verified: Anchored feasibility, Type determination, Coordinate determination
+Guarantee scope: Guarantees are relative to the cell decomposition read from the implementation. Refinements and coarsenings of that decomposition are outside the family. There is no specification to establish whether that behavior matches the author's intent. The human supplies intent one test at a time.

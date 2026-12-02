@@ -266,7 +266,7 @@ fn option_insufficient_tests_have_a_distinguishing_input() {
 }
 
 #[test]
-fn option_match_body_leaves_candidate_checks_available() {
+fn option_match_body_conforms_and_keeps_candidate_checks() {
     let result = inspect_typed(
         "fn is_ready(x: Option<bool>) -> bool {
             match x { Some(true) => true, _ => false }
@@ -282,7 +282,7 @@ fn option_match_body_leaves_candidate_checks_available() {
     );
     assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
-    assert_eq!(result.implementation_conformance.status, Unsupported);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]
@@ -415,7 +415,7 @@ fn enum_exhaustive_tests_determine_a_unique_behavior() {
 }
 
 #[test]
-fn enum_match_body_leaves_candidate_checks_available() {
+fn enum_match_body_conforms_and_keeps_candidate_checks() {
     let result = inspect_typed(
         "enum Color { Red, Green, Blue }
 
@@ -433,7 +433,7 @@ fn enum_match_body_leaves_candidate_checks_available() {
     );
     assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
-    assert_eq!(result.implementation_conformance.status, Unsupported);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]
@@ -1159,7 +1159,7 @@ fn cases() {
 }
 
 #[test]
-fn valued_match_body_is_conformance_unsupported_only() {
+fn valued_match_body_conforms_to_its_tests() {
     let result = inspect_valued(
         "fn classify(n: i32) -> i32 {
             assert!((0..=2).contains(&n));
@@ -1180,7 +1180,7 @@ fn cases() {
     );
     assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Satisfied);
-    assert_eq!(result.implementation_conformance.status, Unsupported);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]

@@ -177,8 +177,24 @@ Each parameter is an axis, and a cell is one choice from every axis.
 A product above 4096 cells, or a remainder period above 1,000,000, is
 **Unknown** with the tag `読めたが未決定`. The report does not substitute
 a coarser decomposition. A body that branches on a comparison between two
-parameters, a call, a loop, `let`, or `match` is **Unknown** with the tag
+parameters, a call, a loop, or `let` is **Unknown** with the tag
 `抽出の限界`.
+
+A `match` is read when the scrutinee is a parameter, the remainder of a
+parameter (`%` or `rem_euclid`), or a tuple of those. A literal pattern is
+an equality predicate, a range pattern (`13..=19`, `13..20`, `..=19`,
+`13..`) is an ordering predicate, and a wildcard or a binding is the
+remaining side. Each element of a tuple pattern is its own predicate. A
+guard is an ordinary predicate; a binding of the parameter itself is read
+as that parameter. The first arm whose predicate holds supplies the cell's
+leaf, the same way an `if` / `else` chain does. A `bool`, `Option<bool>`,
+or enum parameter may be matched by its values, on the finite axis that
+parameter already has. A pattern, guard, or scrutinee that cannot be read,
+or a match that does not cover the scrutinee, is the same extraction
+limit: A2 and B stay **Unknown**, and the tool does not invent a coarser
+split. An integer or remainder match is covered when some arm is a
+wildcard or a binding. A finite parameter is also covered when its arms
+name every value.
 
 ## Grammar and limits
 
@@ -198,11 +214,12 @@ with each type's range. A guard whose shape the frontend cannot read makes
 the run **Unsupported**.
 
 A Boolean body may use literals, parameters, `!`, `&&`, `||`, parentheses,
-ordering comparisons, equality, remainder predicates, and `if` / `else`.
-A non-Boolean body is a literal, a parameter, an arithmetic expression
-(`+`, `-`, `*`, `/`, `%`, unary `-`), or an `if` / `else if` / `else`
-chain over those. Conformance evaluates arithmetic at the test points.
-Loops, recursion, calls, `let`, and `match` stay unsupported.
+ordering comparisons, equality, remainder predicates, `if` / `else`, and
+`match` as described above. A non-Boolean body is a literal, a parameter,
+an arithmetic expression (`+`, `-`, `*`, `/`, `%`, unary `-`), an `if` /
+`else if` / `else` chain over those, or the same `match`. Conformance
+evaluates arithmetic at the test points. Loops, recursion, calls, and
+`let` stay unsupported.
 
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,
 `Enum::Variant`, integer literals, string literals) and literal expected

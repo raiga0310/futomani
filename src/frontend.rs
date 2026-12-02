@@ -17,6 +17,7 @@ use crate::ir::{
     Arith, ArithOp, Body, CmpOp, Expr, Function, IntDomain, RemKind, Signature, Ty, Value,
     ValueExpr,
 };
+use crate::semantics::eval;
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured
 /// overflowing the stack in syn at roughly 550–600 nested parentheses.
@@ -594,6 +595,7 @@ fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr,
                 Box::new(else_branch),
             ))
         }
+        RustExpr::Match(match_expr) => lower_match_value(match_expr, signature),
         _ => {
             if let Some(value) = literal_value(expr, signature.return_ty(), false) {
                 return Ok(ValueExpr::Const(value));
@@ -624,7 +626,7 @@ fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr,
                 return Ok(ValueExpr::Arith(arith));
             }
             Err(unsupported(
-                "expected a literal, a parameter of the return type, arithmetic, or an if expression in the function body",
+                "expected a literal, a parameter of the return type, arithmetic, an if expression, or a match expression in the function body",
             ))
         }
     }
@@ -1009,8 +1011,9 @@ fn parse_condition(
         RustExpr::If(if_expr) if if_expr.attrs.is_empty() => {
             lower_bool_if(if_expr, signature, allow_ordering)
         }
+        RustExpr::Match(match_expr) => lower_match_bool(match_expr, signature, allow_ordering),
         _ => Err(unsupported(
-            "expected a parameter, Boolean literal, !, &&, ||, or parentheses",
+            "expected a parameter, Boolean literal, !, &&, ||, parentheses, or a match expression",
         )),
     }
 }
@@ -1039,6 +1042,853 @@ fn lower_bool_if(
             Box::new(else_branch),
         )),
     ))
+}
+
+/// Signature and flags shared by match lowering.
+struct MatchCtx<'a> {
+    signature: &'a Signature,
+    allow_ordering: bool,
+}
+
+/// One position of a match scrutinee: the parameter, or its remainder.
+#[derive(Clone, Copy)]
+enum Place {
+    Param(usize),
+    Remainder(RemainderOperand),
+}
+
+/// Whether a pattern constrains the scrutinee.
+enum ArmTest {
+    /// Wildcard or binding: every value of this scrutinee matches.
+    Irrefutable,
+    /// Matches when the predicate holds.
+    When(Expr),
+}
+
+/// Lowers `match` into the predicates and `if` chain the anchored model
+/// already reads. An arm that cannot be read fails the body, which the
+/// diagnosis reports as an extraction limit.
+fn lower_match_bool(
+    expr: &syn::ExprMatch,
+    signature: &Signature,
+    allow_ordering: bool,
+) -> Result<Expr, FrontendError> {
+    let ctx = MatchCtx {
+        signature,
+        allow_ordering,
+    };
+    let (checked, fallback) = lower_match_arms(expr, &ctx, |body, ctx| {
+        parse_condition(body, ctx.signature, ctx.allow_ordering)
+    })?;
+    Ok(fold_bool(checked, fallback))
+}
+
+fn lower_match_value(
+    expr: &syn::ExprMatch,
+    signature: &Signature,
+) -> Result<ValueExpr, FrontendError> {
+    let ctx = MatchCtx {
+        signature,
+        allow_ordering: true,
+    };
+    let (checked, fallback) = lower_match_arms(expr, &ctx, |body, ctx| {
+        parse_value_expr(body, ctx.signature)
+    })?;
+    Ok(fold_value(checked, fallback))
+}
+
+fn lower_match_arms<T>(
+    expr: &syn::ExprMatch,
+    ctx: &MatchCtx<'_>,
+    mut lower_body: impl FnMut(&RustExpr, &MatchCtx<'_>) -> Result<T, FrontendError>,
+) -> Result<(Vec<(Expr, T)>, T), FrontendError> {
+    if !expr.attrs.is_empty() {
+        return Err(unsupported(
+            "attributes on match expressions are unsupported",
+        ));
+    }
+    if expr.arms.is_empty() {
+        return Err(unsupported("expected at least one match arm"));
+    }
+    let places = match_places(&expr.expr, ctx)?;
+    let mut arms = Vec::with_capacity(expr.arms.len());
+    for arm in &expr.arms {
+        if !arm.attrs.is_empty() {
+            return Err(unsupported("attributes on match arms are unsupported"));
+        }
+        let pattern = pattern_test(&arm.pat, &places, ctx)?;
+        let test = match &arm.guard {
+            None => pattern,
+            Some((_, guard)) => {
+                let binding = whole_binding(&arm.pat, &places, ctx);
+                let guard = guard_predicate(guard, binding.as_deref(), &places, ctx)?;
+                match pattern {
+                    ArmTest::Irrefutable => ArmTest::When(guard),
+                    ArmTest::When(predicate) => {
+                        ArmTest::When(Expr::And(Box::new(predicate), Box::new(guard)))
+                    }
+                }
+            }
+        };
+        let body = lower_body(&arm.body, ctx)?;
+        arms.push((test, body));
+    }
+    split_match(arms, &places, ctx)
+}
+
+fn fold_bool(checked: Vec<(Expr, Expr)>, fallback: Expr) -> Expr {
+    let mut expr = fallback;
+    for (predicate, body) in checked.into_iter().rev() {
+        expr = Expr::Or(
+            Box::new(Expr::And(Box::new(predicate.clone()), Box::new(body))),
+            Box::new(Expr::And(
+                Box::new(Expr::Not(Box::new(predicate))),
+                Box::new(expr),
+            )),
+        );
+    }
+    expr
+}
+
+fn fold_value(checked: Vec<(Expr, ValueExpr)>, fallback: ValueExpr) -> ValueExpr {
+    let mut expr = fallback;
+    for (predicate, body) in checked.into_iter().rev() {
+        expr = ValueExpr::If(Box::new(predicate), Box::new(body), Box::new(expr));
+    }
+    expr
+}
+
+/// The first irrefutable arm is the `else`. A finite parameter
+/// (`bool`, `Option<bool>`, enum) may instead be covered by its values,
+/// in which case the last arm is the `else` only when it matches every
+/// input the earlier arms miss.
+fn split_match<T>(
+    mut arms: Vec<(ArmTest, T)>,
+    places: &[Place],
+    ctx: &MatchCtx<'_>,
+) -> Result<(Vec<(Expr, T)>, T), FrontendError> {
+    if let Some(irrefutable_at) = arms
+        .iter()
+        .position(|(test, _)| matches!(test, ArmTest::Irrefutable))
+    {
+        let rest = arms.split_off(irrefutable_at);
+        let Some((_, fallback)) = rest.into_iter().next() else {
+            return Err(coverage_error());
+        };
+        let mut checked = Vec::with_capacity(arms.len());
+        for (test, body) in arms {
+            let ArmTest::When(predicate) = test else {
+                return Err(coverage_error());
+            };
+            checked.push((predicate, body));
+        }
+        return Ok((checked, fallback));
+    }
+    split_finite(arms, places, ctx)
+}
+
+fn split_finite<T>(
+    mut arms: Vec<(ArmTest, T)>,
+    places: &[Place],
+    ctx: &MatchCtx<'_>,
+) -> Result<(Vec<(Expr, T)>, T), FrontendError> {
+    let Some(place) = places.first().filter(|_| places.len() == 1) else {
+        return Err(coverage_error());
+    };
+    let Place::Param(index) = *place else {
+        return Err(coverage_error());
+    };
+    if !arms.iter().all(|(test, _)| test.mentions_only(index)) {
+        return Err(coverage_error());
+    }
+    let Some(ty) = ctx.signature.param_types().get(index) else {
+        return Err(coverage_error());
+    };
+    if !matches!(ty, Ty::Bool | Ty::Option(_) | Ty::Enum { .. }) {
+        return Err(coverage_error());
+    }
+    let values = ty.values();
+    if !remainder_covered(&arms, index, &values, ctx.signature.arity()) {
+        return Err(coverage_error());
+    }
+    let Some((last, fallback)) = arms.pop() else {
+        return Err(coverage_error());
+    };
+    if !matches!(last, ArmTest::When(_)) {
+        return Err(coverage_error());
+    }
+    let mut checked = Vec::with_capacity(arms.len());
+    for (test, body) in arms {
+        let ArmTest::When(predicate) = test else {
+            return Err(coverage_error());
+        };
+        checked.push((predicate, body));
+    }
+    Ok((checked, fallback))
+}
+
+fn remainder_covered<T>(
+    arms: &[(ArmTest, T)],
+    index: usize,
+    values: &[Value],
+    arity: usize,
+) -> bool {
+    let Some((last, earlier)) = arms.split_last() else {
+        return false;
+    };
+    values.iter().all(|value| {
+        let covered_earlier = earlier
+            .iter()
+            .any(|(test, _)| test.holds(index, value, arity));
+        covered_earlier || last.0.holds(index, value, arity)
+    })
+}
+
+impl ArmTest {
+    fn mentions_only(&self, index: usize) -> bool {
+        match self {
+            Self::Irrefutable => true,
+            Self::When(predicate) => expr_mentions_only(predicate, index),
+        }
+    }
+
+    fn holds(&self, index: usize, value: &Value, arity: usize) -> bool {
+        match self {
+            Self::Irrefutable => true,
+            Self::When(predicate) => {
+                let mut inputs = vec![Value::Bool(false); arity];
+                if let Some(slot) = inputs.get_mut(index) {
+                    *slot = value.clone();
+                }
+                eval(predicate, &inputs)
+            }
+        }
+    }
+}
+
+fn expr_mentions_only(expr: &Expr, index: usize) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Var(param)
+        | Expr::Is(param, _)
+        | Expr::Cmp(param, _, _)
+        | Expr::Rem { param, .. } => *param == index,
+        Expr::Not(inner) => expr_mentions_only(inner, index),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            expr_mentions_only(left, index) && expr_mentions_only(right, index)
+        }
+    }
+}
+
+fn match_places(expr: &RustExpr, ctx: &MatchCtx<'_>) -> Result<Vec<Place>, FrontendError> {
+    match strip_expr(expr) {
+        RustExpr::Tuple(tuple) if tuple.attrs.is_empty() => {
+            if tuple.elems.is_empty() {
+                return Err(scrutinee_error());
+            }
+            let mut places = Vec::with_capacity(tuple.elems.len());
+            for element in &tuple.elems {
+                places.push(one_place(element, ctx)?);
+            }
+            Ok(places)
+        }
+        other => Ok(vec![one_place(other, ctx)?]),
+    }
+}
+
+fn one_place(expr: &RustExpr, ctx: &MatchCtx<'_>) -> Result<Place, FrontendError> {
+    let expr = strip_expr(expr);
+    if let Some(index) = parameter_index(expr, ctx.signature) {
+        return Ok(Place::Param(index));
+    }
+    if let Some(operand) = remainder_operand(expr, ctx.signature)? {
+        return Ok(Place::Remainder(operand));
+    }
+    Err(scrutinee_error())
+}
+
+fn parameter_index(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let expr = strip_expr(expr);
+    let RustExpr::Path(path) = expr else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    let name = path.path.get_ident()?.to_string();
+    signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))
+}
+
+fn strip_expr(expr: &RustExpr) -> &RustExpr {
+    match expr {
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => strip_expr(&paren.expr),
+        RustExpr::Group(group) if group.attrs.is_empty() => strip_expr(&group.expr),
+        other => other,
+    }
+}
+
+fn pattern_test(pat: &Pat, places: &[Place], ctx: &MatchCtx<'_>) -> Result<ArmTest, FrontendError> {
+    ensure_no_pat_attrs(pat)?;
+    match pat {
+        Pat::Wild(_) => Ok(ArmTest::Irrefutable),
+        Pat::Paren(paren) => pattern_test(&paren.pat, places, ctx),
+        Pat::Type(ascribed) => pattern_test(&ascribed.pat, places, ctx),
+        Pat::Or(or_pattern) => {
+            let mut tests = Vec::new();
+            for case in &or_pattern.cases {
+                tests.push(pattern_test(case, places, ctx)?);
+            }
+            disjoin(tests)
+        }
+        Pat::Ident(ident) => ident_pattern(ident, places, ctx),
+        Pat::Tuple(tuple) => tuple_pattern(tuple, places, ctx),
+        other => {
+            let Some(place) = places.first().filter(|_| places.len() == 1) else {
+                return Err(pattern_error());
+            };
+            single_pattern(other, place, ctx)
+        }
+    }
+}
+
+fn ident_pattern(
+    pat: &syn::PatIdent,
+    places: &[Place],
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    if let Some((_, sub)) = &pat.subpat {
+        return pattern_test(sub, places, ctx);
+    }
+    if places.len() == 1
+        && pat.by_ref.is_none()
+        && pat.mutability.is_none()
+        && let Some(place) = places.first()
+        && let Some(test) = value_named(&pat.ident.to_string(), place, ctx)?
+    {
+        return Ok(test);
+    }
+    Ok(ArmTest::Irrefutable)
+}
+
+fn value_named(
+    name: &str,
+    place: &Place,
+    ctx: &MatchCtx<'_>,
+) -> Result<Option<ArmTest>, FrontendError> {
+    let Place::Param(index) = place else {
+        return Ok(None);
+    };
+    let Some(ty) = ctx.signature.param_types().get(*index) else {
+        return Ok(None);
+    };
+    match ty {
+        Ty::Option(_) if name == "None" => {
+            Ok(Some(ArmTest::When(Expr::Is(*index, Value::Option(None)))))
+        }
+        Ty::Option(_) if name == "Some" => {
+            Err(unsupported("expected Some(...) with a Boolean pattern"))
+        }
+        Ty::Enum {
+            name: enum_name,
+            variants,
+        } if variants.iter().any(|variant| variant == name) => Ok(Some(ArmTest::When(Expr::Is(
+            *index,
+            Value::Variant(format!("{enum_name}::{name}")),
+        )))),
+        _ => Ok(None),
+    }
+}
+
+fn single_pattern(pat: &Pat, place: &Place, ctx: &MatchCtx<'_>) -> Result<ArmTest, FrontendError> {
+    match pat {
+        Pat::Lit(lit) => lit_pattern(lit, place, ctx),
+        Pat::Path(path) => path_pattern(path, place, ctx),
+        Pat::Range(range) => range_pattern(range, place, ctx),
+        Pat::TupleStruct(tuple) => tuple_struct_pattern(tuple, place, ctx),
+        Pat::Reference(_) => Err(unsupported("reference patterns in match are not supported")),
+        _ => Err(pattern_error()),
+    }
+}
+
+fn lit_pattern(
+    lit: &syn::ExprLit,
+    place: &Place,
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    match place {
+        Place::Param(index) => param_lit(*index, lit, ctx),
+        Place::Remainder(operand) => {
+            let Some(ty) = ctx.signature.param_types().get(operand.index) else {
+                return Err(pattern_error());
+            };
+            let Some(residue) = lit_int(&lit.lit, ty) else {
+                return Err(unsupported(
+                    "expected an integer literal pattern on a remainder",
+                ));
+            };
+            Ok(ArmTest::When(Expr::Rem {
+                param: operand.index,
+                modulus: operand.modulus,
+                residue,
+                kind: operand.kind,
+            }))
+        }
+    }
+}
+
+fn param_lit(
+    index: usize,
+    lit: &syn::ExprLit,
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    let Some(ty) = ctx.signature.param_types().get(index) else {
+        return Err(pattern_error());
+    };
+    let value = match ty {
+        Ty::Bool => {
+            let Lit::Bool(value) = &lit.lit else {
+                return Err(unsupported("expected a Boolean literal pattern"));
+            };
+            let variable = Expr::Var(index);
+            return Ok(ArmTest::When(if value.value() {
+                variable
+            } else {
+                Expr::Not(Box::new(variable))
+            }));
+        }
+        Ty::Int { .. } => {
+            let Some(value) = lit_int(&lit.lit, ty) else {
+                return Err(unsupported("expected an integer literal pattern"));
+            };
+            if !ty.contains_value(&Value::Int(value)) {
+                return Err(unsupported(
+                    "integer literal pattern is outside the parameter's domain",
+                ));
+            }
+            Value::Int(value)
+        }
+        Ty::Str => {
+            let Lit::Str(value) = &lit.lit else {
+                return Err(unsupported("expected a string literal pattern"));
+            };
+            Value::Str(value.value())
+        }
+        Ty::Option(_) | Ty::Enum { .. } => {
+            return Err(unsupported(
+                "expected a variant or Some/None pattern for this parameter",
+            ));
+        }
+    };
+    Ok(ArmTest::When(Expr::Is(index, value)))
+}
+
+fn lit_int(lit: &Lit, ty: &Ty) -> Option<i64> {
+    let Ty::Int { name, .. } = ty else {
+        return None;
+    };
+    let Lit::Int(value) = lit else {
+        return None;
+    };
+    let suffix = value.suffix();
+    if !suffix.is_empty() && suffix != name {
+        return None;
+    }
+    value.base10_parse().ok()
+}
+
+fn path_pattern(
+    path: &syn::ExprPath,
+    place: &Place,
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    if path.qself.is_some() {
+        return Err(pattern_error());
+    }
+    let Place::Param(index) = place else {
+        return Err(unsupported(
+            "path patterns are supported on parameters only",
+        ));
+    };
+    let Some(ty) = ctx.signature.param_types().get(*index) else {
+        return Err(pattern_error());
+    };
+    if let Some(value) = enum_from_path(&path.path, ty).or_else(|| none_from_path(&path.path, ty)) {
+        return Ok(ArmTest::When(Expr::Is(*index, value)));
+    }
+    Err(pattern_error())
+}
+
+fn enum_from_path(path: &syn::Path, ty: &Ty) -> Option<Value> {
+    let Ty::Enum { name, variants } = ty else {
+        return None;
+    };
+    if path.segments.len() < 2
+        || path
+            .segments
+            .iter()
+            .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+    {
+        return None;
+    }
+    let variant = path.segments.last()?;
+    let qualifier = path.segments.iter().rev().nth(1)?;
+    if qualifier.ident != *name {
+        return None;
+    }
+    let variant_name = variant.ident.to_string();
+    variants
+        .contains(&variant_name)
+        .then(|| Value::Variant(format!("{name}::{variant_name}")))
+}
+
+fn none_from_path(path: &syn::Path, ty: &Ty) -> Option<Value> {
+    if !matches!(ty, Ty::Option(_)) {
+        return None;
+    }
+    let segments: Vec<_> = path.segments.iter().collect();
+    match segments.as_slice() {
+        [qualifier, variant]
+            if qualifier.ident == "Option"
+                && variant.ident == "None"
+                && matches!(qualifier.arguments, syn::PathArguments::None)
+                && matches!(variant.arguments, syn::PathArguments::None) =>
+        {
+            Some(Value::Option(None))
+        }
+        _ => None,
+    }
+}
+
+fn range_pattern(
+    range: &syn::ExprRange,
+    place: &Place,
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    if !ctx.allow_ordering {
+        return Err(unsupported(
+            "range patterns are not allowed in this position",
+        ));
+    }
+    let Place::Param(index) = place else {
+        return Err(unsupported(
+            "range patterns are supported on integer parameters only",
+        ));
+    };
+    let Some(ty) = ctx.signature.param_types().get(*index) else {
+        return Err(pattern_error());
+    };
+    if !ty.is_int() {
+        return Err(unsupported(
+            "range patterns are supported on integer parameters only",
+        ));
+    }
+    let mut parts = Vec::new();
+    if let Some(start) = &range.start {
+        let Some(value) = int_literal(start, ty) else {
+            return Err(unsupported(
+                "expected an integer literal at the start of a range pattern",
+            ));
+        };
+        parts.push(Expr::Cmp(*index, CmpOp::Ge, value));
+    }
+    if let Some(end) = &range.end {
+        let Some(value) = int_literal(end, ty) else {
+            return Err(unsupported(
+                "expected an integer literal at the end of a range pattern",
+            ));
+        };
+        let op = match range.limits {
+            syn::RangeLimits::Closed(_) => CmpOp::Le,
+            syn::RangeLimits::HalfOpen(_) => CmpOp::Lt,
+        };
+        parts.push(Expr::Cmp(*index, op, value));
+    }
+    let Some(predicate) = conjoin(parts) else {
+        return Err(unsupported("expected a bounded range pattern"));
+    };
+    Ok(ArmTest::When(predicate))
+}
+
+fn tuple_struct_pattern(
+    pat: &syn::PatTupleStruct,
+    place: &Place,
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    if pat.qself.is_some()
+        || pat
+            .elems
+            .iter()
+            .any(|element| matches!(element, Pat::Rest(_)))
+    {
+        return Err(pattern_error());
+    }
+    let Place::Param(index) = place else {
+        return Err(pattern_error());
+    };
+    let Some(ty) = ctx.signature.param_types().get(*index) else {
+        return Err(pattern_error());
+    };
+    if !matches!(ty, Ty::Option(_)) || !is_some_path(&pat.path) {
+        return Err(pattern_error());
+    }
+    let mut elements = pat.elems.iter();
+    let (Some(inner), None) = (elements.next(), elements.next()) else {
+        return Err(unsupported("expected Some(...) with one Boolean pattern"));
+    };
+    some_inner(inner, *index)
+}
+
+fn is_some_path(path: &syn::Path) -> bool {
+    if path
+        .segments
+        .iter()
+        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+    {
+        return false;
+    }
+    let segments: Vec<_> = path.segments.iter().collect();
+    match segments.as_slice() {
+        [name] => name.ident == "Some",
+        [qualifier, name] => qualifier.ident == "Option" && name.ident == "Some",
+        _ => false,
+    }
+}
+
+fn some_inner(pat: &Pat, index: usize) -> Result<ArmTest, FrontendError> {
+    match pat {
+        Pat::Wild(_) => Ok(some_either(index)),
+        Pat::Paren(paren) => some_inner(&paren.pat, index),
+        Pat::Ident(ident) => {
+            if let Some((_, sub)) = &ident.subpat {
+                some_inner(sub, index)
+            } else {
+                Ok(some_either(index))
+            }
+        }
+        Pat::Lit(lit) => {
+            let Lit::Bool(value) = &lit.lit else {
+                return Err(unsupported("expected Some(true) or Some(false)"));
+            };
+            Ok(ArmTest::When(Expr::Is(
+                index,
+                Value::Option(Some(value.value())),
+            )))
+        }
+        Pat::Or(or_pattern) => {
+            let mut tests = Vec::new();
+            for case in &or_pattern.cases {
+                tests.push(some_inner(case, index)?);
+            }
+            disjoin(tests)
+        }
+        _ => Err(unsupported("expected Some(true), Some(false), or Some(_)")),
+    }
+}
+
+fn some_either(index: usize) -> ArmTest {
+    ArmTest::When(Expr::Or(
+        Box::new(Expr::Is(index, Value::Option(Some(false)))),
+        Box::new(Expr::Is(index, Value::Option(Some(true)))),
+    ))
+}
+
+fn tuple_pattern(
+    pat: &syn::PatTuple,
+    places: &[Place],
+    ctx: &MatchCtx<'_>,
+) -> Result<ArmTest, FrontendError> {
+    if pat
+        .elems
+        .iter()
+        .any(|element| matches!(element, Pat::Rest(_)))
+    {
+        return Err(unsupported("rest patterns in match are not supported"));
+    }
+    if pat.elems.len() != places.len() {
+        return Err(unsupported("tuple pattern does not match the scrutinee"));
+    }
+    let mut tests = Vec::with_capacity(places.len());
+    for (element, place) in pat.elems.iter().zip(places.iter()) {
+        tests.push(pattern_test(element, std::slice::from_ref(place), ctx)?);
+    }
+    Ok(meet(tests))
+}
+
+fn meet(tests: Vec<ArmTest>) -> ArmTest {
+    let mut acc = None;
+    for test in tests {
+        if let ArmTest::When(predicate) = test {
+            acc = Some(match acc {
+                None => predicate,
+                Some(earlier) => Expr::And(Box::new(earlier), Box::new(predicate)),
+            });
+        }
+    }
+    match acc {
+        None => ArmTest::Irrefutable,
+        Some(predicate) => ArmTest::When(predicate),
+    }
+}
+
+fn disjoin(tests: Vec<ArmTest>) -> Result<ArmTest, FrontendError> {
+    if tests.is_empty() {
+        return Err(pattern_error());
+    }
+    if tests
+        .iter()
+        .any(|test| matches!(test, ArmTest::Irrefutable))
+    {
+        return Ok(ArmTest::Irrefutable);
+    }
+    let mut acc = None;
+    for test in tests {
+        let ArmTest::When(predicate) = test else {
+            continue;
+        };
+        acc = Some(match acc {
+            None => predicate,
+            Some(earlier) => Expr::Or(Box::new(earlier), Box::new(predicate)),
+        });
+    }
+    acc.map(ArmTest::When).ok_or_else(pattern_error)
+}
+
+fn conjoin(mut parts: Vec<Expr>) -> Option<Expr> {
+    let mut acc = parts.pop()?;
+    while let Some(next) = parts.pop() {
+        acc = Expr::And(Box::new(next), Box::new(acc));
+    }
+    Some(acc)
+}
+
+/// A plain binding of the whole parameter. Guards that name it are
+/// read as predicates on that parameter. A binding of a remainder or
+/// of one tuple element is not rewritten.
+fn whole_binding(pat: &Pat, places: &[Place], ctx: &MatchCtx<'_>) -> Option<String> {
+    match pat {
+        Pat::Paren(paren) => whole_binding(&paren.pat, places, ctx),
+        Pat::Type(ascribed) => whole_binding(&ascribed.pat, places, ctx),
+        Pat::Ident(ident) => {
+            let place = places.first().filter(|_| places.len() == 1)?;
+            let Place::Param(index) = place else {
+                return None;
+            };
+            let ty = ctx.signature.param_types().get(*index)?;
+            if ident.by_ref.is_none()
+                && ident.mutability.is_none()
+                && ident.subpat.is_none()
+                && names_value(&ident.ident.to_string(), ty)
+            {
+                return None;
+            }
+            Some(ident.ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn names_value(name: &str, ty: &Ty) -> bool {
+    match ty {
+        Ty::Option(_) => name == "None" || name == "Some",
+        Ty::Enum { variants, .. } => variants.iter().any(|variant| variant == name),
+        _ => false,
+    }
+}
+
+fn guard_predicate(
+    guard: &RustExpr,
+    binding: Option<&str>,
+    places: &[Place],
+    ctx: &MatchCtx<'_>,
+) -> Result<Expr, FrontendError> {
+    let mut guard = guard.clone();
+    if let Some(from) = binding
+        && let Some(place) = places.first().filter(|_| places.len() == 1)
+        && let Place::Param(index) = place
+        && let Some(to) = ctx.signature.params().get(*index)
+    {
+        GuardRename { from, to }.visit_expr_mut(&mut guard);
+    }
+    parse_condition(&guard, ctx.signature, ctx.allow_ordering)
+}
+
+struct GuardRename<'a> {
+    from: &'a str,
+    to: &'a str,
+}
+
+impl syn::visit_mut::VisitMut for GuardRename<'_> {
+    fn visit_expr_path_mut(&mut self, path: &mut syn::ExprPath) {
+        if !path.attrs.is_empty() || path.qself.is_some() {
+            return;
+        }
+        let Some(ident) = path.path.get_ident() else {
+            return;
+        };
+        if !same_name(&ident.to_string(), self.from) {
+            return;
+        }
+        if let Some(segment) = path.path.segments.first_mut() {
+            segment.ident = ident_from_param_name(self.to);
+        }
+    }
+}
+
+fn ident_from_param_name(name: &str) -> syn::Ident {
+    let span = proc_macro2::Span::call_site();
+    if let Some(bare) = name.strip_prefix("r#") {
+        syn::Ident::new_raw(bare, span)
+    } else {
+        syn::Ident::new(name, span)
+    }
+}
+
+fn ensure_no_pat_attrs(pat: &Pat) -> Result<(), FrontendError> {
+    let attrs = match pat {
+        Pat::Const(inner) => &inner.attrs,
+        Pat::Ident(inner) => &inner.attrs,
+        Pat::Lit(inner) => &inner.attrs,
+        Pat::Macro(inner) => &inner.attrs,
+        Pat::Or(inner) => &inner.attrs,
+        Pat::Paren(inner) => &inner.attrs,
+        Pat::Path(inner) => &inner.attrs,
+        Pat::Range(inner) => &inner.attrs,
+        Pat::Reference(inner) => &inner.attrs,
+        Pat::Rest(inner) => &inner.attrs,
+        Pat::Slice(inner) => &inner.attrs,
+        Pat::Struct(inner) => &inner.attrs,
+        Pat::Tuple(inner) => &inner.attrs,
+        Pat::TupleStruct(inner) => &inner.attrs,
+        Pat::Type(inner) => &inner.attrs,
+        Pat::Wild(inner) => &inner.attrs,
+        // `Pat` is non-exhaustive. Unknown variants have no attribute
+        // list this pass can read; pattern lowering rejects them later.
+        _ => return Ok(()),
+    };
+    if attrs.is_empty() {
+        Ok(())
+    } else {
+        Err(unsupported("attributes on match patterns are unsupported"))
+    }
+}
+
+fn scrutinee_error() -> FrontendError {
+    unsupported(
+        "match scrutinee must be a parameter, a remainder of a parameter, or a tuple of those",
+    )
+}
+
+fn pattern_error() -> FrontendError {
+    unsupported("this match pattern cannot be read as a predicate")
+}
+
+fn coverage_error() -> FrontendError {
+    unsupported(
+        "match patterns do not cover the scrutinee; a wildcard, a binding, or a complete match of a finite parameter is required",
+    )
 }
 
 /// Lowers `==` / `!=`. Remainder and Boolean equality are tried
@@ -1878,6 +2728,16 @@ fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i64>) 
                 collect_expr_literals(else_branch, param, literals);
             }
         }
+        RustExpr::Match(match_expr) => {
+            collect_expr_literals(&match_expr.expr, param, literals);
+            for arm in &match_expr.arms {
+                collect_pattern_literals(&arm.pat, &match_expr.expr, param, literals);
+                if let Some((_, guard)) = &arm.guard {
+                    collect_expr_literals(guard, param, literals);
+                }
+                collect_expr_literals(&arm.body, param, literals);
+            }
+        }
         _ => {}
     }
 }
@@ -1900,6 +2760,101 @@ fn is_param_expr(expr: &RustExpr, param: &str) -> bool {
         .segments
         .last()
         .is_some_and(|segment| same_name(&segment.ident.to_string(), param))
+}
+
+/// Which scrutinee slot is the named parameter. Remainder slots are
+/// not order cuts of the parameter, matching `year % 4 == 0`.
+enum LiteralSlot {
+    Param,
+    Other,
+}
+
+fn scrutinee_slots(expr: &RustExpr, param: &str) -> Vec<LiteralSlot> {
+    match strip_expr(expr) {
+        RustExpr::Tuple(tuple) if tuple.attrs.is_empty() => tuple
+            .elems
+            .iter()
+            .map(|element| {
+                if is_param_expr(element, param) {
+                    LiteralSlot::Param
+                } else {
+                    LiteralSlot::Other
+                }
+            })
+            .collect(),
+        other if is_param_expr(other, param) => vec![LiteralSlot::Param],
+        _ => vec![LiteralSlot::Other],
+    }
+}
+
+fn collect_pattern_literals(pat: &Pat, scrutinee: &RustExpr, param: &str, literals: &mut Vec<i64>) {
+    let slots = scrutinee_slots(scrutinee, param);
+    collect_pat_literals(pat, &slots, literals);
+}
+
+fn collect_pat_literals(pat: &Pat, slots: &[LiteralSlot], literals: &mut Vec<i64>) {
+    match pat {
+        Pat::Ident(ident) => {
+            if let Some((_, sub)) = &ident.subpat {
+                collect_pat_literals(sub, slots, literals);
+            }
+        }
+        Pat::Paren(paren) => collect_pat_literals(&paren.pat, slots, literals),
+        Pat::Type(ascribed) => collect_pat_literals(&ascribed.pat, slots, literals),
+        Pat::Reference(reference) => collect_pat_literals(&reference.pat, slots, literals),
+        Pat::Or(or_pattern) => {
+            for case in &or_pattern.cases {
+                collect_pat_literals(case, slots, literals);
+            }
+        }
+        Pat::Tuple(tuple) if tuple.elems.len() == slots.len() => {
+            for (element, slot) in tuple.elems.iter().zip(slots) {
+                collect_pat_literals(element, std::slice::from_ref(slot), literals);
+            }
+        }
+        Pat::Lit(lit) => push_slot_int(slots, &lit.lit, literals),
+        Pat::Range(range) => {
+            if matches!(slots.first(), Some(LiteralSlot::Param)) && slots.len() == 1 {
+                if let Some(start) = &range.start {
+                    push_expr_int(start, literals);
+                }
+                if let Some(end) = &range.end {
+                    push_expr_int(end, literals);
+                }
+            }
+        }
+        Pat::TupleStruct(tuple) => {
+            for element in &tuple.elems {
+                collect_pat_literals(element, slots, literals);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_slot_int(slots: &[LiteralSlot], lit: &Lit, literals: &mut Vec<i64>) {
+    if slots.len() != 1 || !matches!(slots.first(), Some(LiteralSlot::Param)) {
+        return;
+    }
+    let Lit::Int(value) = lit else {
+        return;
+    };
+    let suffix = value.suffix();
+    if !suffix.is_empty() && int_type_range(suffix).is_none() {
+        return;
+    }
+    let Ok(parsed) = value.base10_parse::<i128>() else {
+        return;
+    };
+    if let Ok(value) = i64::try_from(parsed) {
+        literals.push(value);
+    }
+}
+
+fn push_expr_int(expr: &RustExpr, literals: &mut Vec<i64>) {
+    if let Some(value) = guard_literal(expr).and_then(|value| i64::try_from(value).ok()) {
+        literals.push(value);
+    }
 }
 
 /// Reads an enum variant literal, written in full as `Enum::Variant`.

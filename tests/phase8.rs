@@ -384,6 +384,290 @@ fn class_sufficiency_does_not_change_the_anchored_verdict() {
     );
 }
 
+#[test]
+fn leap_year_match_matches_the_expression() {
+    let expression = diagnose(
+        &wishlist("leap_impl.rs"),
+        &wishlist("leap_tests.rs"),
+        "is_leap_year",
+    );
+    let matched = diagnose(
+        &wishlist("leap_match_impl.rs"),
+        &wishlist("leap_tests.rs"),
+        "is_leap_year",
+    );
+    assert!(matched.decomposition.complete);
+    assert_eq!(
+        matched.decomposition.cell_count,
+        expression.decomposition.cell_count
+    );
+    assert_eq!(matched.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(matched.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+    assert_eq!(
+        require(matched.coordinate_determination.as_ref(), "B2").status,
+        Satisfied
+    );
+    assert_eq!(matched.implementation_conformance.status, Satisfied);
+    assert_eq!(
+        matched.anchored_feasibility.status,
+        expression.anchored_feasibility.status
+    );
+    assert_eq!(
+        require(matched.type_determination.as_ref(), "match B1").status,
+        require(expression.type_determination.as_ref(), "expr B1").status
+    );
+    assert_eq!(
+        require(matched.coordinate_determination.as_ref(), "match B2").status,
+        require(expression.coordinate_determination.as_ref(), "expr B2").status
+    );
+}
+
+#[test]
+fn teen_range_pattern_leaves_the_same_slack() {
+    let tests = wishlist("teen_tests.rs");
+    let expression = diagnose(TEEN, &tests, "is_teen");
+    let matched = diagnose(&wishlist("teen_match_impl.rs"), &tests, "is_teen");
+    assert!(matched.decomposition.complete);
+    assert_eq!(
+        matched.decomposition.cell_count,
+        expression.decomposition.cell_count
+    );
+    assert_eq!(matched.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(matched.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+    let coordinate = require(matched.coordinate_determination.as_ref(), "B2");
+    assert_eq!(coordinate.status, Violated);
+    let lines = evidence(coordinate);
+    let expression_lines = evidence(require(
+        expression.coordinate_determination.as_ref(),
+        "expression B2",
+    ));
+    assert!(lines.contains("{13}"), "{lines}");
+    assert!(lines.contains("{19, 20}"), "{lines}");
+    assert!(lines.contains("is_teen(13)"), "{lines}");
+    assert!(lines.contains("is_teen(19)"), "{lines}");
+    assert!(lines.contains("is_teen(20)"), "{lines}");
+    assert_eq!(lines, expression_lines);
+    assert_eq!(matched.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn unreadable_match_scrutinee_is_an_extraction_limit() {
+    let result = diagnose(
+        "fn f(n: i64) -> bool { match n + 1 { 0 => true, _ => false } }",
+        "#[test] fn cases() { assert_eq!(f(0), true); }",
+        "f",
+    );
+    assert!(!result.decomposition.complete);
+    assert_eq!(result.anchored_feasibility.status, Unknown);
+    assert_eq!(
+        result.anchored_feasibility.reason_tag,
+        Some(ReasonTag::ExtractionLimit)
+    );
+    assert!(
+        result
+            .anchored_feasibility
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("scrutinee")),
+        "{:?}",
+        result.anchored_feasibility.reason
+    );
+    assert_eq!(
+        require(result.type_determination.as_ref(), "B1").status,
+        Unknown
+    );
+}
+
+#[test]
+fn unreadable_match_pattern_is_an_extraction_limit() {
+    let result = diagnose(
+        "fn f(n: i64) -> bool { match n { [0] => true, _ => false } }",
+        "#[test] fn cases() { assert_eq!(f(0), true); }",
+        "f",
+    );
+    assert!(!result.decomposition.complete);
+    assert_eq!(result.anchored_feasibility.status, Unknown);
+    assert_eq!(
+        result.anchored_feasibility.reason_tag,
+        Some(ReasonTag::ExtractionLimit)
+    );
+    assert!(
+        result
+            .anchored_feasibility
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("match pattern")),
+        "{:?}",
+        result.anchored_feasibility.reason
+    );
+}
+
+#[test]
+fn bool_match_covers_the_finite_axis() {
+    let result = diagnose(
+        "fn neg(a: bool) -> bool { match a { true => false, false => true } }",
+        "#[test] fn cases() {
+            assert_eq!(neg(true), false);
+            assert_eq!(neg(false), true);
+        }",
+        "neg",
+    );
+    assert!(result.decomposition.complete);
+    assert_eq!(result.decomposition.cell_count, Some(2));
+    assert_eq!(result.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(result.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+    assert_eq!(
+        require(result.coordinate_determination.as_ref(), "B2").status,
+        Satisfied
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn enum_match_covers_every_variant() {
+    let source = "enum Color { Red, Green, Blue }
+        fn is_red(c: Color) -> bool {
+            match c { Red => true, Green => false, Blue => false }
+        }";
+    let tests = "#[test] fn cases() {
+        assert_eq!(is_red(Color::Red), true);
+        assert_eq!(is_red(Color::Green), false);
+        assert_eq!(is_red(Color::Blue), false);
+    }";
+    let result = diagnose(source, tests, "is_red");
+    assert!(result.decomposition.complete);
+    assert_eq!(result.decomposition.cell_count, Some(3));
+    assert_eq!(result.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(result.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn non_exhaustive_enum_match_is_an_extraction_limit() {
+    let result = diagnose(
+        "enum Color { Red, Green, Blue }
+         fn is_red(c: Color) -> bool {
+             match c { Color::Red => true, Color::Green => false }
+         }",
+        "#[test] fn cases() { assert_eq!(is_red(Color::Red), true); }",
+        "is_red",
+    );
+    assert!(!result.decomposition.complete);
+    assert_eq!(result.anchored_feasibility.status, Unknown);
+    assert_eq!(
+        result.anchored_feasibility.reason_tag,
+        Some(ReasonTag::ExtractionLimit)
+    );
+    assert!(
+        result
+            .anchored_feasibility
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("do not cover")),
+        "{:?}",
+        result.anchored_feasibility.reason
+    );
+}
+
+#[test]
+fn option_some_wildcard_selects_both_some_cells() {
+    let result = diagnose(
+        "fn is_some(x: Option<bool>) -> bool {
+            match x { Some(_) => true, None => false }
+         }",
+        "#[test] fn cases() {
+            assert_eq!(is_some(None), false);
+            assert_eq!(is_some(Some(false)), true);
+            assert_eq!(is_some(Some(true)), true);
+        }",
+        "is_some",
+    );
+    assert!(result.decomposition.complete);
+    assert_eq!(result.decomposition.cell_count, Some(3));
+    assert_eq!(result.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(result.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn binding_guard_is_an_ordinary_predicate() {
+    let result = diagnose(
+        "fn positive_even(n: i64) -> bool {
+            match n {
+                x if x > 0 && x % 2 == 0 => true,
+                _ => false,
+            }
+         }",
+        "#[test] fn cases() {
+            assert_eq!(positive_even(2), true);
+            assert_eq!(positive_even(4), true);
+            assert_eq!(positive_even(1), false);
+            assert_eq!(positive_even(-1), false);
+            assert_eq!(positive_even(-2), false);
+        }",
+        "positive_even",
+    );
+    assert!(result.decomposition.complete);
+    assert_eq!(result.anchored_feasibility.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+    assert_eq!(
+        require(result.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+}
+
+#[test]
+fn string_literal_pattern_uses_the_string_axis() {
+    let result = diagnose(
+        "fn paid(status: &str) -> bool {
+            match status { \"paid\" => true, _ => false }
+         }",
+        "#[test] fn cases() {
+            assert_eq!(paid(\"paid\"), true);
+            assert_eq!(paid(\"pending\"), false);
+        }",
+        "paid",
+    );
+    assert!(result.decomposition.complete);
+    assert_eq!(result.decomposition.cell_count, Some(2));
+    assert_eq!(result.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(result.type_determination.as_ref(), "B1").status,
+        Satisfied
+    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
+#[test]
+fn literal_pattern_on_an_inferred_integer_is_read() {
+    let result = diagnose(
+        "fn is_zero(n: i64) -> bool { match n { 0 => true, _ => false } }",
+        "#[test] fn cases() {
+            assert_eq!(is_zero(0), true);
+            assert_eq!(is_zero(1), false);
+        }",
+        "is_zero",
+    );
+    assert!(result.decomposition.complete);
+    assert_eq!(result.anchored_feasibility.status, Satisfied);
+    assert_eq!(result.implementation_conformance.status, Satisfied);
+}
+
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
         .arg("analyze")

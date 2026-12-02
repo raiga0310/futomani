@@ -1776,11 +1776,15 @@ fn suggest_ages(lo: i128, hi: i128, pivot: i128) -> Vec<i128> {
 }
 
 fn call_text(signature: &Signature, inputs: &[Value]) -> String {
-    // Field paths are not positional slots. Name them so a suggestion
-    // for `p.x` is not printed as a bare integer in argument order.
-    // A signature without a field path keeps the positional form, so
-    // existing reports stay byte-for-byte the same.
-    let named = signature.params().iter().any(|name| name.contains('.'));
+    // Field paths and array indices are not positional slots. Name
+    // them so a suggestion for `p.x` or `p[0]` is not printed as a
+    // bare integer in argument order. A signature without either
+    // keeps the positional form, so existing reports stay
+    // byte-for-byte the same.
+    let named = signature
+        .params()
+        .iter()
+        .any(|name| name.contains('.') || name.contains('['));
     let rendered = if named {
         signature
             .params()

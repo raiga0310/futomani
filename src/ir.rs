@@ -8,8 +8,10 @@ use serde::Serialize;
 /// actually use, and it rejects everything else before a descriptor
 /// is built. Parameters may be `bool`, `Option<bool>`, an enum
 /// declared in the same file, an integer type, or `&str`. A named-field
-/// struct argument is expanded into those types, one per field path,
-/// before the signature exists; `Ty` has no struct variant. The return
+/// struct, a tuple, and a fixed-length array are expanded into those
+/// types, one per field path, before the signature exists; `Ty` has
+/// no struct, tuple, or array variant. A shared reference `&T` is
+/// peeled to `T` first (`&str` stays the string axis). The return
 /// type may be `bool`, `Option<bool>`, a declared enum, or an integer
 /// type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -624,6 +626,10 @@ impl Serialize for Value {
 /// parameter is then one declared argument. A struct argument lists
 /// its fields in declaration order, nested structs included, so a
 /// test literal flattens into the same order as [`Signature::params`].
+/// A tuple lists elements the same way (`p.0`, then `p.1`). A
+/// fixed-length array lists one leaf per index (`p[0]`, `p[1]`).
+/// A shared reference records that the harness must pass a reference,
+/// and the inner shape is what the checks range over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArgShape {
     /// One analysis parameter.
@@ -635,14 +641,41 @@ pub(crate) enum ArgShape {
         /// Fields in declaration order.
         fields: Vec<(String, ArgShape)>,
     },
+    /// A tuple, elements in source order.
+    Tuple(Vec<ArgShape>),
+    /// A fixed-length array, one leaf per element.
+    Array(Vec<ArgShape>),
+    /// A shared reference peeled before analysis.
+    ///
+    /// The inner shape is the referent. `&str` is a [`Self::Leaf`],
+    /// not a reference wrapper.
+    Ref(Box<ArgShape>),
+}
+
+impl ArgShape {
+    /// Whether this shape, or anything nested in it, is a struct.
+    ///
+    /// The execution harness rebuilds tuples, arrays, and shared
+    /// references from their shapes. A struct value is still not
+    /// rebuilt.
+    pub(crate) fn contains_struct(&self) -> bool {
+        match self {
+            Self::Leaf => false,
+            Self::Struct { .. } => true,
+            Self::Tuple(elements) | Self::Array(elements) => {
+                elements.iter().any(Self::contains_struct)
+            }
+            Self::Ref(inner) => inner.contains_struct(),
+        }
+    }
 }
 
 /// A parsed signature with one to four declared parameters.
 ///
-/// A struct parameter is expanded into one analysis parameter per
-/// field path before any check runs. [`Signature::params`] is that
-/// expanded list. [`Signature::rust_source`] still renders the
-/// declaration, struct types included.
+/// A struct, tuple, or array parameter is expanded into one analysis
+/// parameter per field path before any check runs. A shared reference
+/// is peeled first. [`Signature::params`] is that expanded list.
+/// [`Signature::rust_source`] still renders the declaration.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Signature {
     pub(crate) name: String,
@@ -650,7 +683,7 @@ pub struct Signature {
     pub(crate) param_types: Vec<Ty>,
     pub(crate) return_ty: Ty,
     pub(crate) precondition: Option<Expr>,
-    /// Declaration text kept when parameters were expanded from structs.
+    /// Declaration text kept when parameters were expanded or peeled.
     pub(crate) source_header: Option<String>,
     /// Declared argument shapes. Empty when nothing was expanded.
     pub(crate) arg_shapes: Vec<ArgShape>,
@@ -677,8 +710,9 @@ impl Signature {
 
     /// Renders a Rust function header for use in diagnostic witnesses.
     ///
-    /// An expanded struct signature renders the declaration (`p: Point`),
-    /// not the field paths the checks range over.
+    /// An expanded signature renders the declaration (`p: Point`,
+    /// `p: (i32, bool)`, `x: &i32`), not the field paths the checks
+    /// range over.
     #[must_use]
     pub fn rust_source(&self) -> String {
         if let Some(header) = &self.source_header {

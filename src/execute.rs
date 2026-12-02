@@ -38,7 +38,7 @@ use serde::Serialize;
 
 use crate::analyzer::SufficiencyEvidence;
 use crate::contract::{TestCase, is_false};
-use crate::ir::{Signature, Ty, Value};
+use crate::ir::{ArgShape, Signature, Ty, Value};
 use crate::semantics::{assignments, eval};
 
 /// Default per-point timeout for execution, in milliseconds.
@@ -329,11 +329,12 @@ pub fn run(
     if let Some(reason) = generic_target_reason(implementation_source, signature.name()) {
         return ExecutionSection::Unavailable { reason };
     }
-    if signature.params().iter().any(|param| param.contains('.')) {
+    // Structs stay field paths. The harness does not rebuild
+    // `Point { .. }`. Tuples, arrays, and one shared reference are
+    // rebuilt from their shapes when the call is rendered.
+    if signature.arg_shapes.iter().any(ArgShape::contains_struct) {
         return ExecutionSection::Unavailable {
-            reason: "struct arguments are expanded into field paths for diagnosis; the harness \
-                     cannot rebuild the struct value"
-                .to_owned(),
+            reason: STRUCT_HARNESS_REASON.to_owned(),
         };
     }
     let tested = dedupe_tests(tests);
@@ -907,14 +908,53 @@ fn harness_main(
     Ok(main)
 }
 
+/// Why a struct argument is not executed. Kept verbatim: reports
+/// already name this sentence.
+const STRUCT_HARNESS_REASON: &str = concat!(
+    "struct arguments are expanded into field paths for diagnosis; the harness ",
+    "cannot rebuild the struct value"
+);
+
+/// Walks flattened analysis values while a shaped argument is rendered.
+struct ArgCursor<'a> {
+    types: &'a [Ty],
+    values: &'a [Value],
+    index: usize,
+}
+
+impl<'a> ArgCursor<'a> {
+    fn next_leaf(&mut self) -> Result<(&'a Ty, &'a Value), String> {
+        let ty = self.types.get(self.index).ok_or_else(|| {
+            "the harness could not line an expanded argument up with its type".to_owned()
+        })?;
+        let value = self.values.get(self.index).ok_or_else(|| {
+            "the harness could not line an expanded argument up with its value".to_owned()
+        })?;
+        self.index = self.index.saturating_add(1);
+        Ok((ty, value))
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.index == self.types.len() && self.index == self.values.len() {
+            Ok(())
+        } else {
+            Err(
+                "the harness could not line the expanded arguments up with the signature"
+                    .to_owned(),
+            )
+        }
+    }
+}
+
 /// Renders one call of the target as an expression producing the
 /// output's canonical text form, for the harness's point table.
+///
+/// An unexpanded signature renders one literal per analysis
+/// parameter, as before. An expanded signature rebuilds each
+/// declared argument: a tuple or array is written as that literal,
+/// and a shared reference is passed with `&`.
 fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<String, String> {
-    let mut rendered_args = Vec::new();
-    for (ty, value) in signature.param_types().iter().zip(inputs) {
-        rendered_args.push(argument_literal(value, ty)?);
-    }
-    let args = rendered_args.join(", ");
+    let args = render_arguments(signature, inputs)?;
     let call = format!("{call}({args})");
     Ok(match signature.return_ty() {
         Ty::Bool | Ty::Int { .. } => format!("format!(\"{{}}\", {call})"),
@@ -931,6 +971,60 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
         }
         Ty::Str => format!("format!(\"{{:?}}\", {call})"),
     })
+}
+
+/// Renders the argument list. Empty shapes mean nothing was expanded,
+/// so each analysis parameter is one positional literal.
+fn render_arguments(signature: &Signature, inputs: &[Value]) -> Result<String, String> {
+    if signature.arg_shapes.is_empty() {
+        let mut rendered_args = Vec::new();
+        for (ty, value) in signature.param_types().iter().zip(inputs) {
+            rendered_args.push(argument_literal(value, ty)?);
+        }
+        return Ok(rendered_args.join(", "));
+    }
+    let mut cursor = ArgCursor {
+        types: signature.param_types(),
+        values: inputs,
+        index: 0,
+    };
+    let mut rendered_args = Vec::new();
+    for shape in &signature.arg_shapes {
+        rendered_args.push(render_shape(shape, &mut cursor)?);
+    }
+    cursor.finish()?;
+    Ok(rendered_args.join(", "))
+}
+
+/// Renders one declared argument. A one-element tuple keeps the
+/// trailing comma so the expression is a tuple, not a parenthesized
+/// value.
+fn render_shape(shape: &ArgShape, cursor: &mut ArgCursor<'_>) -> Result<String, String> {
+    match shape {
+        ArgShape::Leaf => {
+            let (ty, value) = cursor.next_leaf()?;
+            argument_literal(value, ty)
+        }
+        ArgShape::Tuple(elements) => {
+            let inner = render_shape_list(elements, cursor)?;
+            if elements.len() == 1 {
+                Ok(format!("({inner},)"))
+            } else {
+                Ok(format!("({inner})"))
+            }
+        }
+        ArgShape::Array(elements) => Ok(format!("[{}]", render_shape_list(elements, cursor)?)),
+        ArgShape::Ref(inner) => Ok(format!("&({})", render_shape(inner, cursor)?)),
+        ArgShape::Struct { .. } => Err(STRUCT_HARNESS_REASON.to_owned()),
+    }
+}
+
+fn render_shape_list(shapes: &[ArgShape], cursor: &mut ArgCursor<'_>) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for shape in shapes {
+        parts.push(render_shape(shape, cursor)?);
+    }
+    Ok(parts.join(", "))
 }
 
 /// Renders a value as a Rust expression of the parameter's type.
@@ -1314,6 +1408,55 @@ mod tests {
         assert_eq!(
             argument_literal(&Value::Option(Some(false)), &Ty::Option(Box::new(Ty::Bool))),
             Ok("Some(false)".to_owned())
+        );
+    }
+
+    #[test]
+    fn shaped_calls_rebuild_tuples_arrays_and_references() {
+        let both = crate::frontend::parse_implementation(
+            "fn both(p: (i32, bool)) -> bool { p.0 > 0 && p.1 }",
+            "both",
+        )
+        .expect("both");
+        assert_eq!(
+            render_call("both", &both.signature, &[Value::Int(1), Value::Bool(true)]),
+            Ok(r#"format!("{}", both(((1 as i32), true)))"#.to_owned())
+        );
+        let only =
+            crate::frontend::parse_implementation("fn only(p: (i32,)) -> bool { p.0 > 0 }", "only")
+                .expect("only");
+        assert_eq!(
+            render_call("only", &only.signature, &[Value::Int(1)]),
+            Ok(r#"format!("{}", only(((1 as i32),)))"#.to_owned())
+        );
+        let neg =
+            crate::frontend::parse_implementation("fn neg(x: &i32) -> bool { *x < 0 }", "neg")
+                .expect("neg");
+        assert_eq!(
+            render_call("neg", &neg.signature, &[Value::Int(-1)]),
+            Ok(r#"format!("{}", neg(&((-1 as i32))))"#.to_owned())
+        );
+        let borrowed = crate::frontend::parse_implementation(
+            "fn both(p: &(i32, bool)) -> bool { p.0 > 0 && p.1 }",
+            "both",
+        )
+        .expect("borrowed tuple");
+        assert_eq!(
+            render_call(
+                "both",
+                &borrowed.signature,
+                &[Value::Int(1), Value::Bool(true)]
+            ),
+            Ok(r#"format!("{}", both(&(((1 as i32), true))))"#.to_owned())
+        );
+        let pair = crate::frontend::parse_implementation(
+            "fn ordered(p: [i32; 2]) -> bool { p[0] > 0 && p[1] < 10 }",
+            "ordered",
+        )
+        .expect("pair");
+        assert_eq!(
+            render_call("ordered", &pair.signature, &[Value::Int(1), Value::Int(9)]),
+            Ok(r#"format!("{}", ordered([(1 as i32), (9 as i32)]))"#.to_owned())
         );
     }
 

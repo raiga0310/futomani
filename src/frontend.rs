@@ -1804,6 +1804,12 @@ fn render_type(ty: &Type) -> String {
             text
         }
         Type::Paren(inner) => format!("({})", render_type(&inner.elem)),
+        Type::Array(array) => format!(
+            "[{}; {}]",
+            render_type(&array.elem),
+            render_array_len(&array.len)
+        ),
+        Type::Slice(slice) => format!("[{}]", render_type(&slice.elem)),
         Type::Tuple(tuple) => {
             let parts = tuple.elems.iter().map(render_type).collect::<Vec<_>>();
             if parts.len() == 1 {
@@ -1812,6 +1818,16 @@ fn render_type(ty: &Type) -> String {
                 format!("({})", parts.join(", "))
             }
         }
+        _ => "_".to_owned(),
+    }
+}
+
+fn render_array_len(expr: &RustExpr) -> String {
+    match strip_expr(expr) {
+        RustExpr::Lit(lit) => match &lit.lit {
+            Lit::Int(value) => value.base10_digits().to_string(),
+            _ => "_".to_owned(),
+        },
         _ => "_".to_owned(),
     }
 }
@@ -2127,6 +2143,9 @@ fn parse_arith(expr: &RustExpr, signature: &Signature) -> Result<Option<Arith>, 
             };
             Ok(Some(Arith::Neg(Box::new(inner))))
         }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            parse_arith(&unary.expr, signature)
+        }
         RustExpr::Binary(binary) if binary.attrs.is_empty() => {
             let Some(op) = arith_op(&binary.op) else {
                 return Ok(None);
@@ -2140,7 +2159,7 @@ fn parse_arith(expr: &RustExpr, signature: &Signature) -> Result<Option<Arith>, 
             Ok(Some(Arith::Bin(op, Box::new(left), Box::new(right))))
         }
         RustExpr::Lit(_) => Ok(int_literal(expr, signature.return_ty()).map(Arith::Lit)),
-        RustExpr::Path(_) | RustExpr::Field(_) => {
+        RustExpr::Path(_) | RustExpr::Field(_) | RustExpr::Index(_) => {
             let Some(name) = axis_name(expr) else {
                 return Ok(None);
             };
@@ -2212,8 +2231,14 @@ fn parse_signature(
         let FnArg::Typed(arg) = arg else {
             return Err(unsupported("receiver parameters are unsupported"));
         };
-        let Pat::Ident(pattern) = arg.pat.as_ref() else {
-            return Err(unsupported("expected a parameter name"));
+        let pattern = match peel_pat(arg.pat.as_ref()) {
+            Pat::Tuple(_) => {
+                return Err(unsupported(
+                    "tuple patterns in parameters are unsupported; parameters must be plain names",
+                ));
+            }
+            Pat::Ident(pattern) => pattern,
+            _ => return Err(unsupported("expected a parameter name")),
         };
         if !pattern.attrs.is_empty()
             || pattern.by_ref.is_some()
@@ -2279,6 +2304,31 @@ struct StructDecl {
     fields: Vec<(String, Type)>,
 }
 
+/// Largest fixed-length array accepted as one parameter.
+///
+/// Each element is its own axis. Past this length the signature is
+/// rejected so the product stays on the existing cell cap instead of
+/// growing a new axis kind.
+const MAX_ARRAY_LEN: usize = 4;
+
+/// Strips parentheses and invisible groups around a type.
+fn peel_type(ty: &Type) -> &Type {
+    match ty {
+        Type::Paren(inner) => peel_type(&inner.elem),
+        Type::Group(group) => peel_type(&group.elem),
+        other => other,
+    }
+}
+
+/// Strips parentheses around a pattern. Group patterns are not a
+/// `Pat` variant in syn.
+fn peel_pat(pat: &Pat) -> &Pat {
+    match pat {
+        Pat::Paren(inner) => peel_pat(&inner.pat),
+        other => other,
+    }
+}
+
 fn expand_parameter(
     name: &str,
     ty: &Type,
@@ -2287,10 +2337,31 @@ fn expand_parameter(
     structs: &[StructDecl],
     domains: &[(String, i128, i128)],
 ) -> Result<ExpandedParam, FrontendError> {
+    let ty = peel_type(ty);
     if let Some(decl) = struct_named(ty, structs) {
         let mut stack = Vec::new();
         return expand_struct(decl, name, function, enums, structs, &mut stack);
     }
+    if let Type::Tuple(tuple) = ty {
+        return expand_tuple(tuple, name, function, enums, structs);
+    }
+    if let Type::Array(array) = ty {
+        return expand_array(array, name, function, enums);
+    }
+    if let Type::Reference(reference) = ty {
+        return expand_reference(name, ty, reference, function, enums, structs, domains);
+    }
+    leaf_param(name, ty, function, enums, domains)
+}
+
+/// One scalar analysis parameter named `name`.
+fn leaf_param(
+    name: &str,
+    ty: &Type,
+    function: &ItemFn,
+    enums: &[Ty],
+    domains: &[(String, i128, i128)],
+) -> Result<ExpandedParam, FrontendError> {
     let literals = body_comparison_literals(function, name);
     let ty = parse_type(ty, name, enums, domains, &literals)?;
     Ok(ExpandedParam {
@@ -2299,6 +2370,194 @@ fn expand_parameter(
         literals: vec![literals],
         shape: ArgShape::Leaf,
     })
+}
+
+/// Peels one shared reference. `&str` stays a string axis. `&mut`
+/// and a second reference are rejected. The referent is expanded
+/// with the same rules as a parameter of that type.
+fn expand_reference(
+    name: &str,
+    ty: &Type,
+    reference: &syn::TypeReference,
+    function: &ItemFn,
+    enums: &[Ty],
+    structs: &[StructDecl],
+    domains: &[(String, i128, i128)],
+) -> Result<ExpandedParam, FrontendError> {
+    if reference.mutability.is_some() {
+        return Err(unsupported("mutable references are unsupported"));
+    }
+    if is_str_ref(ty) {
+        return leaf_param(name, ty, function, enums, domains);
+    }
+    let inner = peel_type(&reference.elem);
+    if matches!(inner, Type::Reference(_)) {
+        return Err(unsupported("nested references are unsupported"));
+    }
+    let mut expanded = expand_parameter(name, inner, function, enums, structs, domains)?;
+    expanded.shape = ArgShape::Ref(Box::new(expanded.shape));
+    Ok(expanded)
+}
+
+/// Flattens a tuple into index paths (`p.0`, `p.1`, nested `p.0.1`).
+///
+/// An element is a scalar the allowlist already accepts, or another
+/// tuple. A struct, array, or reference other than `&str` is rejected
+/// here rather than expanded: those compositions are not part of this
+/// lowering.
+fn expand_tuple(
+    tuple: &syn::TypeTuple,
+    prefix: &str,
+    function: &ItemFn,
+    enums: &[Ty],
+    structs: &[StructDecl],
+) -> Result<ExpandedParam, FrontendError> {
+    if tuple.elems.is_empty() {
+        return Err(unsupported("empty tuple parameters are unsupported"));
+    }
+    let mut names = Vec::new();
+    let mut types = Vec::new();
+    let mut literals = Vec::new();
+    let mut elements = Vec::new();
+    for (index, element) in tuple.elems.iter().enumerate() {
+        let path = format!("{prefix}.{index}");
+        let inner = expand_tuple_element(&path, element, function, enums, structs)?;
+        names.extend(inner.names);
+        types.extend(inner.types);
+        literals.extend(inner.literals);
+        elements.push(inner.shape);
+    }
+    Ok(ExpandedParam {
+        names,
+        types,
+        literals,
+        shape: ArgShape::Tuple(elements),
+    })
+}
+
+fn expand_tuple_element(
+    path: &str,
+    ty: &Type,
+    function: &ItemFn,
+    enums: &[Ty],
+    structs: &[StructDecl],
+) -> Result<ExpandedParam, FrontendError> {
+    let ty = peel_type(ty);
+    if let Type::Tuple(tuple) = ty {
+        return expand_tuple(tuple, path, function, enums, structs);
+    }
+    if !tuple_element_allowed(ty, structs) {
+        return Err(unsupported(format!(
+            "tuple element `{path}` must be a scalar or a nested tuple"
+        )));
+    }
+    leaf_param(path, ty, function, enums, &[]).map_err(|error| match error {
+        FrontendError::Unsupported(reason) => {
+            unsupported(format!("tuple element `{path}`: {reason}"))
+        }
+        parse @ FrontendError::Parse(_) => parse,
+    })
+}
+
+/// Scalars, including `&str`, and not a struct, array, or other reference.
+fn tuple_element_allowed(ty: &Type, structs: &[StructDecl]) -> bool {
+    if struct_named(ty, structs).is_some() || matches!(ty, Type::Array(_) | Type::Slice(_)) {
+        return false;
+    }
+    if matches!(ty, Type::Reference(_)) && !is_str_ref(ty) {
+        return false;
+    }
+    true
+}
+
+/// Expands `[T; N]` into `prefix[0]` .. `prefix[N-1]`.
+///
+/// `N` is an integer literal from 1 to [`MAX_ARRAY_LEN`]. `T` is
+/// `bool`, an integer, or an enum declared in the same file.
+fn expand_array(
+    array: &syn::TypeArray,
+    prefix: &str,
+    function: &ItemFn,
+    enums: &[Ty],
+) -> Result<ExpandedParam, FrontendError> {
+    let len = array_length(&array.len)?;
+    let mut names = Vec::new();
+    let mut types = Vec::new();
+    let mut literals = Vec::new();
+    let mut elements = Vec::new();
+    for index in 0..len {
+        let path = format!("{prefix}[{index}]");
+        let element_literals = body_comparison_literals(function, &path);
+        let ty = array_element_type(&array.elem, &path, enums, &element_literals)?;
+        names.push(path);
+        types.push(ty);
+        literals.push(element_literals);
+        elements.push(ArgShape::Leaf);
+    }
+    Ok(ExpandedParam {
+        names,
+        types,
+        literals,
+        shape: ArgShape::Array(elements),
+    })
+}
+
+fn array_element_type(
+    ty: &Type,
+    path: &str,
+    enums: &[Ty],
+    literals: &[i128],
+) -> Result<Ty, FrontendError> {
+    match parse_type(ty, path, enums, &[], literals) {
+        Ok(ty) if is_array_scalar(&ty) => Ok(ty),
+        Err(FrontendError::Unsupported(reason)) if reason.contains("does not fit in i128") => {
+            Err(unsupported(format!("array element `{path}`: {reason}")))
+        }
+        Ok(_) | Err(FrontendError::Unsupported(_)) => Err(unsupported(format!(
+            "array element `{path}` must be bool, an integer, or a declared enum"
+        ))),
+        Err(parse @ FrontendError::Parse(_)) => Err(parse),
+    }
+}
+
+fn is_array_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Bool | Ty::Int { .. } | Ty::Enum { .. })
+}
+
+/// The integer literal length of a fixed-length array, when it is
+/// in `1..=MAX_ARRAY_LEN`.
+fn array_length(expr: &RustExpr) -> Result<usize, FrontendError> {
+    let expr = strip_expr(expr);
+    let RustExpr::Lit(lit) = expr else {
+        return Err(unsupported(
+            "fixed-length array length must be an integer literal",
+        ));
+    };
+    if !lit.attrs.is_empty() {
+        return Err(unsupported(
+            "fixed-length array length must be an integer literal",
+        ));
+    }
+    let Lit::Int(value) = &lit.lit else {
+        return Err(unsupported(
+            "fixed-length array length must be an integer literal",
+        ));
+    };
+    let parsed = value
+        .base10_parse::<u128>()
+        .map_err(|_| unsupported("fixed-length array length must be an integer literal"))?;
+    let len = usize::try_from(parsed).unwrap_or(MAX_ARRAY_LEN.saturating_add(1));
+    if len == 0 {
+        return Err(unsupported(
+            "fixed-length arrays must have at least one element",
+        ));
+    }
+    if len > MAX_ARRAY_LEN {
+        return Err(unsupported(
+            "fixed-length arrays longer than 4 are unsupported",
+        ));
+    }
+    Ok(len)
 }
 
 /// Flattens a struct into field-path parameters. Integer fields take
@@ -2385,8 +2644,23 @@ fn plain_type_ident(ty: &Type) -> Option<String> {
 /// from the tests and the body instead (design R2), and the domain
 /// field is never enumerated for a return type.
 fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
     if is_bool(ty) {
         return Ok(Ty::Bool);
+    }
+    if let Type::Tuple(_) = ty {
+        return Err(unsupported("tuple return types are unsupported"));
+    }
+    if let Type::Array(_) = ty {
+        return Err(unsupported("array return types are unsupported"));
+    }
+    if let Type::Reference(reference) = ty {
+        if reference.mutability.is_some() {
+            return Err(unsupported(
+                "mutable reference return types are unsupported",
+            ));
+        }
+        return Err(unsupported("reference return types are unsupported"));
     }
     let Type::Path(path) = ty else {
         return Err(unsupported(
@@ -2570,9 +2844,12 @@ fn parse_condition(
 ) -> Result<Expr, FrontendError> {
     match expr {
         RustExpr::Lit(_) => bool_literal(expr).map(Expr::Lit),
-        RustExpr::Path(_) | RustExpr::Field(_) => param_var(expr, signature),
+        RustExpr::Path(_) | RustExpr::Field(_) | RustExpr::Index(_) => param_var(expr, signature),
         RustExpr::Paren(paren) if paren.attrs.is_empty() => {
             parse_condition(&paren.expr, signature, allow_ordering)
+        }
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            parse_condition(&unary.expr, signature, allow_ordering)
         }
         RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Not(_)) => {
             Ok(Expr::Not(Box::new(parse_condition(
@@ -2917,22 +3194,47 @@ fn parameter_index(expr: &RustExpr, signature: &Signature) -> Option<usize> {
 }
 
 /// The analysis parameter named by an expression: a bare parameter,
-/// or a field chain such as `p.x` or `w.inner.x`.
+/// a field chain (`p.x`, `w.inner.x`), a tuple index (`p.0`,
+/// `p.0.1`), or a literal array index (`p[0]`). A leading `*` or `&`
+/// is stripped, so `*x` names `x`.
 fn axis_name(expr: &RustExpr) -> Option<String> {
     match strip_expr(expr) {
         RustExpr::Reference(reference) if reference.attrs.is_empty() => axis_name(&reference.expr),
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            axis_name(&unary.expr)
+        }
         RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
             path.path.get_ident().map(ToString::to_string)
         }
         RustExpr::Field(field) if field.attrs.is_empty() => {
             let base = axis_name(&field.base)?;
-            let syn::Member::Named(member) = &field.member else {
-                return None;
-            };
-            Some(format!("{base}.{member}"))
+            match &field.member {
+                syn::Member::Named(member) => Some(format!("{base}.{member}")),
+                syn::Member::Unnamed(index) => Some(format!("{base}.{}", index.index)),
+            }
+        }
+        RustExpr::Index(index) if index.attrs.is_empty() => {
+            let base = axis_name(&index.expr)?;
+            let position = literal_index(&index.index)?;
+            Some(format!("{base}[{position}]"))
         }
         _ => None,
     }
+}
+
+/// A literal index such as `0` in `p[0]`. A variable or an expression
+/// is not an axis.
+fn literal_index(expr: &RustExpr) -> Option<u32> {
+    let RustExpr::Lit(lit) = strip_expr(expr) else {
+        return None;
+    };
+    if !lit.attrs.is_empty() {
+        return None;
+    }
+    let Lit::Int(value) = &lit.lit else {
+        return None;
+    };
+    value.base10_parse().ok()
 }
 
 fn param_var(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendError> {
@@ -5060,8 +5362,9 @@ impl<'a> TestReader<'a> {
     /// Reads a target call's arguments as literal input values.
     ///
     /// A signature that was not expanded still takes one literal per
-    /// analysis parameter. An expanded struct argument is one source
-    /// argument; its literal is flattened into field-path order.
+    /// analysis parameter. An expanded argument is one source
+    /// argument; a struct, tuple, array, or shared reference flattens
+    /// into analysis order.
     fn read_inputs(&self, call: &ExprCall) -> Result<Vec<Value>, SkippedReason> {
         if self.target.arg_shapes.is_empty() {
             if call.args.len() != self.target.arity() {
@@ -5816,7 +6119,89 @@ fn read_shaped<'a>(
             Ok((vec![value], rest))
         }
         ArgShape::Struct { name, fields } => read_struct_literal(argument, name, fields, types),
+        ArgShape::Tuple(elements) => read_tuple_literal(argument, elements, types),
+        ArgShape::Array(elements) => read_array_literal(argument, elements, types),
+        ArgShape::Ref(inner) => read_ref_literal(argument, inner, types),
     }
+}
+
+/// Reads `(literal, ...)` in element order, including a one-element
+/// tuple written with a trailing comma.
+fn read_tuple_literal<'a>(
+    argument: &RustExpr,
+    elements: &[ArgShape],
+    mut types: &'a [Ty],
+) -> Result<(Vec<Value>, &'a [Ty]), SkippedReason> {
+    let RustExpr::Tuple(literal) = strip(argument) else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    if !literal.attrs.is_empty() || literal.elems.len() != elements.len() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    let mut values = Vec::new();
+    for (element, shape) in literal.elems.iter().zip(elements) {
+        let (read, rest) = read_shaped(element, shape, types)?;
+        values.extend(read);
+        types = rest;
+    }
+    Ok((values, types))
+}
+
+/// Reads `[a, b, ...]` or the repeat form `[value; N]`.
+fn read_array_literal<'a>(
+    argument: &RustExpr,
+    elements: &[ArgShape],
+    mut types: &'a [Ty],
+) -> Result<(Vec<Value>, &'a [Ty]), SkippedReason> {
+    match strip(argument) {
+        RustExpr::Array(literal) => {
+            if !literal.attrs.is_empty() || literal.elems.len() != elements.len() {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            let mut values = Vec::new();
+            for (element, shape) in literal.elems.iter().zip(elements) {
+                let (read, rest) = read_shaped(element, shape, types)?;
+                values.extend(read);
+                types = rest;
+            }
+            Ok((values, types))
+        }
+        RustExpr::Repeat(repeat) => {
+            if !repeat.attrs.is_empty() {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            let Some(len) = literal_index(&repeat.len).and_then(|len| usize::try_from(len).ok())
+            else {
+                return Err(SkippedReason::NonLiteralArguments);
+            };
+            if len != elements.len() {
+                return Err(SkippedReason::NonLiteralArguments);
+            }
+            let mut values = Vec::new();
+            for shape in elements {
+                let (read, rest) = read_shaped(&repeat.expr, shape, types)?;
+                values.extend(read);
+                types = rest;
+            }
+            Ok((values, types))
+        }
+        _ => Err(SkippedReason::NonLiteralArguments),
+    }
+}
+
+/// Reads `&literal`. A mutable reference is not a value of `&T`.
+fn read_ref_literal<'a>(
+    argument: &RustExpr,
+    inner: &ArgShape,
+    types: &'a [Ty],
+) -> Result<(Vec<Value>, &'a [Ty]), SkippedReason> {
+    let RustExpr::Reference(reference) = strip(argument) else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    if !reference.attrs.is_empty() || reference.mutability.is_some() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    read_shaped(&reference.expr, inner, types)
 }
 
 /// Reads `Name { field: literal, ... }` in declaration order.

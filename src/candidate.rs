@@ -313,10 +313,10 @@ fn row_product(types: &[Ty]) -> Option<u64> {
 /// no candidates, so the candidate checks report Unsupported while
 /// the row-independent checks still run.
 ///
-/// A struct parameter can expand into more than four field paths.
-/// The generator follows that list; the 64-row cap is what stops a
-/// product that is too large. The all-Boolean [`generate`] stays at
-/// four parameters because its tables are `u16`.
+/// A struct, tuple, or array parameter can expand into more than four
+/// field paths. The generator follows that list; the 64-row cap is
+/// what stops a product that is too large. The all-Boolean
+/// [`generate`] stays at four parameters because its tables are `u16`.
 ///
 /// # Panics
 ///
@@ -542,8 +542,9 @@ struct ValuedEntry {
 /// [`generate_typed`]: the returned space is marked
 /// [`ValuedCandidateSpace::over_cap`] and holds no candidates.
 ///
-/// A struct parameter can expand into more than four field paths,
-/// as in [`generate_typed`]. The 64-row cap still skips enumeration.
+/// A struct, tuple, or array parameter can expand into more than four
+/// field paths, as in [`generate_typed`]. The 64-row cap still skips
+/// enumeration.
 ///
 /// # Panics
 ///

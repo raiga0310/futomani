@@ -3,11 +3,17 @@
 //!
 //! Parameters may be `bool`, `Option<bool>`, an enum declared in the
 //! same file (attributes such as `#[derive]` are allowed), an integer
-//! type, `&str`, or a named-field struct declared in the same file. A
-//! struct argument expands into one axis per field path (`p.x`,
-//! `w.inner.x`) before the checks run; the signature line keeps the
-//! declaration. Tuple structs, unit structs, generic structs, and a
-//! struct in return position are unsupported. An integer domain is
+//! type, `&str`, a named-field struct declared in the same file, a
+//! tuple of scalars (tuples may nest), a shared reference `&T`, or a
+//! fixed-length array `[T; N]` with `N` from 1 to 4 whose elements are
+//! `bool`, an integer, or an enum. A struct, tuple, or array argument
+//! expands into one axis per field path (`p.x`, `p.0`, `p[0]`) before
+//! the checks run; a shared reference is peeled so the axis is the
+//! referent. The signature line keeps the declaration. `&str` stays a
+//! string axis. `&mut`, a nested reference, a tuple pattern in a
+//! parameter, and a struct, tuple, array, or reference in return
+//! position are unsupported. Tuple structs, unit structs, and generic
+//! structs are unsupported. An integer domain is
 //! stated by a precondition guard or left as the type's range, split by
 //! the comparisons in the body. Supported integer types are `i8`–`i64`,
 //! `isize`, `u8`–`u64`, and `usize`. `usize` has no claimed maximum, so

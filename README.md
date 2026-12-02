@@ -3,10 +3,14 @@
 contract-lens diagnoses tests for a small Rust function from the cell
 decomposition its implementation already draws. Parameters may be `bool`,
 `Option<bool>`, an enum declared in the same file, an integer type,
-`&str`, or a named-field struct declared in the same file. A struct
-argument is expanded into one axis per field path; the signature line
-keeps the declaration. The return type may be `bool`, `Option<bool>`, an
-enum declared in the same file, or an integer type. The absence of a
+`&str`, a named-field struct declared in the same file, a tuple of
+those scalars, a shared reference `&T`, or a fixed-length array
+`[T; N]` of `bool`, an integer, or an enum (`N` from 1 to 4). A
+struct, tuple, or array argument is expanded into one axis per field
+path (`p.x`, `p.0`, `p[0]`); a shared reference is peeled, and `&str`
+stays a string axis. The signature line keeps the declaration. The
+return type may be `bool`, `Option<bool>`, an enum declared in the
+same file, or an integer type. The absence of a
 specification is intentional. Tests are the only statement of intended
 behavior. The implementation supplies the predicates that cut the input
 space into cells, and the tool asks what those tests fix about that

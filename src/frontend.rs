@@ -16,8 +16,8 @@ use syn::{
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
     ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, Function, IntDomain, PayloadSide,
-    Polarity, QuantKind, RemKind, Signature, TagKind, Ty, Value, ValueExpr, integer_carrier_gap,
-    integer_carrier_reason, integer_type_bounds,
+    Polarity, QuantKind, RemKind, SeqForm, Signature, TagKind, Ty, Value, ValueExpr,
+    integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
 };
 use crate::semantics::eval;
 
@@ -2720,6 +2720,9 @@ fn expand_parameter(
             "bare slice parameters are unsupported; write a shared slice &[T]",
         ));
     }
+    if let Some(expanded) = try_expand_vec(name, ty, enums, SeqForm::Vec)? {
+        return Ok(expanded);
+    }
     if let Some(reason) = rejected_container(ty) {
         return Err(unsupported(reason));
     }
@@ -2768,6 +2771,9 @@ fn expand_reference(
     }
     if matches!(inner, Type::Slice(_)) {
         return expand_slice(name, inner, enums);
+    }
+    if let Some(expanded) = try_expand_vec(name, inner, enums, SeqForm::RefVec)? {
+        return Ok(expanded);
     }
     if matches!(inner, Type::Reference(_)) {
         return Err(unsupported("nested references are unsupported"));
@@ -3184,6 +3190,11 @@ fn scalar_record(decl: &StructDecl, enums: &[Ty]) -> Result<Ty, FrontendError> {
 /// struct field fails the whole record.
 fn parse_scalar_return(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
+    // A `Vec` return is named on its own. `&Vec` never reaches here:
+    // a reference return is rejected before the referent is read.
+    if vec_type_argument(ty)?.is_some() {
+        return Err(unsupported("Vec return types are unsupported"));
+    }
     if is_bool(ty) {
         return Ok(Ty::Bool);
     }
@@ -5358,7 +5369,7 @@ fn index_order(
     let Some(position) = index.index else {
         return Err(unsupported(POSITION_LIMIT));
     };
-    let Some(Ty::Slice { elem }) = signature.param_types().get(index.param) else {
+    let Some(Ty::Slice { elem, .. }) = signature.param_types().get(index.param) else {
         return Err(unsupported(INDEX_LITERAL));
     };
     if !elem.is_int() {
@@ -5405,7 +5416,7 @@ fn index_eq(
     let Some(position) = index.index else {
         return Err(unsupported(POSITION_LIMIT));
     };
-    let Some(Ty::Slice { elem }) = signature.param_types().get(index.param) else {
+    let Some(Ty::Slice { elem, .. }) = signature.param_types().get(index.param) else {
         return Err(unsupported(INDEX_LITERAL));
     };
     let value = if elem.is_int() {
@@ -7255,6 +7266,15 @@ impl<'a> TestReader<'a> {
 
     fn bind_name(name: &syn::Ident, closed: &RustExpr, env: &mut Env) {
         let owned = name.to_string();
+        // `vec![1, 2]` parses as a table of rows, and rows are not
+        // spliced into a later call. A sequence value has to stay an
+        // expression so `let xs = vec![1, 2]; f(xs)` is read as the
+        // literal. `for` still expands the comma form: the closed
+        // expression is the macro, and [`table_rows`] reads it.
+        if is_spliced_sequence(closed) {
+            env.insert(owned, Bound::Expr(closed.clone()));
+            return;
+        }
         if let Some(rows) = owned_literal_rows(closed) {
             env.insert(owned, Bound::Rows(rows));
             return;
@@ -7480,7 +7500,10 @@ fn table_rows(expr: &RustExpr, env: &Env) -> Option<Vec<RustExpr>> {
     let name = simple_ident(expr)?;
     match env.get(&name) {
         Some(Bound::Rows(rows)) => Some(rows.clone()),
-        Some(Bound::Expr(_)) | None => None,
+        // A `vec!` bound as an expression (so a call can splice it)
+        // is still a table when the loop names it without substitution.
+        Some(Bound::Expr(expr)) => owned_literal_rows(expr),
+        None => None,
     }
 }
 
@@ -8214,9 +8237,6 @@ fn rejected_container(ty: &Type) -> Option<&'static str> {
         return None;
     }
     let segment = path.path.segments.last()?;
-    if segment.ident == "Vec" {
-        return Some("Vec arguments are unsupported; only a shared slice &[T] is read");
-    }
     if segment.ident == "Box" {
         let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
             return None;
@@ -8237,30 +8257,106 @@ fn expand_slice(name: &str, ty: &Type, enums: &[Ty]) -> Result<ExpandedParam, Fr
             "bare slice parameters are unsupported; write a shared slice &[T]",
         ));
     };
-    let elem = slice_element_type(&slice.elem, name, enums)?;
+    expand_sequence(name, &slice.elem, enums, SeqForm::Slice)
+}
+
+/// `Vec<T>` or, with [`SeqForm::RefVec`], the referent of `&Vec<T>`.
+///
+/// `Ok(None)` means `ty` is not a bare `Vec`. The sequence then uses
+/// the same carrier as `&[T]`: one argument, the slice projections,
+/// and [`SeqForm`] only for the signature, a suggestion, and the harness.
+fn try_expand_vec(
+    name: &str,
+    ty: &Type,
+    enums: &[Ty],
+    form: SeqForm,
+) -> Result<Option<ExpandedParam>, FrontendError> {
+    let Some(element) = vec_type_argument(ty)? else {
+        return Ok(None);
+    };
+    expand_sequence(name, element, enums, form).map(Some)
+}
+
+/// The `T` of a single-segment `Vec<T>`.
+///
+/// A path that is not that name is `Ok(None)`, including `std::vec::Vec`.
+/// A `Vec` with a lifetime, a const, or any count other than one type
+/// argument is an error.
+fn vec_type_argument(ty: &Type) -> Result<Option<&Type>, FrontendError> {
+    let Type::Path(path) = peel_type(ty) else {
+        return Ok(None);
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Ok(None);
+    }
+    let Some(segment) = path.path.segments.last() else {
+        return Ok(None);
+    };
+    if segment.ident != "Vec" {
+        return Ok(None);
+    }
+    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return Err(unsupported("expected Vec<T> with one type argument"));
+    };
+    if arguments.args.len() != 1 {
+        if arguments
+            .args
+            .iter()
+            .any(|argument| matches!(argument, GenericArgument::Lifetime(_)))
+        {
+            return Err(unsupported("lifetime arguments on Vec are unsupported"));
+        }
+        return Err(unsupported("expected Vec<T> with one type argument"));
+    }
+    match arguments.args.first() {
+        Some(GenericArgument::Type(element)) => Ok(Some(element)),
+        Some(GenericArgument::Lifetime(_)) => {
+            Err(unsupported("lifetime arguments on Vec are unsupported"))
+        }
+        Some(_) | None => Err(unsupported("expected Vec<T> with one type argument")),
+    }
+}
+
+fn expand_sequence(
+    name: &str,
+    element: &Type,
+    enums: &[Ty],
+    form: SeqForm,
+) -> Result<ExpandedParam, FrontendError> {
+    let noun = match form {
+        SeqForm::Slice => "slice",
+        SeqForm::Vec | SeqForm::RefVec => "Vec",
+    };
+    let elem = slice_element_type(element, name, enums, noun)?;
     Ok(ExpandedParam {
         names: vec![name.to_owned()],
         types: vec![Ty::Slice {
             elem: Box::new(elem),
+            form,
         }],
         literals: vec![Vec::new()],
         shape: ArgShape::Slice,
     })
 }
 
-fn slice_element_type(ty: &Type, name: &str, enums: &[Ty]) -> Result<Ty, FrontendError> {
+fn slice_element_type(
+    ty: &Type,
+    name: &str,
+    enums: &[Ty],
+    noun: &str,
+) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
     if is_str_ref(ty) {
-        return Err(unsupported(
-            "slice element of `&str` must be an integer or bool",
-        ));
+        return Err(unsupported(format!(
+            "{noun} element of `&str` must be an integer or bool"
+        )));
     }
     if matches!(
         ty,
         Type::Reference(_) | Type::Slice(_) | Type::Array(_) | Type::Tuple(_)
     ) {
         return Err(unsupported(format!(
-            "slice element of `{name}` must be an integer or bool"
+            "{noun} element of `{name}` must be an integer or bool"
         )));
     }
     if let Type::Path(path) = ty
@@ -8270,9 +8366,9 @@ fn slice_element_type(ty: &Type, name: &str, enums: &[Ty]) -> Result<Ty, Fronten
             .last()
             .is_some_and(|segment| segment.ident == "Option")
     {
-        return Err(unsupported(
-            "slice element of `Option` must be an integer or bool",
-        ));
+        return Err(unsupported(format!(
+            "{noun} element of `Option` must be an integer or bool"
+        )));
     }
     match parse_type(ty, name, enums, &[], &[]) {
         Ok(Ty::Bool) => Ok(Ty::Bool),
@@ -8280,13 +8376,13 @@ fn slice_element_type(ty: &Type, name: &str, enums: &[Ty]) -> Result<Ty, Fronten
         Ok(Ty::Enum {
             name: enum_name, ..
         }) => Err(unsupported(format!(
-            "slice element of `{enum_name}` must be an integer or bool, not an enum"
+            "{noun} element of `{enum_name}` must be an integer or bool, not an enum"
         ))),
         Err(FrontendError::Unsupported(reason)) if reason.contains("does not fit in i128") => {
             Err(unsupported(reason))
         }
         Ok(_) | Err(FrontendError::Unsupported(_)) => Err(unsupported(format!(
-            "slice element of `{name}` must be an integer or bool"
+            "{noun} element of `{name}` must be an integer or bool"
         ))),
         Err(parse @ FrontendError::Parse(_)) => Err(parse),
     }
@@ -8954,7 +9050,7 @@ fn parse_contains(
         ));
     }
     let inner = strip_expr(&reference.expr);
-    let Some(Ty::Slice { elem }) = signature.param_types().get(param) else {
+    let Some(Ty::Slice { elem, .. }) = signature.param_types().get(param) else {
         return Err(condition_error());
     };
     if let Some(value) = literal_value(inner, elem, false) {
@@ -9036,7 +9132,7 @@ fn parse_quant(
     let Some(binder) = closure_binder(input) else {
         return Err(unsupported(POSITION_LIMIT));
     };
-    let Some(Ty::Slice { elem }) = signature.param_types().get(param) else {
+    let Some(Ty::Slice { elem, .. }) = signature.param_types().get(param) else {
         return Err(condition_error());
     };
     let pred = parse_element_pred(&closure.body, &binder, elem, signature)?;
@@ -9369,16 +9465,26 @@ fn read_slice_argument<'a>(
     let (ty, rest) = types
         .split_first()
         .ok_or(SkippedReason::NonLiteralArguments)?;
-    let Ty::Slice { elem } = ty else {
+    let Ty::Slice { elem, form } = ty else {
         return Err(SkippedReason::NonLiteralArguments);
     };
+    let elements = match form {
+        SeqForm::Slice => read_shared_slice(argument, elem)?,
+        SeqForm::Vec => read_owned_vec(argument, elem)?,
+        SeqForm::RefVec => read_ref_vec(argument, elem)?,
+    };
+    Ok((vec![Value::Slice(elements)], rest))
+}
+
+/// `&[a, b]` or `&[value; N]`. A `vec!` literal is not a slice value.
+fn read_shared_slice(argument: &RustExpr, elem: &Ty) -> Result<Vec<Value>, SkippedReason> {
     let RustExpr::Reference(reference) = strip(argument) else {
         return Err(SkippedReason::NonLiteralArguments);
     };
     if !reference.attrs.is_empty() || reference.mutability.is_some() {
         return Err(SkippedReason::NonLiteralArguments);
     }
-    let elements = match strip(&reference.expr) {
+    match strip(&reference.expr) {
         RustExpr::Array(array) => {
             if !array.attrs.is_empty() {
                 return Err(SkippedReason::NonLiteralArguments);
@@ -9388,23 +9494,148 @@ fn read_slice_argument<'a>(
                 elements
                     .push(input_value(element, elem).ok_or(SkippedReason::NonLiteralArguments)?);
             }
-            elements
+            Ok(elements)
         }
-        RustExpr::Repeat(repeat) => {
-            if !repeat.attrs.is_empty() {
-                return Err(SkippedReason::NonLiteralArguments);
-            }
-            let Some(len) = literal_index(&repeat.len).and_then(|len| usize::try_from(len).ok())
-            else {
-                return Err(SkippedReason::NonLiteralArguments);
-            };
-            if len > SLICE_REPEAT_CAP {
-                return Err(SkippedReason::NonLiteralArguments);
-            }
-            let one = input_value(&repeat.expr, elem).ok_or(SkippedReason::NonLiteralArguments)?;
-            vec![one; len]
-        }
-        _ => return Err(SkippedReason::NonLiteralArguments),
+        RustExpr::Repeat(repeat) => repeat_values(&repeat.expr, &repeat.len, elem, &repeat.attrs),
+        _ => Err(SkippedReason::NonLiteralArguments),
+    }
+}
+
+/// `vec![a, b]`, `vec![value; N]`, `vec![]`, or `Vec::new()`.
+fn read_owned_vec(argument: &RustExpr, elem: &Ty) -> Result<Vec<Value>, SkippedReason> {
+    let argument = strip(argument);
+    if vec_macro(argument).is_some() {
+        return values_of_vec_macro(argument, elem);
+    }
+    if is_vec_new_call(argument) {
+        return Ok(Vec::new());
+    }
+    Err(SkippedReason::NonLiteralArguments)
+}
+
+/// `&vec![...]` or `&Vec::new()`. The `&` is the reference in `&Vec<T>`,
+/// not an extra borrow around an owned vector.
+fn read_ref_vec(argument: &RustExpr, elem: &Ty) -> Result<Vec<Value>, SkippedReason> {
+    let RustExpr::Reference(reference) = strip(argument) else {
+        return Err(SkippedReason::NonLiteralArguments);
     };
-    Ok((vec![Value::Slice(elements)], rest))
+    if !reference.attrs.is_empty() || reference.mutability.is_some() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    read_owned_vec(&reference.expr, elem)
+}
+
+fn repeat_values(
+    element: &RustExpr,
+    len: &RustExpr,
+    elem: &Ty,
+    attrs: &[syn::Attribute],
+) -> Result<Vec<Value>, SkippedReason> {
+    if !attrs.is_empty() {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    let Some(len) = literal_index(len).and_then(|len| usize::try_from(len).ok()) else {
+        return Err(SkippedReason::NonLiteralArguments);
+    };
+    if len > SLICE_REPEAT_CAP {
+        return Err(SkippedReason::NonLiteralArguments);
+    }
+    let one = input_value(element, elem).ok_or(SkippedReason::NonLiteralArguments)?;
+    Ok(vec![one; len])
+}
+
+/// `expr ; len`, with nothing left in the token stream.
+///
+/// `vec![0; 3]` is not an `ExprRepeat`. That form is `[0; 3]`.
+fn parse_vec_repeat(input: syn::parse::ParseStream<'_>) -> syn::Result<(RustExpr, RustExpr)> {
+    let element = input.parse()?;
+    input.parse::<Token![;]>()?;
+    let len = input.parse()?;
+    if !input.is_empty() {
+        return Err(input.error("trailing tokens after a vec repeat"));
+    }
+    Ok((element, len))
+}
+
+fn values_of_vec_macro(expr: &RustExpr, elem: &Ty) -> Result<Vec<Value>, SkippedReason> {
+    let invocation = vec_macro(expr).ok_or(SkippedReason::NonLiteralArguments)?;
+    let tokens = invocation.mac.tokens.clone();
+    if let Ok((element, len)) = parse_vec_repeat.parse2(tokens.clone()) {
+        return repeat_values(&element, &len, elem, &[]);
+    }
+    let parsed = Punctuated::<RustExpr, Token![,]>::parse_terminated
+        .parse2(tokens)
+        .map_err(|_| SkippedReason::NonLiteralArguments)?;
+    let mut elements = Vec::new();
+    for element in parsed {
+        elements.push(input_value(&element, elem).ok_or(SkippedReason::NonLiteralArguments)?);
+    }
+    Ok(elements)
+}
+
+/// A bare `vec!` macro, not `std::vec!` and not a macro with arguments
+/// on the path.
+fn vec_macro(expr: &RustExpr) -> Option<&syn::ExprMacro> {
+    let RustExpr::Macro(invocation) = strip(expr) else {
+        return None;
+    };
+    if !invocation.attrs.is_empty() {
+        return None;
+    }
+    let path = &invocation.mac.path;
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.segments.last()?;
+    if segment.ident != "vec" || !matches!(segment.arguments, PathArguments::None) {
+        return None;
+    }
+    Some(invocation)
+}
+
+/// `Vec::new()`, `Vec::<T>::new()`, or the same call under a path
+/// prefix such as `std::vec::Vec::new()`. The call takes no arguments.
+fn is_vec_new_call(expr: &RustExpr) -> bool {
+    let RustExpr::Call(call) = strip(expr) else {
+        return false;
+    };
+    if !call.attrs.is_empty() || !call.args.is_empty() {
+        return false;
+    }
+    let RustExpr::Path(path) = strip(call.func.as_ref()) else {
+        return false;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return false;
+    }
+    let segments: Vec<_> = path.path.segments.iter().collect();
+    let [prefix @ .., vec_seg, new_seg] = segments.as_slice() else {
+        return false;
+    };
+    if vec_seg.ident != "Vec" || new_seg.ident != "new" {
+        return false;
+    }
+    if !matches!(new_seg.arguments, PathArguments::None) {
+        return false;
+    }
+    prefix
+        .iter()
+        .all(|segment| matches!(segment.arguments, PathArguments::None))
+}
+
+/// A sequence literal that must be spliced into a later call:
+/// `vec!`, `Vec::new()`, or `&` of either.
+fn is_spliced_sequence(expr: &RustExpr) -> bool {
+    let expr = strip(expr);
+    if vec_macro(expr).is_some() || is_vec_new_call(expr) {
+        return true;
+    }
+    let RustExpr::Reference(reference) = expr else {
+        return false;
+    };
+    if !reference.attrs.is_empty() || reference.mutability.is_some() {
+        return false;
+    }
+    let inner = strip(&reference.expr);
+    vec_macro(inner).is_some() || is_vec_new_call(inner)
 }

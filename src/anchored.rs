@@ -5,8 +5,10 @@
 //! per value; `&str` contributes one cell per equality literal plus
 //! an "other" cell. A shared slice contributes one axis per
 //! projection the body reads (length, sortedness, containment, or a
-//! quantifier), and a key absorbed into `xs.contains(&key)`
-//! contributes none. The diagnosis is about that decomposition:
+//! quantifier). `Vec<T>` and `&Vec<T>` use those same axes; only a
+//! suggested call is spelled `vec!` or `&vec!`. A key absorbed into
+//! `xs.contains(&key)` contributes none. The diagnosis is about that
+//! decomposition:
 //! whether the tests contradict a constant cell, whether every cell
 //! is witnessed, and whether shared cut positions are pinned. It
 //! does not enumerate candidate expressions.
@@ -17,7 +19,7 @@ use crate::contract::{DiagnosticStatus, TestCase};
 use crate::depend::{self, IndexPlan};
 use crate::ir::{
     Arith, Body, CmpOp, ElementPred, Expr, PayloadSide, QuantKind, RemKind, Signature, TagKind, Ty,
-    Value, ValueExpr, arith_is_constant, render_arith, render_element_pred,
+    Value, ValueExpr, arith_is_constant, render_arith, render_element_pred, render_sequence,
 };
 use crate::semantics::eval;
 use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
@@ -1420,7 +1422,7 @@ fn slice_axes(
 
 fn slice_element(signature: &Signature, index: usize) -> Result<&Ty, Limit> {
     match signature.param_types().get(index) {
-        Some(Ty::Slice { elem }) => Ok(elem),
+        Some(Ty::Slice { elem, .. }) => Ok(elem),
         _ => Err(Limit::Extraction(
             "a literal index is only read on a slice parameter".into(),
         )),
@@ -2227,7 +2229,7 @@ fn realize(
         }
     }
     for (param, ty) in signature.param_types().iter().enumerate() {
-        let Ty::Slice { elem } = ty else {
+        let Ty::Slice { elem, .. } = ty else {
             continue;
         };
         let mut projection = projection_of(axes, axis_index, param);
@@ -3335,7 +3337,7 @@ fn length_suggestion(
     base: &SliceProjection,
     age: i128,
 ) -> Option<Vec<Value>> {
-    let Ty::Slice { elem } = signature.param_types().get(param)? else {
+    let Ty::Slice { elem, .. } = signature.param_types().get(param)? else {
         return None;
     };
     let len = usize::try_from(age).ok()?;
@@ -3659,7 +3661,7 @@ fn element_boundaries(
         let AxisSource::Quant { param, kind, pred } = &axis.source else {
             continue;
         };
-        let Some(Ty::Slice { elem }) = signature.param_types().get(*param) else {
+        let Some(Ty::Slice { elem, .. }) = signature.param_types().get(*param) else {
             continue;
         };
         let Ty::Int { name, .. } = elem.as_ref() else {
@@ -3917,6 +3919,9 @@ fn input_text(ty: &Ty, value: &Value) -> String {
     {
         return format!("String::from({text:?})");
     }
+    if let (Ty::Slice { form, .. }, Value::Slice(elements)) = (ty, value) {
+        return render_sequence(elements, *form);
+    }
     value.render()
 }
 
@@ -3926,7 +3931,9 @@ fn call_text(signature: &Signature, inputs: &[Value]) -> String {
     // bare integer in argument order. A signature without either
     // keeps the positional form, so existing reports stay
     // byte-for-byte the same. Owned strings are written
-    // `String::from(...)`; other values keep [`Value::render`].
+    // `String::from(...)`. A sequence uses the parameter's spelling
+    // (`&[1, 0]`, `vec![1, 0]`, or `&vec![1, 0]`). Other values keep
+    // [`Value::render`].
     let named = signature
         .params()
         .iter()

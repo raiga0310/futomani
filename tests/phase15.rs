@@ -656,10 +656,6 @@ fn empty_combinations_are_dropped_and_a_partial_overlap_is_kept() {
 fn out_of_scope_slice_forms_are_rejected_with_a_reason() {
     let cases = [
         (
-            "fn f(xs: Vec<i32>) -> bool { xs.is_empty() }",
-            "Vec arguments are unsupported; only a shared slice &[T] is read",
-        ),
-        (
             "fn f(xs: Box<[i32]>) -> bool { xs.is_empty() }",
             "boxed slices are unsupported",
         ),

@@ -16,6 +16,8 @@ use serde::Serialize;
 /// `&T` is peeled to `T` first (`&str` stays the string axis). A
 /// shared slice `&[T]` stays one parameter: the checks range over the
 /// projections the body reads, and `T` is `bool` or an integer.
+/// `Vec<T>` and `&Vec<T>` are that same carrier; [`SeqForm`] records
+/// only how the parameter was written.
 /// `Option<Option<integer>>` is two dependent sums. A finite `Option`
 /// other than `Option<bool>`, at most three layers of `bool`, `()`,
 /// a same-file enum, or `Option` of those, is one discrete axis.
@@ -49,14 +51,18 @@ pub enum Ty {
     /// predicate. The domain is not enumerated: candidate checks
     /// treat it as larger than their row cap.
     Str,
-    /// A shared slice `&[T]` of `bool` or an integer element.
+    /// A sequence of `bool` or integer elements: `&[T]`, `Vec<T>`, or `&Vec<T>`.
     ///
-    /// The slice itself is not enumerated. Candidate checks treat it
+    /// The sequence itself is not enumerated. Candidate checks treat it
     /// as larger than their row cap. Cell decomposition uses the
-    /// projections the body actually reads.
+    /// projections the body actually reads. [`SeqForm`] does not change
+    /// those projections; it only keeps the declared spelling for the
+    /// signature line, a suggested call, and the execution harness.
     Slice {
         /// Element type. `bool` or an integer.
         elem: Box<Ty>,
+        /// Whether the parameter was written `&[T]`, `Vec<T>`, or `&Vec<T>`.
+        form: SeqForm,
     },
     /// `Result<T, E>`. Payloads are the types a parameter may already
     /// be, including `()`. The value is not row-enumerated: candidate
@@ -93,6 +99,20 @@ pub enum Ty {
         /// Field names and types in declaration order.
         fields: Vec<(String, Ty)>,
     },
+}
+
+/// How a sequence parameter was written.
+///
+/// The three spellings share one carrier. Observations, cells, and
+/// values do not branch on this; rendering does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqForm {
+    /// A shared slice `&[T]`.
+    Slice,
+    /// An owned vector `Vec<T>`.
+    Vec,
+    /// A shared reference to an owned vector, `&Vec<T>`.
+    RefVec,
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
@@ -489,8 +509,17 @@ impl Ty {
             | (Ty::String, Ty::String)
             | (Ty::Char, Ty::Char)
             | (Ty::Unit, Ty::Unit) => true,
-            (Ty::Option(left), Ty::Option(right))
-            | (Ty::Slice { elem: left }, Ty::Slice { elem: right }) => left.same_type(right),
+            (Ty::Option(left), Ty::Option(right)) => left.same_type(right),
+            (
+                Ty::Slice {
+                    elem: left,
+                    form: left_form,
+                },
+                Ty::Slice {
+                    elem: right,
+                    form: right_form,
+                },
+            ) => left_form == right_form && left.same_type(right),
             (
                 Ty::Result {
                     ok: left_ok,
@@ -610,7 +639,11 @@ impl Ty {
             Self::Str => "&str".to_owned(),
             Self::String => "String".to_owned(),
             Self::Char => "char".to_owned(),
-            Self::Slice { elem } => format!("&[{}]", elem.rust_source()),
+            Self::Slice { elem, form } => match form {
+                SeqForm::Slice => format!("&[{}]", elem.rust_source()),
+                SeqForm::Vec => format!("Vec<{}>", elem.rust_source()),
+                SeqForm::RefVec => format!("&Vec<{}>", elem.rust_source()),
+            },
             Self::Result { ok, err } => {
                 format!("Result<{}, {}>", ok.rust_source(), err.rust_source())
             }
@@ -778,7 +811,7 @@ impl Ty {
                 .iter()
                 .any(|variant| *path == format!("{name}::{variant}")),
             (Self::Int { domain, .. }, Value::Int(value)) => domain.contains(*value),
-            (Self::Slice { elem }, Value::Slice(elements)) => {
+            (Self::Slice { elem, .. }, Value::Slice(elements)) => {
                 elements.iter().all(|element| elem_in_limits(elem, element))
             }
             (
@@ -1056,7 +1089,7 @@ impl Value {
             Self::Int(value) => value.to_string(),
             Self::Char(value) => format!("{value:?}"),
             Self::Str(value) => format!("{value:?}"),
-            Self::Slice(elements) => render_slice(elements),
+            Self::Slice(elements) => render_sequence(elements, SeqForm::Slice),
             Self::Ok(value) => format!("Ok({})", value.render()),
             Self::Err(value) => format!("Err({})", value.render()),
             Self::Unit => "()".to_owned(),
@@ -1072,11 +1105,21 @@ impl Value {
     }
 }
 
-/// Renders a slice the way a test writes it. A repeated element of
-/// length at least two uses `[value; n]`.
-fn render_slice(elements: &[Value]) -> String {
+/// Renders a sequence in the spelling of `form`.
+///
+/// A repeated element of length at least two uses `[value; n]`.
+/// `&[T]` stays `&[1, 0]`. `Vec<T>` is `vec![1, 0]`. `&Vec<T>` is
+/// `&vec![1, 0]`. [`Value::render`] always uses the slice spelling,
+/// because a stored value does not carry the parameter's form.
+#[must_use]
+pub(crate) fn render_sequence(elements: &[Value], form: SeqForm) -> String {
+    let (open, close) = match form {
+        SeqForm::Slice => ("&[", "]"),
+        SeqForm::Vec => ("vec![", "]"),
+        SeqForm::RefVec => ("&vec![", "]"),
+    };
     if elements.is_empty() {
-        return "&[]".to_owned();
+        return format!("{open}{close}");
     }
     let repeated = elements.len() >= 2
         && elements
@@ -1085,16 +1128,16 @@ fn render_slice(elements: &[Value]) -> String {
             .all(|element| elements.first().is_some_and(|first| first == element));
     if repeated {
         let Some(first) = elements.first() else {
-            return "&[]".to_owned();
+            return format!("{open}{close}");
         };
-        return format!("&[{}; {}]", first.render(), elements.len());
+        return format!("{open}{}; {}{close}", first.render(), elements.len());
     }
     let inner = elements
         .iter()
         .map(Value::render)
         .collect::<Vec<_>>()
         .join(", ");
-    format!("&[{inner}]")
+    format!("{open}{inner}{close}")
 }
 
 impl Serialize for Value {

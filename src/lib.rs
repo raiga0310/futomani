@@ -11,7 +11,10 @@
 //! tuple of scalars (tuples may nest), a shared reference `&T`, or a
 //! fixed-length array `[T; N]` with `N` from 1 to 4 whose elements are
 //! `bool`, an integer, or an enum, or a shared slice `&[T]` whose
-//! element is `bool` or an integer in that range. A struct, tuple, or
+//! element is `bool` or an integer in that range. `Vec<T>` and
+//! `&Vec<T>` are that same sequence: the body is read through the
+//! slice projections, and the signature, a suggested call, and the
+//! execution harness keep `Vec` / `vec!` or `&Vec` / `&vec!`. A struct, tuple, or
 //! array argument expands into one axis per field path (`p.x`, `p.0`,
 //! `p[0]`) before the checks run; a shared reference is peeled so the
 //! axis is the referent. A slice stays one declared argument. The body
@@ -27,7 +30,7 @@
 //! signature is still read. The
 //! signature line keeps the declaration. `&str` stays a string axis.
 //! `&mut`, a nested reference, a tuple pattern in a parameter, and a
-//! tuple, array, reference, or slice in return position are
+//! tuple, array, reference, slice, or `Vec` in return position are
 //! unsupported. A same-file named-field struct may be returned whole
 //! when every field is `bool`, `Option<bool>`, a declared enum, an
 //! integer, or `char`; any other field rejects the whole return, and

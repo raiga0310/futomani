@@ -38,7 +38,7 @@ use serde::Serialize;
 
 use crate::analyzer::SufficiencyEvidence;
 use crate::contract::{TestCase, is_false};
-use crate::ir::{ArgShape, Body, Signature, Ty, Value};
+use crate::ir::{ArgShape, Body, SeqForm, Signature, Ty, Value};
 use crate::semantics::{assignments, eval};
 
 /// Default per-point timeout for execution, in milliseconds.
@@ -1294,7 +1294,9 @@ fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
                 Ok(format!("{value}{name}"))
             }
         }
-        (Value::Slice(elements), Ty::Slice { elem }) => render_slice_literal(elements, elem),
+        (Value::Slice(elements), Ty::Slice { elem, form }) => {
+            render_slice_literal(elements, elem, *form)
+        }
         (Value::OptionInt(None), Ty::Option(inner)) if inner.is_int() => Ok("None".to_owned()),
         (Value::OptionInt(Some(value)), Ty::Option(inner)) if inner.is_int() => Ok(format!(
             "Some({})",
@@ -1312,9 +1314,14 @@ fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
     }
 }
 
-fn render_slice_literal(elements: &[Value], elem: &Ty) -> Result<String, String> {
+fn render_slice_literal(elements: &[Value], elem: &Ty, form: SeqForm) -> Result<String, String> {
+    let (open, close) = match form {
+        SeqForm::Slice => ("&[", "]"),
+        SeqForm::Vec => ("vec![", "]"),
+        SeqForm::RefVec => ("&vec![", "]"),
+    };
     if elements.is_empty() {
-        return Ok("&[]".to_owned());
+        return Ok(format!("{open}{close}"));
     }
     let repeated = elements.len() >= 2
         && elements
@@ -1323,10 +1330,10 @@ fn render_slice_literal(elements: &[Value], elem: &Ty) -> Result<String, String>
             .all(|element| elements.first().is_some_and(|first| first == element));
     if repeated {
         let Some(first) = elements.first() else {
-            return Ok("&[]".to_owned());
+            return Ok(format!("{open}{close}"));
         };
         return Ok(format!(
-            "&[{}; {}]",
+            "{open}{}; {}{close}",
             argument_literal(first, elem)?,
             elements.len()
         ));
@@ -1335,7 +1342,7 @@ fn render_slice_literal(elements: &[Value], elem: &Ty) -> Result<String, String>
     for element in elements {
         parts.push(argument_literal(element, elem)?);
     }
-    Ok(format!("&[{}]", parts.join(", ")))
+    Ok(format!("{open}{}{close}", parts.join(", ")))
 }
 
 /// The crate path: the harness depends on the target crate by
@@ -1402,7 +1409,7 @@ fn enum_in_signature(signature: &Signature) -> Option<String> {
     fn enum_name(ty: &Ty) -> Option<String> {
         match ty {
             Ty::Enum { name, .. } => Some(name.clone()),
-            Ty::Option(inner) | Ty::Slice { elem: inner } => enum_name(inner),
+            Ty::Option(inner) | Ty::Slice { elem: inner, .. } => enum_name(inner),
             Ty::Result { ok, err } => enum_name(ok).or_else(|| enum_name(err)),
             Ty::Record { fields, .. } => fields.iter().find_map(|(_, ty)| enum_name(ty)),
             Ty::Bool | Ty::Int { .. } | Ty::Str | Ty::String | Ty::Char | Ty::Unit => None,

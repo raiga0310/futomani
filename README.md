@@ -10,7 +10,9 @@ declared in the same file, an integer type,
 `&str`, `String`, `char`, a named-field struct declared in the same file, a tuple of
 those scalars, a shared reference `&T`, a fixed-length array
 `[T; N]` of `bool`, an integer, or an enum (`N` from 1 to 4), or a
-shared slice `&[T]` of `bool` or an integer. A struct, tuple, or
+shared slice `&[T]` of `bool` or an integer. `Vec<T>` and `&Vec<T>`
+use those same projections; a suggestion is spelled `vec!` or `&vec!`,
+and the signature line keeps the declaration. A struct, tuple, or
 array argument is expanded into one axis per field path (`p.x`,
 `p.0`, `p[0]`); a shared reference is peeled, and `&str` stays a
 string axis. A slice stays one declared argument. Only the
@@ -31,8 +33,8 @@ axis by code point; equality is a degenerate interval, and an interval
 with no Unicode scalar is dropped. The return type may be `bool`,
 `Option<bool>`, an enum declared in the same file, an integer
 type, `char`, or a same-file named-field struct whose fields are
-those value types. A record does not add input axes. A slice is not
-a return type. The absence of a
+those value types. A record does not add input axes. A slice or a
+`Vec` is not a return type. The absence of a
 specification is intentional. Tests are the only statement of intended
 behavior. The implementation supplies the predicates that cut the input
 space into cells, and the tool asks what those tests fix about that

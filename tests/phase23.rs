@@ -251,7 +251,7 @@ fn binary_coded_decimal_passes_the_module_doc_and_keeps_its_signature() {
     assert_eq!(run.source, "fn binary_coded_decimal(number: i32) -> String");
     let body_error = run.body_error.expect("the body stays an extraction limit");
     assert!(
-        body_error.contains("expected a single tail expression in the function body"),
+        body_error.contains("expected a literal, a parameter of the return type, arithmetic, an if expression, or a match expression in the function body"),
         "{body_error}"
     );
     assert!(!body_error.contains(FILE_ATTRIBUTE), "{body_error}");

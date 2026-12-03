@@ -24,6 +24,8 @@ use crate::semantics::eval;
 /// Caps delimiter nesting before syn parses, since debug builds were measured
 /// overflowing the stack in syn at roughly 550–600 nested parentheses.
 const MAX_NESTING_DEPTH: usize = 256;
+/// Caps the size of a body after sequential `let` bindings are expanded.
+const MAX_LET_EXPANSION_NODES: usize = 256;
 
 /// Failure to parse Rust source or lower it into the supported Boolean subset.
 #[derive(Debug)]
@@ -2317,10 +2319,8 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
     // Leading precondition guards are not part of the tail expression:
     // on every input in the domain they hold by construction.
     let (_, rest) = split_guards(function)?;
-    let [Stmt::Expr(expression, None)] = rest else {
-        return Err(tail_error(function, signature));
-    };
-    parse_expr(expression, signature)
+    let expression = body_tail(rest, function, signature)?;
+    parse_expr(&expression, signature)
 }
 
 /// Lowers the tail expression of a function with a non-Boolean
@@ -2328,10 +2328,123 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
 /// same way as for Boolean bodies.
 fn lower_value_body(function: &ItemFn, signature: &Signature) -> Result<ValueExpr, FrontendError> {
     let (_, rest) = split_guards(function)?;
-    let [Stmt::Expr(expression, None)] = rest else {
+    let expression = body_tail(rest, function, signature)?;
+    parse_value_expr(&expression, signature)
+}
+
+/// Reads a function body as a tail expression, expanding its simple
+/// sequential `let` bindings first. The returned expression is owned because
+/// a binding may be replaced by a clone of an earlier right-hand side.
+fn body_tail(
+    statements: &[Stmt],
+    function: &ItemFn,
+    signature: &Signature,
+) -> Result<RustExpr, FrontendError> {
+    let Some((tail, prefix)) = statements.split_last() else {
         return Err(tail_error(function, signature));
     };
-    parse_value_expr(expression, signature)
+    let tail = match tail {
+        Stmt::Expr(RustExpr::Return(return_expr), _) => {
+            let Some(expression) = &return_expr.expr else {
+                return Err(tail_error(function, signature));
+            };
+            expression.as_ref().clone()
+        }
+        Stmt::Expr(expression, None) => expression.clone(),
+        _ => return Err(tail_error(function, signature)),
+    };
+
+    let mut bindings = HashMap::new();
+    for statement in prefix {
+        let Stmt::Local(local) = statement else {
+            return Err(tail_error(function, signature));
+        };
+        let Some(initializer) = &local.init else {
+            return Err(tail_error(function, signature));
+        };
+        let Pat::Ident(pattern) = &local.pat else {
+            return Err(tail_error(function, signature));
+        };
+        if !local.attrs.is_empty()
+            || !pattern.attrs.is_empty()
+            || pattern.by_ref.is_some()
+            || pattern.mutability.is_some()
+            || pattern.subpat.is_some()
+            || initializer.diverge.is_some()
+        {
+            return Err(tail_error(function, signature));
+        }
+
+        let mut expression = initializer.expr.as_ref().clone();
+        substitute_bindings(&mut expression, &bindings);
+        if expression_node_count(&expression) > MAX_LET_EXPANSION_NODES {
+            return Err(unsupported(format!(
+                "let expansion exceeds the maximum of {MAX_LET_EXPANSION_NODES} expression nodes"
+            )));
+        }
+        bindings.insert(pattern.ident.to_string(), expression);
+    }
+
+    let mut tail = tail;
+    substitute_bindings(&mut tail, &bindings);
+    if expression_node_count(&tail) > MAX_LET_EXPANSION_NODES {
+        return Err(unsupported(format!(
+            "let expansion exceeds the maximum of {MAX_LET_EXPANSION_NODES} expression nodes"
+        )));
+    }
+    Ok(tail)
+}
+
+/// Replaces plain paths with the already-expanded binding visible at that
+/// point. A later binding replaces an earlier one, matching Rust shadowing.
+fn substitute_bindings(expression: &mut RustExpr, bindings: &HashMap<String, RustExpr>) {
+    struct Substituter<'a> {
+        bindings: &'a HashMap<String, RustExpr>,
+    }
+
+    impl VisitMut for Substituter<'_> {
+        fn visit_expr_mut(&mut self, expression: &mut RustExpr) {
+            if let RustExpr::Path(path) = expression
+                && path.qself.is_none()
+                && path.path.segments.len() == 1
+                && path
+                    .path
+                    .segments
+                    .first()
+                    .is_some_and(|segment| matches!(segment.arguments, syn::PathArguments::None))
+                && let Some(name) = path.path.get_ident()
+                && let Some((_, binding)) = self
+                    .bindings
+                    .iter()
+                    .find(|(bound, _)| same_name(bound, &name.to_string()))
+            {
+                *expression = binding.clone();
+                return;
+            }
+            syn::visit_mut::visit_expr_mut(self, expression);
+        }
+    }
+
+    Substituter { bindings }.visit_expr_mut(expression);
+}
+
+/// Counts syn expression nodes with the same saturating-counting convention
+/// used by the lowered expression tree.
+fn expression_node_count(expression: &RustExpr) -> usize {
+    struct Counter {
+        count: usize,
+    }
+
+    impl<'ast> Visit<'ast> for Counter {
+        fn visit_expr(&mut self, expression: &'ast RustExpr) {
+            self.count = self.count.saturating_add(1);
+            syn::visit::visit_expr(self, expression);
+        }
+    }
+
+    let mut counter = Counter { count: 0 };
+    counter.visit_expr(expression);
+    counter.count
 }
 
 /// The single tail expression of a block, for `if` branches.

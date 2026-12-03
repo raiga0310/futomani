@@ -157,7 +157,7 @@ fn conformance_reports_the_first_failure_in_file_order() {
 }
 
 #[test]
-fn unsupported_body_leaves_candidate_checks_available() {
+fn let_body_leaves_candidate_checks_available() {
     let result = inspect(
         "fn f(a: bool) -> bool { let b = a; b }",
         "f",
@@ -167,14 +167,7 @@ fn unsupported_body_leaves_candidate_checks_available() {
     );
     assert_eq!(result.consistency.status, Satisfied);
     assert_eq!(result.sufficiency.status, Violated);
-    assert_eq!(result.implementation_conformance.status, Unsupported);
-    assert!(
-        result
-            .implementation_conformance
-            .reason
-            .unwrap()
-            .contains("tail expression")
-    );
+    assert_eq!(result.implementation_conformance.status, Satisfied);
 }
 
 #[test]

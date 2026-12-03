@@ -248,8 +248,8 @@ counts inhabited cells. A product above that cap, or a remainder period
 above 1,000,000, is
 **Unknown** with the tag `読めたが未決定`. The report does not substitute
 a coarser decomposition. A body that branches on a comparison between two
-parameters, a call, a loop, or `let` is **Unknown** with the tag
-`抽出の限界`.
+parameters, a call, a loop, or an unsupported statement is **Unknown** with
+the tag `抽出の限界`.
 
 A `match` is read when the scrutinee is a parameter, the remainder of a
 parameter (`%` or `rem_euclid`), or a tuple of those. A literal pattern is
@@ -320,9 +320,12 @@ A Boolean body may use literals, parameters, `!`, `&&`, `||`, parentheses,
 ordering comparisons, equality, remainder predicates, `if` / `else`, and
 `match` as described above. A non-Boolean body is a literal, a parameter,
 an arithmetic expression (`+`, `-`, `*`, `/`, `%`, unary `-`), an `if` /
-`else if` / `else` chain over those, or the same `match`. Conformance
-evaluates arithmetic at the test points. Loops, recursion, calls, and
-`let` stay unsupported.
+`else if` / `else` chain over those, or the same `match`. Either kind of body
+may also use sequential plain-name `let` bindings whose right-hand sides use
+the same expression grammar; the bindings are substituted into the final
+expression. A terminal `return` expression is accepted in that position.
+Conformance evaluates arithmetic at the test points. Mutable or destructuring
+bindings, reassignment, loops, calls, and other statements stay unsupported.
 
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,
 `Enum::Variant`, integer literals, string literals) and literal expected

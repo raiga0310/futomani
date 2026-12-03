@@ -1,6 +1,6 @@
 //! `Vec<T>` and `&Vec<T>` arguments, read through the slice projections.
 //!
-//! The five acceptance pairs live under `../.scratch/phase19-wishlist`.
+//! The five acceptance pairs live under `tests/fixtures/phase19-wishlist`.
 //! Ownership is the only difference from a shared slice: length,
 //! `is_sorted`, `contains`, `iter().all`, and a literal index are the
 //! same axes. A suggestion is spelled `vec!` or `&vec!`. Anything else
@@ -27,7 +27,7 @@ use serde_json::Value as Json;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase19-wishlist")
+        .join("tests/fixtures/phase19-wishlist")
         .join(case)
         .join(file)
 }

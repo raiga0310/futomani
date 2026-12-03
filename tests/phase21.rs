@@ -1,6 +1,6 @@
 //! A type parameter instantiated as a same-file struct.
 //!
-//! The five acceptance pairs live under `../.scratch/phase21-wishlist`.
+//! The five acceptance pairs live under `tests/fixtures/phase21-wishlist`.
 //! Monomorphization substitutes the struct, then the existing struct
 //! expansion flattens it into field paths. No separate mechanism
 //! reads a generic body.
@@ -24,7 +24,7 @@ use serde_json::Value as Json;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase21-wishlist")
+        .join("tests/fixtures/phase21-wishlist")
         .join(case)
         .join(file)
 }

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 fn wishlist(dir: &str, name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch")
+        .join("tests/fixtures")
         .join(dir)
         .join(name)
 }

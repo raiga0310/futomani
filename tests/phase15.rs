@@ -1,6 +1,6 @@
 //! Shared slice arguments, read only through the projections the body observes.
 //!
-//! The ten acceptance pairs live under `../.scratch/phase15-wishlist`.
+//! The ten acceptance pairs live under `tests/fixtures/phase15-wishlist`.
 //! Length, `is_sorted`, literal `contains`, and `iter().all` lower onto
 //! axes the checks already had. A `contains(&key)` atom that is the whole
 //! body is one relation axis. A literal index compared with a literal is
@@ -27,7 +27,7 @@ use serde_json::Value as Json;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase15-wishlist")
+        .join("tests/fixtures/phase15-wishlist")
         .join(case)
         .join(file)
 }

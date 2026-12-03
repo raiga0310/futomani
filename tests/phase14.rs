@@ -1,6 +1,6 @@
 //! Tuple arguments, peeled shared references, and fixed-length arrays.
 //!
-//! The five acceptance pairs live under `../.scratch/phase14-wishlist`.
+//! The five acceptance pairs live under `tests/fixtures/phase14-wishlist`.
 //! Each form is lowered onto the axes the checks already had: a tuple
 //! index is `p.0`, a peeled `&T` is the referent, and an array element
 //! is `p[0]`. The signature line keeps the declaration.
@@ -26,7 +26,7 @@ use serde_json::Value as Json;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase14-wishlist")
+        .join("tests/fixtures/phase14-wishlist")
         .join(case)
         .join(file)
 }

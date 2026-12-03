@@ -1,6 +1,6 @@
 //! Tuple returns and `String` returns.
 //!
-//! The five acceptance pairs live under `../.scratch/phase20-wishlist`.
+//! The five acceptance pairs live under `tests/fixtures/phase20-wishlist`.
 //! A tuple of two to four scalars is a [`futomani::ir::Ty::Record`]
 //! with [`futomani::ir::RecordForm::Tuple`]. `String` is a valued
 //! return on the `&str` point lattice. Neither adds an input axis.
@@ -25,7 +25,7 @@ use serde_json::{Value as Json, json};
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase20-wishlist")
+        .join("tests/fixtures/phase20-wishlist")
         .join(case)
         .join(file)
 }

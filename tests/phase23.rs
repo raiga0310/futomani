@@ -1,6 +1,6 @@
 //! Top-level `use` items, shebangs, module docs, and lint attributes.
 //!
-//! The five acceptance pairs live under `../.scratch/phase23-wishlist`.
+//! The five acceptance pairs live under `tests/fixtures/phase23-wishlist`.
 //! A `use` item is ignored and does not resolve a type name. Inner
 //! documentation and `allow` / `warn` / `deny` / `forbid` are ignored.
 //! Any other inner attribute keeps the historical file-attribute reason.
@@ -40,7 +40,7 @@ fn teen_cases() {
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase23-wishlist")
+        .join("tests/fixtures/phase23-wishlist")
         .join(case)
         .join(file)
 }

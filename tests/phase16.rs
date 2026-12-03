@@ -1,6 +1,6 @@
 //! Dependent sums and literal slice indices.
 //!
-//! The nine acceptance pairs live under `../.scratch/phase16-wishlist`.
+//! The nine acceptance pairs live under `tests/fixtures/phase16-wishlist`.
 //! `Option` of an integer, `Result`, and a literal slice index share one
 //! dependent product: an axis is live only inside the tag or length cell
 //! that guards it. Inactive combinations are not cells.
@@ -26,7 +26,7 @@ const INACTIVE: usize = usize::MAX;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase16-wishlist")
+        .join("tests/fixtures/phase16-wishlist")
         .join(case)
         .join(file)
 }

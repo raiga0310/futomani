@@ -1,6 +1,6 @@
 //! Struct arguments expanded into field-path axes.
 //!
-//! The six acceptance pairs live under `../.scratch/phase11-wishlist`.
+//! The six acceptance pairs live under `tests/fixtures/phase11-wishlist`.
 //! A struct parameter is flattened before the checks run. The signature
 //! line keeps the declaration, and a test literal flattens into the
 //! same field order.
@@ -30,7 +30,7 @@ fn wishlist(name: &str) -> String {
 
 fn wishlist_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase11-wishlist")
+        .join("tests/fixtures/phase11-wishlist")
         .join(name)
 }
 

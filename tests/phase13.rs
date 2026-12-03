@@ -1,6 +1,6 @@
 //! u64 and usize on the integer axis.
 //!
-//! The four acceptance cases live under `.scratch/phase13-wishlist`.
+//! The four acceptance cases live under `tests/fixtures/phase13-wishlist`.
 //! JSON keeps an `i64` as a number and writes a wider integer as a
 //! decimal string. `usize` reports never name a type maximum.
 
@@ -16,7 +16,7 @@ const USIZE_MAX_TEXT: &str = "18446744073709551615";
 
 fn wishlist(name: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase13-wishlist")
+        .join("tests/fixtures/phase13-wishlist")
         .join(name)
         .join(file)
 }

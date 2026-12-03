@@ -1,6 +1,6 @@
 //! `f32` and `f64` as an equality lattice.
 //!
-//! The five acceptance pairs live under `../.scratch/phase22-wishlist`.
+//! The five acceptance pairs live under `tests/fixtures/phase22-wishlist`.
 //! A finite float literal compared with `==` or `!=` is a point.
 //! Every other finite value shares one region. Test literals witness
 //! those cells; they do not cut new ones. `-0.0` is the same point
@@ -28,7 +28,7 @@ const INACTIVE: usize = usize::MAX;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase22-wishlist")
+        .join("tests/fixtures/phase22-wishlist")
         .join(case)
         .join(file)
 }

@@ -31,7 +31,7 @@ fn write_pair(name: &str, implementation: &str) -> (PathBuf, PathBuf) {
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase24-wishlist")
+        .join("tests/fixtures/phase24-wishlist")
         .join(case)
         .join(file)
 }

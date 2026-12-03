@@ -1,6 +1,6 @@
 //! Struct returns, and generics composed with structs.
 //!
-//! The six acceptance pairs live under `../.scratch/phase18-wishlist`.
+//! The six acceptance pairs live under `tests/fixtures/phase18-wishlist`.
 //! A record is one return value: its fields are not input axes.
 //! A generic function is monomorphized before a struct parameter is
 //! expanded, including when the type parameter itself becomes a struct.
@@ -26,7 +26,7 @@ use serde_json::{Value as Json, json};
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase18-wishlist")
+        .join("tests/fixtures/phase18-wishlist")
         .join(case)
         .join(file)
 }

@@ -1,6 +1,6 @@
 //! `char`, owned `String` equality, and nested `Option`.
 //!
-//! The nine acceptance pairs live under `../.scratch/phase17-wishlist`.
+//! The nine acceptance pairs live under `tests/fixtures/phase17-wishlist`.
 //! `char` reuses the integer axis. `String` reuses the `&str` equality
 //! axis. A finite `Option` nest is one discrete axis. `Option<Option<integer>>`
 //! composes the Phase 16 dependent sum a second time.
@@ -26,7 +26,7 @@ const INACTIVE: usize = usize::MAX;
 
 fn wishlist_path(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase17-wishlist")
+        .join("tests/fixtures/phase17-wishlist")
         .join(case)
         .join(file)
 }

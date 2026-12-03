@@ -1,6 +1,6 @@
 //! Monomorphization of a generic target from its tests.
 //!
-//! The seven acceptance pairs live under `../.scratch/phase10-wishlist`.
+//! The seven acceptance pairs live under `tests/fixtures/phase10-wishlist`.
 //! A generic diagnosis is compared with the same tests against the
 //! concrete signature the tests determine.
 
@@ -26,7 +26,7 @@ fn wishlist(name: &str) -> String {
 
 fn wishlist_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase10-wishlist")
+        .join("tests/fixtures/phase10-wishlist")
         .join(name)
 }
 

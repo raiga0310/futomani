@@ -266,32 +266,67 @@ name every value.
 
 ## Grammar and limits
 
-The frontend accepts a plain function with one to four named parameters of
-type `bool`, `Option<bool>`, `Option` of an integer, `Result<T, E>` with
-payloads `bool`, an integer, `Option<bool>`, a declared enum, or `()`,
-an enum declared in the implementation file,
-an integer type (`i8`–`i64`, `isize`, `u8`–`u64`, `usize`), `&str`, or a named-field
-struct declared in the same file. A struct parameter expands into one
-analysis axis per field path (`p.x`, and `w.inner.x` when a field is
-itself a struct). Those axes may number more than four; the declared
-argument count is what the one-to-four limit counts. The signature line
-stays the declaration. A field may be any parameter type above, including
-another struct. An integer field's domain is inferred from the body's
-comparisons and the tests. Tuple structs and unit structs are unsupported.
-A generic struct may declare type parameters; those arguments are
-substituted before its fields expand. Lifetime parameters, const
-generics, and a lifetime in a where clause are rejected. A generic
-function may mix a struct with a type parameter. A type parameter
-instantiated as a same-file named-field struct expands into field
-paths after monomorphization, and a field that cannot be expanded
-rejects the signature by that field's name. An enum or struct
-declaration may carry attributes and a visibility. An enum may not
-have generics, discriminants, or a payload, and it has one to eight
-unit variants. A return may be `bool`, `Option<bool>`, a declared enum,
-an integer, `char`, `String`, a same-file named-field struct of those
-value types, or a tuple of two to four scalars (an integer, `bool`,
-`char`, or `&str`). A `&str` return (including `&'static str`) is a
-string return on the same point lattice as a `&str` argument.
+✓ supported · **Limited** = read only in the noted shapes · ✗ not supported.
+
+### Parameters
+
+| Type | Support | Notes |
+| --- | --- | --- |
+| `bool` | ✓ | |
+| Integers `i8`–`i64`, `isize`, `u8`–`u64`, `usize` | ✓ | Domain from a precondition guard or the type's range, cut by the body's comparisons. `u128` and `i128` are ✗ |
+| `f32`, `f64` | Limited | Equality only: points are the finite literals the body names with `==` or `!=`, plus one "other" region. Ordering, arithmetic, casts, and method calls are extraction limits |
+| `char` | ✓ | Lowered onto the integer axis by code point |
+| `&str`, `String` | Limited | Compared only with string literals. Any other observation (`len`, `starts_with`, `chars`, …) is an extraction limit |
+| `Option<bool>`, `Option<integer>` | ✓ | |
+| `Option` of an enum, `()`, or `bool` | ✓ | Finite payloads; nesting up to three layers |
+| `Result<T, E>` | ✓ | Payloads are `bool`, an integer, `Option<bool>`, a declared enum, or `()` |
+| Enum declared in the same file | ✓ | One to eight unit variants; no payloads, discriminants, or generics |
+| Named-field struct declared in the same file | ✓ | Expands to one axis per field path. Tuple structs and unit structs are ✗ |
+| Tuple of scalars | ✓ | Tuples may nest |
+| `&T` | ✓ | Peeled to the referent. `&mut` and nested references are ✗ |
+| `[T; N]` | ✓ | `N` from 1 to 4; elements are `bool`, an integer, or an enum |
+| `&[T]`, `Vec<T>`, `&Vec<T>` | Limited | Only the projections the body reads become axes: `len` (and `is_empty`) against a literal, `is_sorted`, `contains` of a literal, `iter().all` / `iter().any` of a per-element predicate, and a literal index against a literal (at most four indices). Any other scan is an extraction limit |
+| Type parameter | ✓ | Instantiated from the tests (see below). Lifetime parameters and const generics are ✗ |
+
+### Returns
+
+| Type | Support | Notes |
+| --- | --- | --- |
+| `bool`, `Option<bool>`, a declared enum, an integer, `char` | ✓ | |
+| `String`, `&str` (including `&'static str`) | ✓ | A point lattice, as for string parameters |
+| `f32`, `f64` | Limited | A finite literal, or the float argument of the same width |
+| Named-field struct | ✓ | Every field one of the value types above |
+| Tuple of two to four scalars | ✓ | Elements are an integer, `bool`, `char`, or `&str` |
+| A slice, a `Vec`, an array, or another reference | ✗ | |
+
+### Bodies and tests
+
+| Shape | Support | Notes |
+| --- | --- | --- |
+| Boolean body: literals, parameters, `!`, `&&`, `\|\|`, comparisons, equality, remainder predicates, `if` / `else`, `match` | ✓ | |
+| Valued body: a literal, a parameter, arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`), an `if` chain, or `match` | ✓ | |
+| Sequential plain `let` bindings before the tail expression (or a final `return`) | ✓ | Read by substitution, up to 256 nodes. `let mut`, destructuring, reassignment, loops, and calls are ✗ |
+| `assert_eq!` / `assert_ne!` with the call on either side, `assert!` around a call | ✓ | Trailing message arguments allowed; a negative case excludes its value instead of requiring it |
+| Test `let` bindings and `for` loops over literal tables | ✓ | Evaluated statically and read as cases |
+| Single-assertion helper functions, `use ... as ...` aliases | ✓ | A helper is inlined once at its call sites |
+| `#[cfg(test)]` modules in the implementation file | ✓ | Combined with the `--tests` file |
+| Macro-generated tests, `while` loops, iterator adapters | Skipped | Reported as skipped with a reason, never as a failure |
+
+
+The frontend accepts a plain function with one to four named
+parameters. A struct parameter expands into one analysis axis per
+field path (`p.x`, and `p.inner.x` when a field is itself a struct);
+those axes may number more than four — the declared argument count
+is what the one-to-four limit counts — and the signature line stays
+the declaration. A field may be any parameter type in the table,
+including another struct. An integer field's domain is inferred
+from the body's comparisons and the tests. A generic struct may
+declare type parameters; those arguments are substituted before its
+fields expand. A generic function may mix a struct with a type
+parameter. A type parameter instantiated as a same-file named-field
+struct expands into field paths after monomorphization, and a field
+that cannot be expanded rejects the signature by that field's name.
+An enum or struct declaration may carry attributes and a visibility.
 
 A type parameter is instantiated from the tests before the checks run.
 A turbofish takes priority over a type ascription on the argument, which

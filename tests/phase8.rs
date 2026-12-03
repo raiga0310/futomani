@@ -1,7 +1,7 @@
 //! Anchored verdicts for the Phase 8 acceptance cases.
 //!
 //! The leap-year, discount, and status sources are the wishlist files
-//! under `../.scratch/phase8-wishlist`. The teen and senior cases are
+//! under `tests/fixtures/phase8-wishlist`. The teen and senior cases are
 //! written here.
 
 use std::{
@@ -21,14 +21,14 @@ use futomani::{
 
 fn wishlist(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase8-wishlist")
+        .join("tests/fixtures/phase8-wishlist")
         .join(name);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
 fn wishlist_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../.scratch/phase8-wishlist")
+        .join("tests/fixtures/phase8-wishlist")
         .join(name)
 }
 

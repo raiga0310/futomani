@@ -5,7 +5,7 @@ use std::fs;
 use futomani::frontend::parse_implementation;
 
 fn wishlist(case: &str, file: &str) -> String {
-    let path = format!("../.scratch/phase25-wishlist/{case}/{file}");
+    let path = format!("tests/fixtures/phase25-wishlist/{case}/{file}");
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"))
 }
 

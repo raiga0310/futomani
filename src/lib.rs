@@ -29,13 +29,18 @@
 //! and any other scan of the slice are extraction limits; the
 //! signature is still read. The
 //! signature line keeps the declaration. `&str` stays a string axis.
-//! `&mut`, a nested reference, a tuple pattern in a parameter, and a
-//! tuple, array, reference, slice, or `Vec` in return position are
-//! unsupported. A same-file named-field struct may be returned whole
-//! when every field is `bool`, `Option<bool>`, a declared enum, an
-//! integer, or `char`; any other field rejects the whole return, and
-//! the reason names that field. Tuple structs and unit structs are
-//! unsupported. A generic struct may declare type parameters. Lifetime
+//! `&mut`, a nested reference, and a tuple pattern in a parameter are
+//! unsupported, as are an array, a reference, a slice, or a `Vec` in
+//! return position. A tuple of two to four elements may be returned
+//! when each element is an integer, `bool`, `char`, or `&str`; it is
+//! carried by the same record shape as a struct return, and the
+//! report asks which tuple sits on which cell. An element the
+//! allowlist rejects drops the whole return, and the reason names
+//! that element's position. A same-file named-field struct may be
+//! returned whole when every field is `bool`, `Option<bool>`, a
+//! declared enum, an integer, or `char`; any other field rejects the
+//! whole return, and the reason names that field. Tuple structs and
+//! unit structs are unsupported. A generic struct may declare type parameters. Lifetime
 //! parameters, const generics, and a lifetime in a where clause are
 //! rejected. An integer domain is
 //! stated by a precondition guard or left as the type's range, split by
@@ -51,9 +56,11 @@
 //! `char` is lowered onto the integer axis by code point. Equality is
 //! a degenerate interval on that same axis, and an interval that holds
 //! no Unicode scalar is dropped. The return type may be `bool`,
-//! `Option<bool>`, a declared enum, an integer type, `char`, or a
-//! same-file named-field struct of those value types. A record does
-//! not add input axes.
+//! `Option<bool>`, a declared enum, an integer type, `char`,
+//! `String`, a same-file named-field struct of those value types, or
+//! a tuple of two to four scalars. `String` is a valued return on
+//! the same point lattice as a `&str` argument. A record does not
+//! add input axes.
 //!
 //! A type parameter on the target is instantiated from the tests before
 //! those checks run: a turbofish, else a type ascription on the
@@ -78,6 +85,8 @@
 //! non-constant shape takes at an untested point is outside that check.
 //! A record return asks which record sits on which cell; the value a
 //! non-constant field takes at an untested point is outside that check.
+//! A tuple return asks which tuple sits on which cell; the value a
+//! non-constant element takes at an untested point is outside that check.
 //! Conformance evaluates the implementation on the test inputs. Tests
 //! are the only source of expected outputs. An unknown check carries a
 //! reason tag: `抽出の限界` when a predicate could not be read, or

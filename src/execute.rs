@@ -38,7 +38,7 @@ use serde::Serialize;
 
 use crate::analyzer::SufficiencyEvidence;
 use crate::contract::{TestCase, is_false};
-use crate::ir::{ArgShape, Body, SeqForm, Signature, Ty, Value};
+use crate::ir::{ArgShape, Body, RecordForm, SeqForm, Signature, Ty, Value};
 use crate::semantics::{assignments, eval};
 
 /// Default per-point timeout for execution, in milliseconds.
@@ -102,7 +102,9 @@ pub enum ExecutionSection {
         reason: String,
     },
     /// Execution ran; per-point outcomes follow.
-    Ran(ExecutionResults),
+    ///
+    /// Boxed so the unavailable reason does not pay for the results.
+    Ran(Box<ExecutionResults>),
 }
 
 /// Which harness shape produced the results.
@@ -430,13 +432,13 @@ pub fn run(
             ),
         )
     });
-    ExecutionSection::Ran(ExecutionResults {
+    ExecutionSection::Ran(Box::new(ExecutionResults {
         path,
         tested: tested_points,
         samples: sampled_points,
         samples_note,
         candidate,
-    })
+    }))
 }
 
 fn point_view(point: &TestedPoint) -> (&Vec<Value>, &PointOutcome) {
@@ -804,10 +806,21 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
         Ty::Char => parse_char_output(text),
-        Ty::Record { name, fields } => parse_record_output(text, name, fields),
-        // These are parameter types. A return of one of them is rejected
-        // before a harness is built.
-        Ty::Str | Ty::String | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
+        Ty::String => parse_string_output(text),
+        Ty::Record {
+            name,
+            fields,
+            form: RecordForm::Struct,
+        } => parse_record_output(text, name, fields),
+        Ty::Record {
+            fields,
+            form: RecordForm::Tuple,
+            ..
+        } => parse_tuple_output(text, fields),
+        // These are parameter types, or returns the harness does not
+        // print. A slice, `Result`, or unit return is rejected before
+        // a harness is built. `&str` is not a return type.
+        Ty::Str | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
     }
 }
 
@@ -844,7 +857,40 @@ fn parse_record_output(text: &str, name: &str, fields: &[(String, Ty)]) -> Optio
     Some(Value::Record {
         name: name.to_owned(),
         fields: values,
+        form: RecordForm::Struct,
     })
+}
+
+/// Parses `(2, true)` back into a tuple record.
+fn parse_tuple_output(text: &str, fields: &[(String, Ty)]) -> Option<Value> {
+    let parsed: syn::Expr = syn::parse_str(text).ok()?;
+    let syn::Expr::Tuple(tuple) = parsed else {
+        return None;
+    };
+    if tuple.elems.len() != fields.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    for ((field_name, field_ty), element) in fields.iter().zip(&tuple.elems) {
+        values.push((field_name.clone(), value_from_expr(element, field_ty)?));
+    }
+    Some(Value::Record {
+        name: String::new(),
+        fields: values,
+        form: RecordForm::Tuple,
+    })
+}
+
+/// Parses a `String` printed with `{:?}`.
+fn parse_string_output(text: &str) -> Option<Value> {
+    let parsed: syn::Expr = syn::parse_str(text).ok()?;
+    let syn::Expr::Lit(literal) = parsed else {
+        return None;
+    };
+    let syn::Lit::Str(value) = &literal.lit else {
+        return None;
+    };
+    Some(Value::Str(value.value()))
 }
 
 fn value_from_expr(expr: &syn::Expr, ty: &Ty) -> Option<Value> {
@@ -875,6 +921,15 @@ fn value_from_expr(expr: &syn::Expr, ty: &Ty) -> Option<Value> {
                 return None;
             };
             Some(Value::Char(ch.value()))
+        }
+        Ty::Str => {
+            let syn::Expr::Lit(literal) = expr else {
+                return None;
+            };
+            let syn::Lit::Str(value) = &literal.lit else {
+                return None;
+            };
+            Some(Value::Str(value.value()))
         }
         Ty::Option(inner) if inner.is_bool() => option_bool_expr(expr),
         Ty::Enum { name, variants } => enum_expr(expr, name, variants),
@@ -1156,10 +1211,7 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
                 .join(", ");
             format!("match {call} {{ {arms} }}")
         }
-        Ty::Str | Ty::Char => format!("format!(\"{{:?}}\", {call})"),
-        Ty::String => {
-            return Err("String return types have no harness output form".to_owned());
-        }
+        Ty::Str | Ty::Char | Ty::String => format!("format!(\"{{:?}}\", {call})"),
         Ty::Slice { .. } => {
             return Err("slice return types have no harness output form".to_owned());
         }
@@ -1167,7 +1219,16 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
             return Err("Result return types have no harness output form".to_owned());
         }
         Ty::Unit => return Err("unit return types have no harness output form".to_owned()),
-        Ty::Record { name, fields } => return render_record_call(&call, name, fields),
+        Ty::Record {
+            name,
+            fields,
+            form: RecordForm::Struct,
+        } => return render_record_call(&call, name, fields),
+        Ty::Record {
+            fields,
+            form: RecordForm::Tuple,
+            ..
+        } => return render_tuple_call(&call, fields),
     })
 }
 
@@ -1188,6 +1249,31 @@ fn render_record_call(call: &str, name: &str, fields: &[(String, Ty)]) -> Result
     Ok(format!(
         "{{ let value = {call}; format!(\"{name} {{{{ {body} }}}}\", {args}) }}"
     ))
+}
+
+/// Renders a tuple return as `(...)` text the report can parse back.
+fn render_tuple_call(call: &str, fields: &[(String, Ty)]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(fields.len());
+    let mut args = Vec::with_capacity(fields.len());
+    for (index, (_, ty)) in fields.iter().enumerate() {
+        parts.push("{}");
+        args.push(tuple_element_expr(index, ty)?);
+    }
+    let body = parts.join(", ");
+    let args = args.join(", ");
+    Ok(format!(
+        "{{ let value = {call}; format!(\"({body})\", {args}) }}"
+    ))
+}
+
+fn tuple_element_expr(index: usize, ty: &Ty) -> Result<String, String> {
+    match ty {
+        Ty::Bool | Ty::Int { .. } => Ok(format!("value.{index}")),
+        Ty::Char | Ty::Str => Ok(format!("format!(\"{{:?}}\", value.{index})")),
+        _ => Err(format!(
+            "element `{index}` of a returned tuple has no harness output form"
+        )),
+    }
 }
 
 fn record_field_expr(field: &str, ty: &Ty) -> Result<String, String> {
@@ -1841,6 +1927,7 @@ mod tests {
                     },
                 ),
             ],
+            form: RecordForm::Struct,
         };
         assert_eq!(
             parse_output("Pair { hi: 0, lo: -5 }", &record_ty),
@@ -1850,9 +1937,82 @@ mod tests {
                     ("lo".to_owned(), Value::Int(-5)),
                     ("hi".to_owned(), Value::Int(0))
                 ],
+                form: RecordForm::Struct,
             })
         );
         assert_eq!(parse_output("Pair { lo: -5 }", &record_ty), None);
+        let tuple_ty = Ty::Record {
+            name: String::new(),
+            fields: vec![
+                ("0".to_owned(), Ty::Bool),
+                (
+                    "1".to_owned(),
+                    Ty::Int {
+                        name: "i32".to_owned(),
+                        domain: IntDomain::inferred(0, 1, &[]),
+                    },
+                ),
+            ],
+            form: RecordForm::Tuple,
+        };
+        assert_eq!(
+            parse_output("(false, 1)", &tuple_ty),
+            Some(Value::Record {
+                name: String::new(),
+                fields: vec![
+                    ("0".to_owned(), Value::Bool(false)),
+                    ("1".to_owned(), Value::Int(1)),
+                ],
+                form: RecordForm::Tuple,
+            })
+        );
+        assert_eq!(parse_output("(false,)", &tuple_ty), None);
+        assert_eq!(
+            parse_output("\"hey!\"", &Ty::String),
+            Some(Value::Str("hey!".to_owned()))
+        );
+        assert_eq!(parse_output("hey!", &Ty::String), None);
+    }
+
+    #[test]
+    fn tuple_and_string_returns_have_harness_text() {
+        let swap = crate::frontend::parse_implementation(
+            "fn swap(p: (i32, bool)) -> (i32, bool) { (p.0, p.1) }",
+            "swap",
+        )
+        .expect("tuple return");
+        assert_eq!(
+            render_call("swap", &swap.signature, &[Value::Int(2), Value::Bool(true)]),
+            Ok(
+                "{ let value = swap(((2 as i32), true)); format!(\"({}, {})\", value.0, value.1) }"
+                    .to_owned()
+            )
+        );
+        let letters = crate::frontend::parse_implementation(
+            "fn letters(c: char, s: &str) -> (char, &str) { (c, s) }",
+            "letters",
+        )
+        .expect("char and str tuple");
+        assert_eq!(
+            render_call(
+                "letters",
+                &letters.signature,
+                &[Value::Char('a'), Value::Str("z".to_owned())]
+            ),
+            Ok(
+                "{ let value = letters('a', \"z\"); format!(\"({}, {})\", format!(\"{:?}\", value.0), format!(\"{:?}\", value.1)) }"
+                    .to_owned()
+            )
+        );
+        let label = crate::frontend::parse_implementation(
+            "fn label(adult: bool) -> String { if adult { \"a\".to_string() } else { \"b\".to_string() } }",
+            "label",
+        )
+        .expect("String return");
+        assert_eq!(
+            render_call("label", &label.signature, &[Value::Bool(true)]),
+            Ok("format!(\"{:?}\", label(true))".to_owned())
+        );
     }
 
     #[test]

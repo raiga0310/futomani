@@ -16,7 +16,7 @@ use syn::{
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
     ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, Function, IntDomain, PayloadSide,
-    Polarity, QuantKind, RemKind, SeqForm, Signature, TagKind, Ty, Value, ValueExpr,
+    Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, TagKind, Ty, Value, ValueExpr,
     integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
 };
 use crate::semantics::eval;
@@ -266,7 +266,7 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
 /// The record, when every field is a constant. Field integers are not
 /// returned on their own: a record return's constants are whole records.
 fn constant_record(expr: &ValueExpr) -> Option<Value> {
-    let ValueExpr::Record { name, fields } = expr else {
+    let ValueExpr::Record { name, fields, form } = expr else {
         return None;
     };
     let mut values = Vec::with_capacity(fields.len());
@@ -279,6 +279,7 @@ fn constant_record(expr: &ValueExpr) -> Option<Value> {
     Some(Value::Record {
         name: name.clone(),
         fields: values,
+        form: *form,
     })
 }
 
@@ -2370,28 +2371,38 @@ fn parse_typed_value(
             lower_match_value(match_expr, signature)
         }
         _ => {
-            if let Ty::Record { name, fields } = expected {
-                return parse_record_expr(expr, signature, name, fields);
+            if let Ty::Record { name, fields, form } = expected {
+                return match form {
+                    RecordForm::Struct => parse_record_expr(expr, signature, name, fields),
+                    RecordForm::Tuple => parse_tuple_expr(expr, signature, fields),
+                };
             }
             if let Some(value) = literal_value(expr, expected, false) {
                 return Ok(ValueExpr::Const(value));
             }
-            if let Some(name) = axis_name(expr)
-                && let Some(index) = signature
-                    .params()
-                    .iter()
-                    .position(|param| same_name(param, &name))
-                && signature
-                    .param_types()
-                    .get(index)
-                    .is_some_and(|ty| ty.same_type(expected))
-            {
+            if let Some(index) = passthrough_param(expr, signature, expected) {
                 return Ok(ValueExpr::Param(index));
+            }
+            if expected.is_string()
+                && let Some(lowered) = string_conversion(expr, signature)?
+            {
+                return Ok(lowered);
             }
             if expected.is_int()
                 && let Some(arith) = parse_arith(expr, signature, expected)?
             {
                 return Ok(ValueExpr::Arith(arith));
+            }
+            // A bool element may be any Boolean expression the body
+            // already accepts. It is stored as `if cond { true } else
+            // { false }` so each cell evaluates it at its representative.
+            if expected.is_bool() {
+                let condition = parse_expr(expr, signature)?;
+                return Ok(ValueExpr::If(
+                    Box::new(condition),
+                    Box::new(ValueExpr::Const(Value::Bool(true))),
+                    Box::new(ValueExpr::Const(Value::Bool(false))),
+                ));
             }
             Err(unsupported(
                 "expected a literal, a parameter of the return type, arithmetic, an if expression, or a match expression in the function body",
@@ -2422,7 +2433,143 @@ fn parse_record_expr(
     Ok(ValueExpr::Record {
         name: name.to_owned(),
         fields: lowered,
+        form: RecordForm::Struct,
     })
+}
+
+/// A returned tuple expression. Elements are stored in source order
+/// under the names the tuple return already assigned (`"0"`, `"1"`, ...).
+fn parse_tuple_expr(
+    expr: &RustExpr,
+    signature: &Signature,
+    fields: &[(String, Ty)],
+) -> Result<ValueExpr, FrontendError> {
+    let expr = strip(expr);
+    let RustExpr::Tuple(tuple) = expr else {
+        return Err(unsupported("expected a tuple expression"));
+    };
+    if !tuple.attrs.is_empty() {
+        return Err(unsupported("expected a tuple expression"));
+    }
+    if tuple.elems.len() != fields.len() {
+        return Err(unsupported(format!(
+            "expected a {}-element tuple expression",
+            fields.len()
+        )));
+    }
+    let mut lowered = Vec::with_capacity(fields.len());
+    for ((field_name, field_ty), element) in fields.iter().zip(&tuple.elems) {
+        let value = parse_typed_value(element, signature, field_ty)?;
+        lowered.push((field_name.clone(), value));
+    }
+    Ok(ValueExpr::Record {
+        name: String::new(),
+        fields: lowered,
+        form: RecordForm::Tuple,
+    })
+}
+
+/// A parameter whose value is the returned value.
+///
+/// The types must agree, except a `String` return of a `&str` or
+/// `String` parameter: those share the string lattice, and the shape
+/// is the argument itself.
+fn passthrough_param(expr: &RustExpr, signature: &Signature, expected: &Ty) -> Option<usize> {
+    let name = axis_name(expr)?;
+    let index = signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))?;
+    let ty = signature.param_types().get(index)?;
+    if ty.same_type(expected) || (expected.is_string() && ty.is_str_carrier()) {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// `"..." .to_string()`, `String::from(...)`, and the same forms on a
+/// string parameter. A bare literal is handled before this is called.
+///
+/// # Errors
+///
+/// Returns an error when the expression is a string conversion whose
+/// receiver is neither a literal nor a string parameter.
+fn string_conversion(
+    expr: &RustExpr,
+    signature: &Signature,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    if let Some(value) = owned_string_literal(expr) {
+        return Ok(Some(ValueExpr::Const(value)));
+    }
+    if let Some(index) = string_method_param(expr, signature) {
+        return Ok(Some(ValueExpr::Param(index)));
+    }
+    if let Some(argument) = string_from_argument(expr) {
+        if let Some(index) = string_param_index(argument, signature) {
+            return Ok(Some(ValueExpr::Param(index)));
+        }
+        return Err(unsupported(
+            "a String conversion is read only from a string literal or a string parameter",
+        ));
+    }
+    if is_string_method(expr) {
+        return Err(unsupported(
+            "a String conversion is read only from a string literal or a string parameter",
+        ));
+    }
+    Ok(None)
+}
+
+/// `param.to_string()` or `param.to_owned()` when `param` is `&str` or `String`.
+fn string_method_param(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let RustExpr::MethodCall(call) = strip(expr) else {
+        return None;
+    };
+    if !call.attrs.is_empty()
+        || call.turbofish.is_some()
+        || !call.args.is_empty()
+        || (call.method != "to_string" && call.method != "to_owned")
+    {
+        return None;
+    }
+    string_param_index(&call.receiver, signature)
+}
+
+/// Whether `expr` is `to_string` or `to_owned` with no arguments.
+fn is_string_method(expr: &RustExpr) -> bool {
+    let RustExpr::MethodCall(call) = strip(expr) else {
+        return false;
+    };
+    call.attrs.is_empty()
+        && call.turbofish.is_none()
+        && call.args.is_empty()
+        && (call.method == "to_string" || call.method == "to_owned")
+}
+
+/// The argument of `String::from(...)`, when `expr` is that call.
+fn string_from_argument(expr: &RustExpr) -> Option<&RustExpr> {
+    let RustExpr::Call(call) = strip(expr) else {
+        return None;
+    };
+    if !call.attrs.is_empty() || call.args.len() != 1 || !string_from_path(call.func.as_ref()) {
+        return None;
+    }
+    call.args.first()
+}
+
+/// Index of a `&str` or `String` parameter named by `expr`.
+fn string_param_index(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let name = axis_name(expr)?;
+    let index = signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))?;
+    signature
+        .param_types()
+        .get(index)
+        .is_some_and(Ty::is_str_carrier)
+        .then_some(index)
 }
 
 /// Named fields of `literal` in `fields` order. Duplicates, missing
@@ -3127,19 +3274,22 @@ fn plain_type_ident(ty: &Type) -> Option<String> {
 }
 
 /// Maps a return type to its descriptor: `bool`, `Option<bool>`, an
-/// enum declared in the same file, an integer type, `char`, or one
-/// same-file named-field struct whose fields are those scalar value
-/// types. An integer return type carries no domain: candidates draw
-/// their constants from the tests and the body instead (design R2),
-/// and the domain field is never enumerated for a return type.
+/// enum declared in the same file, an integer type, `char`, `String`,
+/// one same-file named-field struct whose fields are those scalar
+/// value types, or a tuple of two to four scalars. An integer return
+/// type carries no domain: candidates draw their constants from the
+/// tests and the body instead (design R2), and the domain field is
+/// never enumerated for a return type.
 ///
 /// A struct field that is not itself a scalar value type rejects the
 /// whole return. The reason names that field. Nested structs are not
-/// records.
+/// records. A tuple element that is not an integer, `bool`, `char`,
+/// or `&str` rejects the whole return, and the reason names that
+/// element's position.
 fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
-    if let Type::Tuple(_) = ty {
-        return Err(unsupported("tuple return types are unsupported"));
+    if let Type::Tuple(tuple) = ty {
+        return parse_tuple_return(tuple);
     }
     if let Type::Array(_) = ty {
         return Err(unsupported("array return types are unsupported"));
@@ -3161,7 +3311,56 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
     if let Some(decl) = instantiate_struct_type(ty, structs)? {
         return scalar_record(&decl, enums);
     }
+    if is_string_type(ty) {
+        return Ok(Ty::String);
+    }
     parse_scalar_return(ty, enums)
+}
+
+/// A tuple return of two to four scalar elements, stored as a record.
+fn parse_tuple_return(tuple: &syn::TypeTuple) -> Result<Ty, FrontendError> {
+    let count = tuple.elems.len();
+    if !(2..=4).contains(&count) {
+        return Err(unsupported(format!(
+            "a tuple return must have 2 to 4 elements, not {count}"
+        )));
+    }
+    let mut fields = Vec::with_capacity(count);
+    for (index, element) in tuple.elems.iter().enumerate() {
+        match parse_tuple_element(element) {
+            Ok(ty) => fields.push((index.to_string(), ty)),
+            Err(FrontendError::Unsupported(reason)) => {
+                return Err(unsupported(format!(
+                    "element `{index}` of a returned tuple is not a supported value type: {reason}"
+                )));
+            }
+            Err(parse @ FrontendError::Parse(_)) => return Err(parse),
+        }
+    }
+    Ok(Ty::Record {
+        name: String::new(),
+        fields,
+        form: RecordForm::Tuple,
+    })
+}
+
+/// One tuple element: an integer, `bool`, `char`, or `&str`.
+fn parse_tuple_element(ty: &Type) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
+    if is_str_ref(ty) {
+        return Ok(Ty::Str);
+    }
+    let parsed = parse_scalar_return(ty, &[])?;
+    if matches!(parsed, Ty::Bool | Ty::Int { .. } | Ty::Char) {
+        return Ok(parsed);
+    }
+    Err(unsupported(
+        "expected an integer, bool, char, or &str tuple element",
+    ))
+}
+
+fn is_string_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.is_ident("String"))
 }
 
 /// One record return. Every field must already be a scalar value return.
@@ -3182,6 +3381,7 @@ fn scalar_record(decl: &StructDecl, enums: &[Ty]) -> Result<Ty, FrontendError> {
     Ok(Ty::Record {
         name: decl.name.clone(),
         fields,
+        form: RecordForm::Struct,
     })
 }
 
@@ -5881,8 +6081,11 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
         Ty::Char => char_literal(expr)
             .map(Value::Char)
             .ok_or_else(|| unsupported("expected a char literal as the expected value")),
-        Ty::String => Err(unsupported("String return types are unsupported")),
-        Ty::Record { name, fields } => record_expected(expr, name, fields),
+        Ty::String => string_expected(expr),
+        Ty::Record { name, fields, form } => match form {
+            RecordForm::Struct => record_expected(expr, name, fields),
+            RecordForm::Tuple => tuple_expected(expr, fields),
+        },
         Ty::Slice { .. } | Ty::Option(_) | Ty::Result { .. } | Ty::Unit => Err(unsupported(
             "this return type has no literal expected value",
         )),
@@ -5911,7 +6114,47 @@ fn record_expected(
     Ok(Value::Record {
         name: name.to_owned(),
         fields: values,
+        form: RecordForm::Struct,
     })
+}
+
+/// A test's expected tuple. Elements are literals of the element
+/// types, in source order. A `&str` element is a string literal.
+fn tuple_expected(expr: &RustExpr, fields: &[(String, Ty)]) -> Result<Value, FrontendError> {
+    let expr = strip(expr);
+    let RustExpr::Tuple(tuple) = expr else {
+        return Err(unsupported(
+            "expected a tuple literal as the expected value",
+        ));
+    };
+    if !tuple.attrs.is_empty() || tuple.elems.len() != fields.len() {
+        return Err(unsupported(
+            "expected a tuple literal as the expected value",
+        ));
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    for ((field_name, field_ty), element) in fields.iter().zip(&tuple.elems) {
+        values.push((field_name.clone(), expected_value(element, field_ty)?));
+    }
+    Ok(Value::Record {
+        name: String::new(),
+        fields: values,
+        form: RecordForm::Tuple,
+    })
+}
+
+/// A `String` expectation: a string literal, or `String::from` /
+/// `to_string` / `to_owned` of one.
+fn string_expected(expr: &RustExpr) -> Result<Value, FrontendError> {
+    if let Some(value) = owned_string_literal(expr) {
+        return Ok(value);
+    }
+    if let Some(text) = string_literal(expr) {
+        return Ok(Value::Str(text));
+    }
+    Err(unsupported(
+        "expected a string literal, String::from, to_string, or to_owned as the expected value",
+    ))
 }
 
 /// Lowers `param <op> literal` (or the mirrored form) for an integer
@@ -8430,11 +8673,16 @@ fn string_from_path(func: &RustExpr) -> bool {
     if !path.attrs.is_empty() || path.qself.is_some() {
         return false;
     }
-    let segments: Vec<_> = path.path.segments.iter().collect();
-    matches!(
-        segments.as_slice(),
-        [name, method] if name.ident == "String" && method.ident == "from"
-    )
+    // `String::from`, and the same call under a path prefix
+    // (`std::string::String::from`, `alloc::string::String::from`).
+    let mut segments = path.path.segments.iter();
+    let Some(method) = segments.next_back() else {
+        return false;
+    };
+    let Some(type_name) = segments.next_back() else {
+        return false;
+    };
+    type_name.ident == "String" && method.ident == "from"
 }
 
 fn flat_option_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {

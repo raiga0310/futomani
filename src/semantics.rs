@@ -426,7 +426,7 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
             }
         }
         ValueExpr::Arith(arith) => eval_arith(arith, inputs).map(Value::Int),
-        ValueExpr::Record { name, fields } => {
+        ValueExpr::Record { name, fields, form } => {
             let mut values = Vec::with_capacity(fields.len());
             for (field, expr) in fields {
                 values.push((field.clone(), try_eval_value(expr, inputs)?));
@@ -434,6 +434,7 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
             Ok(Value::Record {
                 name: name.clone(),
                 fields: values,
+                form: *form,
             })
         }
     }

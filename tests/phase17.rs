@@ -490,7 +490,7 @@ fn a_char_return_is_accepted() {
 }
 
 #[test]
-fn deeper_nests_and_string_returns_stay_unsupported() {
+fn deeper_option_nests_stay_unsupported() {
     let cases = [
         (
             "fn f(x: Option<Option<Option<Option<bool>>>>) -> bool { true }",
@@ -507,10 +507,6 @@ fn deeper_nests_and_string_returns_stay_unsupported() {
         (
             "fn f(s: Option<String>) -> bool { true }",
             "Option<String> is unsupported",
-        ),
-        (
-            "fn f(s: String) -> String { s }",
-            "String return types are unsupported",
         ),
     ];
     for (source, needle) in cases {

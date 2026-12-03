@@ -18,8 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::contract::{DiagnosticStatus, TestCase};
 use crate::depend::{self, IndexPlan};
 use crate::ir::{
-    Arith, Body, CmpOp, ElementPred, Expr, PayloadSide, QuantKind, RemKind, Signature, TagKind, Ty,
-    Value, ValueExpr, arith_is_constant, render_arith, render_element_pred, render_sequence,
+    Arith, Body, CmpOp, ElementPred, Expr, PayloadSide, QuantKind, RecordForm, RemKind, Signature,
+    TagKind, Ty, Value, ValueExpr, arith_is_constant, render_arith, render_element_pred,
+    render_sequence,
 };
 use crate::semantics::eval;
 use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
@@ -193,11 +194,35 @@ const PARTITION_SCOPE: &str = "This check decides which shape sits on which cell
 /// Scope sentence for a record return, used instead of [`PARTITION_SCOPE`].
 const RECORD_PARTITION_SCOPE: &str = "This check decides which record sits on which cell and whether boundary positions are pinned. The value a non-constant field takes at an untested point is outside this check.";
 
-fn partition_sentence(record_return: bool) -> &'static str {
-    if record_return {
-        RECORD_PARTITION_SCOPE
+/// Scope sentence for a tuple return, same rank as [`RECORD_PARTITION_SCOPE`].
+const TUPLE_PARTITION_SCOPE: &str = "This check decides which tuple sits on which cell and whether boundary positions are pinned. The value a non-constant element takes at an untested point is outside this check.";
+
+/// Which partition sentence a non-Boolean return uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartitionScope {
+    /// A scalar value return, including `String`.
+    Value,
+    /// A named-field struct.
+    Record,
+    /// A tuple carried by the record shape.
+    Tuple,
+}
+
+fn partition_scope(ty: &Ty) -> PartitionScope {
+    if ty.is_tuple() {
+        PartitionScope::Tuple
+    } else if ty.is_record() {
+        PartitionScope::Record
     } else {
-        PARTITION_SCOPE
+        PartitionScope::Value
+    }
+}
+
+fn partition_sentence(scope: PartitionScope) -> &'static str {
+    match scope {
+        PartitionScope::Record => RECORD_PARTITION_SCOPE,
+        PartitionScope::Tuple => TUPLE_PARTITION_SCOPE,
+        PartitionScope::Value => PARTITION_SCOPE,
     }
 }
 
@@ -214,25 +239,20 @@ pub(crate) fn diagnose(
     gate: SuiteGate,
 ) -> Diagnosis {
     let bool_return = signature.return_ty().is_bool();
-    let record_return = signature.return_ty().is_record();
+    let scope = partition_scope(signature.return_ty());
     let body = match body {
         Ok(body) => body,
         Err(reason) => {
-            return failed(
-                bool_return,
-                record_return,
-                ReasonTag::ExtractionLimit,
-                reason,
-            );
+            return failed(bool_return, scope, ReasonTag::ExtractionLimit, reason);
         }
     };
     let model = match build_model(signature, body) {
         Ok(model) => model,
         Err(limit) => {
-            return failed(bool_return, record_return, limit.tag(), limit.detail());
+            return failed(bool_return, scope, limit.tag(), limit.detail());
         }
     };
-    let mut diagnosis = judge(signature, &model, tests, gate, bool_return, record_return);
+    let mut diagnosis = judge(signature, &model, tests, gate, bool_return, scope);
     if index_plans_exclude(signature, body) {
         diagnosis
             .decomposition
@@ -247,7 +267,7 @@ fn index_plans_exclude(signature: &Signature, body: &Body) -> bool {
         .is_ok_and(|plans| !depend::domain_floors(&plans).is_empty())
 }
 
-fn failed(bool_return: bool, record_return: bool, tag: ReasonTag, detail: &str) -> Diagnosis {
+fn failed(bool_return: bool, scope: PartitionScope, tag: ReasonTag, detail: &str) -> Diagnosis {
     let check = RawCheck::unknown(tag, detail);
     let decomposition = Decomposition {
         complete: false,
@@ -256,18 +276,12 @@ fn failed(bool_return: bool, record_return: bool, tag: ReasonTag, detail: &str) 
         axes: None,
         cells: None,
     };
-    branched(
-        bool_return,
-        record_return,
-        decomposition,
-        check.clone(),
-        check,
-    )
+    branched(bool_return, scope, decomposition, check.clone(), check)
 }
 
 fn branched(
     bool_return: bool,
-    record_return: bool,
+    scope: PartitionScope,
     decomposition: Decomposition,
     feasibility: RawCheck,
     other: RawCheck,
@@ -282,9 +296,7 @@ fn branched(
         }
     } else {
         let mut partition = other;
-        partition
-            .lines
-            .push(partition_sentence(record_return).to_owned());
+        partition.lines.push(partition_sentence(scope).to_owned());
         Diagnosis {
             decomposition,
             feasibility,
@@ -2509,7 +2521,9 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
                 value_behavior(else_branch, inputs, params)
             }
         }
-        ValueExpr::Record { name, fields } => record_behavior(name, fields, inputs, params),
+        ValueExpr::Record { name, fields, form } => {
+            record_behavior(name, fields, *form, inputs, params)
+        }
     }
 }
 
@@ -2519,6 +2533,7 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
 fn record_behavior(
     name: &str,
     fields: &[(String, ValueExpr)],
+    form: RecordForm,
     inputs: &[Value],
     params: &[String],
 ) -> Behavior {
@@ -2528,12 +2543,12 @@ fn record_behavior(
     for (field, expr) in fields {
         match value_behavior(expr, inputs, params) {
             Behavior::Constant(value) => {
-                rendered.push(format!("{field}: {}", value.render()));
+                rendered.push(render_part(field, &value.render(), form));
                 values.push((field.clone(), value));
             }
             Behavior::Varying(text) => {
                 constant = false;
-                rendered.push(format!("{field}: {text}"));
+                rendered.push(render_part(field, &text, form));
             }
         }
     }
@@ -2541,9 +2556,27 @@ fn record_behavior(
         Behavior::Constant(Value::Record {
             name: name.to_owned(),
             fields: values,
+            form,
         })
     } else {
-        Behavior::Varying(format!("{name} {{ {} }}", rendered.join(", ")))
+        Behavior::Varying(join_record(name, &rendered, form))
+    }
+}
+
+/// One part of a varying record. A struct keeps `field: shape`. A
+/// tuple is the element shape alone.
+fn render_part(field: &str, text: &str, form: RecordForm) -> String {
+    match form {
+        RecordForm::Struct => format!("{field}: {text}"),
+        RecordForm::Tuple => text.to_owned(),
+    }
+}
+
+fn join_record(name: &str, parts: &[String], form: RecordForm) -> String {
+    let inner = parts.join(", ");
+    match form {
+        RecordForm::Struct => format!("{name} {{ {inner} }}"),
+        RecordForm::Tuple => format!("({inner})"),
     }
 }
 
@@ -2575,7 +2608,7 @@ fn judge(
     tests: &[TestCase],
     gate: SuiteGate,
     bool_return: bool,
-    record_return: bool,
+    scope: PartitionScope,
 ) -> Diagnosis {
     let placed = place_tests(model, tests);
     let witnessed = witnessed_of(model.cells.len(), &placed);
@@ -2585,13 +2618,7 @@ fn judge(
             ReasonTag::Undetermined,
             "a test input did not fall in any cell of the decomposition",
         );
-        return branched(
-            bool_return,
-            record_return,
-            decomposition,
-            check.clone(),
-            check,
-        );
+        return branched(bool_return, scope, decomposition, check.clone(), check);
     }
     let located = located_tests(tests, &placed);
     match gate {
@@ -2599,13 +2626,7 @@ fn judge(
             let decomposition =
                 fixed_decomposition(signature, model, &witnessed, Suggestions::Omit);
             let check = RawCheck::unknown(ReasonTag::Undetermined, reason);
-            return branched(
-                bool_return,
-                record_return,
-                decomposition,
-                check.clone(),
-                check,
-            );
+            return branched(bool_return, scope, decomposition, check.clone(), check);
         }
         SuiteGate::Inconsistent => {
             let decomposition =
@@ -2614,13 +2635,7 @@ fn judge(
                 ReasonTag::Undetermined,
                 "the tests are inconsistent, so the anchored checks are not meaningful",
             );
-            return branched(
-                bool_return,
-                record_return,
-                decomposition,
-                check.clone(),
-                check,
-            );
+            return branched(bool_return, scope, decomposition, check.clone(), check);
         }
         SuiteGate::Ready => {}
     }
@@ -2651,7 +2666,7 @@ fn judge(
             &located,
             cells,
             feasibility_violated,
-            record_return,
+            scope,
         );
         Diagnosis {
             decomposition,
@@ -3213,7 +3228,7 @@ fn partition_check(
     located: &[(usize, &TestCase)],
     cells: &[DecompositionCell],
     feasibility_violated: bool,
-    record_return: bool,
+    scope: PartitionScope,
 ) -> RawCheck {
     let boundaries = match with_element_boundaries(signature, model, located) {
         Ok(found) => found,
@@ -3225,7 +3240,7 @@ fn partition_check(
     }
     let mut rendered = render_boundaries(signature, &boundaries);
     lines.append(&mut rendered.lines);
-    lines.push(partition_sentence(record_return).to_owned());
+    lines.push(partition_sentence(scope).to_owned());
     if feasibility_violated && boundaries.is_empty() {
         let mut check = RawCheck::unknown(
             ReasonTag::Undetermined,

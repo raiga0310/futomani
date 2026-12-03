@@ -613,8 +613,8 @@ fn out_of_scope_forms_are_rejected_with_a_reason() {
             "empty tuple parameters are unsupported",
         ),
         (
-            "fn f(p: (i32, bool)) -> (i32, bool) { p }",
-            "tuple return types are unsupported",
+            "fn f(n: i32) -> (i32, i32, i32, i32, i32) { (n, n, n, n, n) }",
+            "a tuple return must have 2 to 4 elements, not 5",
         ),
         (
             "fn f(p: [i32; 2]) -> [i32; 2] { p }",

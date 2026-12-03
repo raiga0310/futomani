@@ -12,7 +12,10 @@ use serde::Serialize;
 /// same file, an integer type, `&str`, `String`, or `char`. A
 /// named-field struct, a tuple, and a fixed-length array are expanded
 /// into those types, one per field path, before the signature exists.
-/// `Ty` has no tuple or array variant. A shared reference
+/// `Ty` has no array variant and no tuple variant for a parameter.
+/// A tuple return of two to four scalars is a [`Ty::Record`] with
+/// [`RecordForm::Tuple`]: the same record shape, rendered as a tuple.
+/// A shared reference
 /// `&T` is peeled to `T` first (`&str` stays the string axis). A
 /// shared slice `&[T]` stays one parameter: the checks range over the
 /// projections the body reads, and `T` is `bool` or an integer.
@@ -23,8 +26,10 @@ use serde::Serialize;
 /// a same-file enum, or `Option` of those, is one discrete axis.
 /// `char` is lowered onto the integer axis by code point. The return
 /// type may be `bool`, `Option<bool>`, a declared enum, an integer
-/// type, `char`, or a same-file named-field struct whose fields are
-/// those value types ([`Ty::Record`]). A record is not an input axis.
+/// type, `char`, `String`, a same-file named-field struct whose
+/// fields are those value types ([`Ty::Record`]), or a tuple of two
+/// to four scalars (an integer, `bool`, `char`, or `&str`) carried
+/// by that same record. A record is not an input axis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
@@ -86,19 +91,41 @@ pub enum Ty {
     ///
     /// Equality with a string literal is the only supported
     /// predicate, on the same axis as [`Ty::Str`]. The domain is
-    /// not enumerated.
+    /// not enumerated. As a return it is a valued return on that
+    /// lattice: a string literal, a conversion of one, or the
+    /// argument itself.
     String,
-    /// A same-file named-field struct used as a return type.
+    /// A same-file named-field struct, or a tuple of scalars, used as
+    /// a return type.
     ///
-    /// The fields stay one value. They are not input axes. Field
-    /// types are value returns the frontend already accepts: `bool`,
-    /// `Option<bool>`, a declared enum, an integer, or `char`.
+    /// The parts stay one value. They are not input axes. Struct
+    /// field types are the scalar value returns the frontend already
+    /// accepts: `bool`, `Option<bool>`, a declared enum, an integer,
+    /// or `char`. A tuple ([`RecordForm::Tuple`]) has two to four
+    /// elements, each an integer, `bool`, `char`, or `&str`, stored
+    /// in source order under the names `"0"`, `"1"`, and so on.
+    /// [`RecordForm`] selects the spelling; the field vector is the
+    /// record either way.
     Record {
-        /// The struct's name as declared.
+        /// The struct's name as declared. Empty when `form` is a tuple.
         name: String,
-        /// Field names and types in declaration order.
+        /// Field or element names and types in source order.
         fields: Vec<(String, Ty)>,
+        /// Struct literal or tuple expression.
+        form: RecordForm,
     },
+}
+
+/// Whether a [`Ty::Record`] was written as a struct or a tuple.
+///
+/// Both spellings share the record shape. Rendering and the
+/// partition sentence follow this tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordForm {
+    /// A named-field struct literal.
+    Struct,
+    /// A parenthesized tuple of two to four scalars.
+    Tuple,
 }
 
 /// How a sequence parameter was written.
@@ -536,13 +563,16 @@ impl Ty {
                 Ty::Record {
                     name: left_name,
                     fields: left_fields,
+                    form: left_form,
                 },
                 Ty::Record {
                     name: right_name,
                     fields: right_fields,
+                    form: right_form,
                 },
             ) => {
-                left_name == right_name
+                left_form == right_form
+                    && left_name == right_name
                     && left_fields.len() == right_fields.len()
                     && left_fields.iter().zip(right_fields).all(
                         |((left_field, left_ty), (right_field, right_ty))| {
@@ -621,10 +651,28 @@ impl Ty {
         matches!(self, Self::String)
     }
 
-    /// Whether this type is a struct returned as one record.
+    /// Whether this type is `&str` or `String`, the shared string lattice.
+    #[must_use]
+    pub(crate) fn is_str_carrier(&self) -> bool {
+        matches!(self, Self::Str | Self::String)
+    }
+
+    /// Whether this type is a struct or tuple returned as one record.
     #[must_use]
     pub(crate) fn is_record(&self) -> bool {
         matches!(self, Self::Record { .. })
+    }
+
+    /// Whether this return is a tuple carried by [`Ty::Record`].
+    #[must_use]
+    pub(crate) fn is_tuple(&self) -> bool {
+        matches!(
+            self,
+            Self::Record {
+                form: RecordForm::Tuple,
+                ..
+            }
+        )
     }
 
     /// Renders this type as it is written in a Rust signature.
@@ -633,9 +681,11 @@ impl Ty {
         match self {
             Self::Bool => "bool".to_owned(),
             Self::Option(inner) => format!("Option<{}>", inner.rust_source()),
-            Self::Enum { name, .. } | Self::Int { name, .. } | Self::Record { name, .. } => {
-                name.clone()
-            }
+            Self::Enum { name, .. } | Self::Int { name, .. } => name.clone(),
+            Self::Record { name, fields, form } => match form {
+                RecordForm::Struct => name.clone(),
+                RecordForm::Tuple => render_tuple_types(fields),
+            },
             Self::Str => "&str".to_owned(),
             Self::String => "String".to_owned(),
             Self::Char => "char".to_owned(),
@@ -815,13 +865,15 @@ impl Ty {
                 elements.iter().all(|element| elem_in_limits(elem, element))
             }
             (
-                Self::Record { name, fields },
+                Self::Record { name, fields, form },
                 Value::Record {
                     name: value_name,
                     fields: value_fields,
+                    form: value_form,
                 },
             ) => {
-                name == value_name
+                form == value_form
+                    && name == value_name
                     && fields.len() == value_fields.len()
                     && fields.iter().zip(value_fields).all(
                         |((field_name, field_ty), (value_field, value))| {
@@ -1062,12 +1114,14 @@ pub enum Value {
     /// `Option<Option<integer>>`. The outer and inner `None` stay
     /// distinct, which [`Value::OptionInt`] cannot express.
     NestInt(Option<Option<i128>>),
-    /// A struct value, fields in declaration order.
+    /// A struct or tuple value, parts in source order.
     Record {
-        /// The struct's name.
+        /// The struct's name. Empty for a tuple.
         name: String,
-        /// Field names and values in declaration order.
+        /// Field or element names and values in source order.
         fields: Vec<(String, Value)>,
+        /// Struct literal or tuple expression.
+        form: RecordForm,
     },
 }
 
@@ -1093,16 +1147,41 @@ impl Value {
             Self::Ok(value) => format!("Ok({})", value.render()),
             Self::Err(value) => format!("Err({})", value.render()),
             Self::Unit => "()".to_owned(),
-            Self::Record { name, fields } => {
-                let inner = fields
-                    .iter()
-                    .map(|(field, value)| format!("{field}: {}", value.render()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{name} {{ {inner} }}")
-            }
+            Self::Record { name, fields, form } => render_record_value(name, fields, *form),
         }
     }
+}
+
+/// Renders a record in the spelling of `form`.
+fn render_record_value(name: &str, fields: &[(String, Value)], form: RecordForm) -> String {
+    match form {
+        RecordForm::Struct => {
+            let inner = fields
+                .iter()
+                .map(|(field, value)| format!("{field}: {}", value.render()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name} {{ {inner} }}")
+        }
+        RecordForm::Tuple => {
+            let inner = fields
+                .iter()
+                .map(|(_, value)| value.render())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({inner})")
+        }
+    }
+}
+
+/// Renders tuple element types as `(i32, bool)`.
+fn render_tuple_types(fields: &[(String, Ty)]) -> String {
+    let inner = fields
+        .iter()
+        .map(|(_, ty)| ty.rust_source())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("({inner})")
 }
 
 /// Renders a sequence in the spelling of `form`.
@@ -1935,19 +2014,22 @@ pub fn arith_is_constant(arith: &Arith) -> bool {
 pub enum ValueExpr {
     /// A constant result independent of the input assignment.
     Const(Value),
-    /// Parameter index in signature order; the parameter's type is
-    /// the function's return type.
+    /// Parameter index in signature order. The parameter's type is
+    /// the return type, except a `String` return of a `&str` or
+    /// `String` parameter: that shape is the argument itself.
     Param(usize),
     /// Conditional: condition, then-branch, else-branch.
     If(Box<Expr>, Box<ValueExpr>, Box<ValueExpr>),
     /// Integer arithmetic. Candidates never contain it.
     Arith(Arith),
-    /// A struct literal. Fields are in declaration order.
+    /// A struct or tuple literal. Parts are in source order.
     Record {
-        /// The struct's name.
+        /// The struct's name. Empty for a tuple.
         name: String,
-        /// Field names and expressions in declaration order.
+        /// Field or element names and expressions in source order.
         fields: Vec<(String, ValueExpr)>,
+        /// Struct literal or tuple expression.
+        form: RecordForm,
     },
 }
 
@@ -2013,13 +2095,33 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
             render_value_expr(else_branch, params)
         ),
         ValueExpr::Arith(arith) => render_arith(arith, params),
-        ValueExpr::Record { name, fields } => {
+        ValueExpr::Record { name, fields, form } => render_record_expr(name, fields, *form, params),
+    }
+}
+
+/// Renders a record expression in the spelling of `form`.
+fn render_record_expr(
+    name: &str,
+    fields: &[(String, ValueExpr)],
+    form: RecordForm,
+    params: &[String],
+) -> String {
+    match form {
+        RecordForm::Struct => {
             let inner = fields
                 .iter()
                 .map(|(field, expr)| format!("{field}: {}", render_value_expr(expr, params)))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{name} {{ {inner} }}")
+        }
+        RecordForm::Tuple => {
+            let inner = fields
+                .iter()
+                .map(|(_, expr)| render_value_expr(expr, params))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({inner})")
         }
     }
 }

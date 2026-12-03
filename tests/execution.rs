@@ -546,7 +546,7 @@ fn recorded_analysis() -> Analysis {
             outcome: PointOutcome::Timeout { timeout_ms: 5000 },
         },
     ];
-    analysis.execution = Some(ExecutionSection::Ran(ExecutionResults {
+    analysis.execution = Some(ExecutionSection::Ran(Box::new(ExecutionResults {
         path: ExecutionPath::SelfContained,
         tested,
         samples: vec![SampledPoint {
@@ -567,7 +567,7 @@ fn recorded_analysis() -> Analysis {
                 },
             }),
         }),
-    }));
+    })));
     analysis
 }
 

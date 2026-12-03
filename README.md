@@ -32,9 +32,10 @@ string literals, on one string axis. Any other observation of a
 axis by code point; equality is a degenerate interval, and an interval
 with no Unicode scalar is dropped. The return type may be `bool`,
 `Option<bool>`, an enum declared in the same file, an integer
-type, `char`, or a same-file named-field struct whose fields are
-those value types. A record does not add input axes. A slice or a
-`Vec` is not a return type. The absence of a
+type, `char`, `String`, a same-file named-field struct whose fields are
+those value types, or a tuple of two to four scalars (an integer,
+`bool`, `char`, or `&str`). A record does not add input axes. A slice, a
+`Vec`, an array, or a reference is not a return type. The absence of a
 specification is intentional. Tests are the only statement of intended
 behavior. The implementation supplies the predicates that cut the input
 space into cells, and the tool asks what those tests fix about that
@@ -56,7 +57,10 @@ the author's intent. The human supplies that intent one test at a time.
 | C. Implementation–Test Conformance | Does the implementation pass its own tests? | **Satisfied** if every in-domain case passes. A **Violated** report shows the first failure in file order. A body the evaluator cannot run makes only this check **Unsupported**. |
 
 B1 and B2 are printed for a Boolean return. Partition determination is
-printed instead for any other return. They do not share a verdict.
+printed instead for any other return. They do not share a verdict. A
+struct return asks which record sits on which cell, and a tuple return
+asks which tuple sits on which cell. A `String` return uses the same
+sentence as any other valued return.
 
 **Unknown** is a third verdict. It carries a reason tag, in the text and in
 JSON (`reason_tag`): `抽出の限界` (`extraction_limit`) when a predicate
@@ -278,7 +282,10 @@ generics, and a lifetime in a where clause are rejected. A generic
 function may mix a struct with a type parameter. Instantiating a type
 parameter itself as a struct is unsupported. An enum or struct declaration may carry
 attributes and a visibility. An enum may not have generics, discriminants,
-or a payload, and it has one to eight unit variants. `&str` is not a
+or a payload, and it has one to eight unit variants. A return may be
+`bool`, `Option<bool>`, a declared enum, an integer, `char`, `String`,
+a same-file named-field struct of those value types, or a tuple of two
+to four scalars (an integer, `bool`, `char`, or `&str`). `&str` is not a
 return type.
 
 A type parameter is instantiated from the tests before the checks run.

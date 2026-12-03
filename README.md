@@ -3,56 +3,22 @@
 <img src="assets/futomani-icon.svg" width="96" alt="futomani icon: a tortoiseshell plate cracked into cells">
 
 futomani diagnoses tests for a small Rust function from the cell
-decomposition its implementation already draws. Parameters may be `bool`,
-`Option<bool>`, `Option` of an integer, `Option<Option<integer>>`, a
-finite `Option` of `bool`, `()`, a same-file enum, or `Option` of those
-(at most three layers), `Result<T, E>` whose payloads are
-`bool`, an integer, `Option<bool>`, a declared enum, or `()`, an enum
-declared in the same file, an integer type,
-`&str`, `String`, `char`, `f32`, `f64`, a named-field struct declared in the same file, a tuple of
-those scalars, a shared reference `&T`, a fixed-length array
-`[T; N]` of `bool`, an integer, or an enum (`N` from 1 to 4), or a
-shared slice `&[T]` of `bool` or an integer. `Vec<T>` and `&Vec<T>`
-use those same projections; a suggestion is spelled `vec!` or `&vec!`,
-and the signature line keeps the declaration. A struct, tuple, or
-array argument is expanded into one axis per field path (`p.x`,
-`p.0`, `p[0]`); a shared reference is peeled, and `&str` stays a
-string axis. A slice stays one declared argument. Only the
-projections the body observes become axes: length (`len` against a
-literal, and `is_empty`), `is_sorted`, `contains` of a literal,
-`iter().all` / `iter().any` of a per-element predicate,
-`contains` of another parameter when that comparison is the whole
-body, and a literal index compared with a literal (`xs[0] > 0`, at
-most four indices). The index axis is named `xs[0]` and lives only
-on length cells that contain that index. A variable index, a
-comparison of two slice elements, `windows`, `first`, `last`,
-`filter`, `map`, and any other scan of the slice are extraction
-limits. The signature line
-keeps the declaration. `&str` and `String` are compared only with
-string literals, on one string axis. Any other observation of a
-`String` is an extraction limit. `f32` and `f64` use that same
-equality lattice: a finite float literal compared with `==` or `!=`
-names a point, and every other finite value shares one "other"
-region. `-0.0` and `0.0` are one point. NaN and infinities are not
-points. Ordering, arithmetic, casts, and method calls on a float are
-extraction limits. `char` is lowered onto the integer
-axis by code point; equality is a degenerate interval, and an interval
-with no Unicode scalar is dropped. The return type may be `bool`,
-`Option<bool>`, an enum declared in the same file, an integer
-type, `char`, `String`, `&str` (including `&'static str`), `f32`,
-`f64`, a same-file named-field struct whose fields are
-those value types, or a tuple of two to four scalars (an integer,
-`bool`, `char`, or `&str`). An `f32` or `f64` return is a finite
-literal or the argument of that same width. A record does not add input axes. A slice, a
-`Vec`, an array, or a reference other than `&str` is not a return type. The absence of a
-specification is intentional. Tests are the only statement of intended
-behavior. The implementation supplies the predicates that cut the input
-space into cells, and the tool asks what those tests fix about that
-decomposition.
+decomposition its implementation already draws — no specification,
+annotations, or test harness required. The implementation's own
+predicates cut the input space into cells, and the tests are read as
+labeled points in that space. futomani reports which cells no test
+witnesses, which cell boundaries the tests leave unpinned, and
+whether the tests contradict each other or the implementation, and
+it suggests the inputs that would settle the open cells. It never
+suggests an expected value: tests are the only statement of intended
+behavior, and the human supplies that intent one test at a time.
 
-Refinements and coarsenings of the decomposition are outside the family.
-There is no separate specification to establish whether the behavior matches
-the author's intent. The human supplies that intent one test at a time.
+The supported shapes are deliberately narrow — small functions over
+scalars, same-file enums and structs, tuples, slices, and `Vec`,
+with bodies and tests in a restricted grammar. [Grammar and
+limits](#grammar-and-limits) lists exactly what is read; anything
+outside it is rejected or skipped with a reason rather than silently
+misread.
 
 ## The checks
 
@@ -89,6 +55,11 @@ cell unwitnessed, so B1 (or partition determination) is **Violated**.
 
 ## Usage
 
+The exit status is 0 whenever a report is produced — even when a
+check is **Violated** — and 2 only when the run itself fails
+(unreadable input, an unsupported signature, and the like), so the
+tool does not yet act as a CI gate.
+
 ```sh
 cargo run -- analyze \
   --implementation examples/eligible/implementation.rs \
@@ -102,6 +73,28 @@ are unwitnessed, so type determination is **Violated** and the report
 suggests `eligible(false, false)` and `eligible(true, false)`. It does not
 suggest an expected value. Coordinate determination is **Satisfied**: a
 Boolean axis has no cut to slide. Conformance is **Satisfied**.
+
+```
+Target: eligible
+Signature: fn eligible(is_adult: bool, has_consent: bool) -> bool
+Decomposition: 4 cells (extraction complete)
+Guarantee scope: the implementation's cell decomposition
+
+A1. Test Consistency: Satisfied
+  Duplicate test cases ignored: 0
+
+A2. Anchored feasibility: Satisfied
+
+B1. Type determination: Violated
+  Unwitnessed cell: is_adult = false, has_consent = false
+  Suggested input: eligible(false, false)
+  Unwitnessed cell: is_adult = true, has_consent = false
+  Suggested input: eligible(true, false)
+
+B2. Coordinate determination: Satisfied
+
+C. Implementation–Test Conformance: Satisfied
+```
 
 ```sh
 cargo run -- analyze \
@@ -297,7 +290,8 @@ have generics, discriminants, or a payload, and it has one to eight
 unit variants. A return may be `bool`, `Option<bool>`, a declared enum,
 an integer, `char`, `String`, a same-file named-field struct of those
 value types, or a tuple of two to four scalars (an integer, `bool`,
-`char`, or `&str`). `&str` is not a return type.
+`char`, or `&str`). A `&str` return (including `&'static str`) is a
+string return on the same point lattice as a `&str` argument.
 
 A type parameter is instantiated from the tests before the checks run.
 A turbofish takes priority over a type ascription on the argument, which
@@ -362,3 +356,7 @@ parameter. Its guarantees are relative to that class and to the sampled
 rows, not to the cells. An "Inferred domains" line in the header names
 those sampled rows. The anchored cells cover the intervals between the
 body's own cuts, over the type range or the stated precondition.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

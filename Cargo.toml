@@ -2,6 +2,11 @@
 name = "futomani"
 version = "0.30.0"
 edition = "2024"
+description = "Diagnoses tests against a Rust function by the cell decomposition its implementation already draws"
+license = "MIT"
+repository = "https://github.com/raiga0310/futomani"
+keywords = ["testing", "static-analysis", "diagnostics"]
+categories = ["development-tools", "command-line-utilities"]
 publish = false
 # Edition 2024 requires Rust 1.85. Declared so an older toolchain fails with a
 # clear message instead of confusing parse errors (see HARNESS.md).

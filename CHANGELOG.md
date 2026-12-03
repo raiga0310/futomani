@@ -10,6 +10,13 @@ the CLI, and the repository are now `futomani`.
   after the `futomani` (太占) bone-crack divination used to plan the
   opening of the Heavenly Rock Cave. The name fits the tool: diagnose
   from what is already there, then say which test to add next.
+- Licensed under MIT and added the Cargo metadata (description,
+  license, repository, keywords, categories) for publication. The
+  repository is published on GitHub; crates.io is undecided and
+  `publish = false` stays until it is decided.
+- Trimmed the doc comments to one-sentence summaries in the
+  RFC 505/1574 style, keeping only caller-relevant `# Panics` /
+  `# Errors` sections (`d935f3c`). No code changed.
 - Added the futomani icon (`assets/futomani-icon.svg`, `d9174db`):
   a tortoiseshell-framed plate, white inside, cracked into cells with
   witness points. The icon is also the Playground favicon.

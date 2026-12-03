@@ -63,10 +63,38 @@ fn parse_file(source: &str) -> Result<syn::File, FrontendError> {
         )));
     }
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
-    if file.shebang.is_some() || !file.attrs.is_empty() {
+    // A shebang is ignored. It does not change the items. The reason
+    // text still names shebangs: that is the historical wording for
+    // every file attribute this frontend does not ignore.
+    if file.attrs.iter().any(|attr| !ignored_file_attribute(attr)) {
         return Err(unsupported("file attributes and shebangs are unsupported"));
     }
     Ok(file)
+}
+
+/// File attributes that carry no meaning for this frontend.
+///
+/// Inner documentation is `//!` or `#![doc = ...]`. syn stores both,
+/// and a `/*! ... */` block, as a `doc = ...` name-value attribute.
+/// `#![doc(...)]` is a different form and stays unsupported. Lint
+/// levels are the list forms `allow`, `warn`, `deny`, and `forbid`.
+fn ignored_file_attribute(attr: &syn::Attribute) -> bool {
+    if !matches!(attr.style, syn::AttrStyle::Inner(_)) {
+        return false;
+    }
+    match &attr.meta {
+        syn::Meta::NameValue(meta) if meta.path.is_ident("doc") => true,
+        syn::Meta::List(meta) if is_lint_level(&meta.path) => true,
+        _ => false,
+    }
+}
+
+/// `#![allow(...)]`, `#![warn(...)]`, `#![deny(...)]`, or `#![forbid(...)]`.
+fn is_lint_level(path: &syn::Path) -> bool {
+    path.is_ident("allow")
+        || path.is_ident("warn")
+        || path.is_ident("deny")
+        || path.is_ident("forbid")
 }
 
 // Count delimiters outside comments and literals in the raw source. This is a
@@ -295,16 +323,26 @@ fn collect_arith_constants(arith: &Arith, values: &mut Vec<Value>) {
     }
 }
 
-/// Lower the sole item of a Rust file into a Boolean function.
+/// Lower the sole function of a Rust file into a Boolean function.
+///
+/// A top-level `use` item is ignored, and the names it introduces are
+/// not resolved. A shebang is ignored. Inner documentation (`//!` and
+/// `#![doc = ...]`) and crate-level lint attributes
+/// (`#![allow(...)]`, `#![warn(...)]`, `#![deny(...)]`, `#![forbid(...)]`)
+/// are ignored.
 ///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for excessive nesting, file attributes, shebangs, extra items, or an unsupported
-/// signature or body.
+/// for excessive nesting, any other file attribute, an item other than that
+/// function and `use` items, or an unsupported signature or body.
 pub fn parse_function(source: &str) -> Result<Function, FrontendError> {
     let file = parse_file(source)?;
-    let [Item::Fn(function)] = file.items.as_slice() else {
+    let mut items = file
+        .items
+        .iter()
+        .filter(|item| !matches!(item, Item::Use(_)));
+    let (Some(Item::Fn(function)), None) = (items.next(), items.next()) else {
         return Err(unsupported(
             "expected a file containing exactly one function",
         ));
@@ -381,10 +419,15 @@ impl ParsedImplementation {
 
 /// Extract the uniquely named target signature and attempt to lower its body.
 ///
+/// A top-level `use` item is ignored, and the names it introduces are
+/// not resolved. A shebang, inner documentation, and crate-level lint
+/// attributes are ignored, as in [`parse_function`].
+///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
-/// for excessive nesting, a shebang, file attributes, items other than functions, enum
+/// for excessive nesting, a file attribute other than inner documentation or a
+/// crate-level lint level, items other than functions, `use` items, enum
 /// declarations, and named-field struct declarations, an absent or ambiguous target, or an
 /// unsupported target declaration or signature.
 pub fn parse_implementation(
@@ -2063,7 +2106,10 @@ fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
         .iter()
         .filter_map(|item| match item {
             Item::Fn(function) => Some(Ok(function)),
-            Item::Enum(_) | Item::Struct(_) => None,
+            // Enums and structs are collected separately. A use item
+            // declares neither a function nor a type, and the names it
+            // introduces are not resolved.
+            Item::Enum(_) | Item::Struct(_) | Item::Use(_) => None,
             // A #[cfg(test)] module is test code, not part of the
             // implementation: it never hides a second definition of
             // the target, and parse_embedded_tests reads it separately.
@@ -7045,8 +7091,10 @@ fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or
-/// [`FrontendError::Unsupported`] for excessive nesting, a shebang,
-/// or file attributes: only source-level failures are fatal.
+/// [`FrontendError::Unsupported`] for excessive nesting or a file
+/// attribute other than inner documentation (`//!`, `#![doc = ...]`)
+/// or a crate-level lint level (`allow`, `warn`, `deny`, `forbid`).
+/// A shebang is ignored. Only source-level failures are fatal.
 pub fn parse_tests(source: &str, target: &Signature) -> Result<ParsedTests, FrontendError> {
     let file = parse_file(source)?;
     let mut reader = TestReader::new(target);

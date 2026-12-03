@@ -6,6 +6,8 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+## 0.31.0 — 2026-12-03
+
 - Bodies now read pure scalar method calls on integer parameters:
   `abs`, `min`, `max`, `clamp`, and `signum` lower to `if` shapes over
   the receiver, `pow` with a literal exponent up to 4 expands to

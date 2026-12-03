@@ -72,7 +72,9 @@
 //! runs before a struct parameter is expanded into field paths, so a
 //! generic function may take a non-generic struct or a struct applied
 //! to a type argument. Instantiating a type parameter itself as a
-//! struct stays unsupported.
+//! same-file named-field struct is that same expansion: the concrete
+//! argument is flattened into field paths, and a field the allowlist
+//! rejects fails the signature with that field's name.
 //!
 //! The default verdict has five checks. Consistency asks whether the
 //! tests contradict each other or leave the precondition domain.

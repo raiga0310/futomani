@@ -279,14 +279,16 @@ comparisons and the tests. Tuple structs and unit structs are unsupported.
 A generic struct may declare type parameters; those arguments are
 substituted before its fields expand. Lifetime parameters, const
 generics, and a lifetime in a where clause are rejected. A generic
-function may mix a struct with a type parameter. Instantiating a type
-parameter itself as a struct is unsupported. An enum or struct declaration may carry
-attributes and a visibility. An enum may not have generics, discriminants,
-or a payload, and it has one to eight unit variants. A return may be
-`bool`, `Option<bool>`, a declared enum, an integer, `char`, `String`,
-a same-file named-field struct of those value types, or a tuple of two
-to four scalars (an integer, `bool`, `char`, or `&str`). `&str` is not a
-return type.
+function may mix a struct with a type parameter. A type parameter
+instantiated as a same-file named-field struct expands into field
+paths after monomorphization, and a field that cannot be expanded
+rejects the signature by that field's name. An enum or struct
+declaration may carry attributes and a visibility. An enum may not
+have generics, discriminants, or a payload, and it has one to eight
+unit variants. A return may be `bool`, `Option<bool>`, a declared enum,
+an integer, `char`, `String`, a same-file named-field struct of those
+value types, or a tuple of two to four scalars (an integer, `bool`,
+`char`, or `&str`). `&str` is not a return type.
 
 A type parameter is instantiated from the tests before the checks run.
 A turbofish takes priority over a type ascription on the argument, which

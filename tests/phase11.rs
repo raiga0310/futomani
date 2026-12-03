@@ -630,16 +630,29 @@ fn a_generic_function_expands_a_struct_after_monomorphization() {
 }
 
 #[test]
-fn instantiating_a_type_parameter_as_a_struct_stays_unsupported() {
+fn instantiating_a_type_parameter_as_a_struct_expands_its_fields() {
     let source = "struct Point { x: i32 }\nfn same<T>(value: T) -> bool { true }\n";
     let tests = "#[test]\nfn t() { assert!(same::<Point>(Point { x: 1 })); }\n";
-    let reason = match parse_instantiated(source, tests, "same") {
-        Err(FrontendError::Unsupported(reason)) => reason,
-        Ok(_) => panic!("instantiating a struct should be unsupported"),
-        Err(error) => panic!("{error}"),
-    };
-    assert!(
-        reason.contains("instantiating a type parameter as a struct is unsupported"),
-        "{reason}"
+    let parsed =
+        parse_instantiated(source, tests, "same").unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        parsed.implementation.signature.params(),
+        ["value.x".to_owned()]
     );
+    assert_eq!(
+        parsed.implementation.signature.rust_source(),
+        "fn same(value: Point) -> bool"
+    );
+    let instantiation = parsed
+        .instantiation
+        .expect("the generic declaration is reported beside the concrete signature");
+    assert_eq!(
+        instantiation.generic_signature,
+        "fn same<T>(value: T) -> bool"
+    );
+    assert_eq!(
+        instantiation.concrete_signature,
+        "fn same(value: Point) -> bool"
+    );
+    assert!(parsed.implementation.body.is_ok());
 }

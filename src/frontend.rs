@@ -436,7 +436,9 @@ pub struct Instantiated {
 /// type ascription on a `let` (or on the parameter of a helper), then
 /// the shape of a literal. Every call must agree. An unsuffixed integer
 /// literal defaults to `i32`, or to `i64` when one of the literals for
-/// that parameter is outside `i32`.
+/// that parameter is outside `i32`. A parameter instantiated as a
+/// same-file named-field struct is then expanded into field paths
+/// by the same lowering as a struct parameter.
 ///
 /// # Errors
 ///
@@ -704,15 +706,15 @@ fn instantiate(
     let generic_signature = render_signature(&function.sig);
     let mut concrete = function.clone();
     apply_substitution(&mut concrete, &substitution);
-    if substitution
+    // A substituted struct is a Phase 11 argument. Expansion errors
+    // (a field the allowlist rejects, a bad arity) keep that wording,
+    // field name included. Any other concrete type still says the
+    // instantiation left the signature allowlist.
+    let struct_argument = substitution
         .values()
-        .any(|ty| type_mentions_struct(ty, structs))
-    {
-        return Err(unsupported(
-            "instantiating a type parameter as a struct is unsupported",
-        ));
-    }
+        .any(|ty| names_known_struct(ty, structs));
     let parsed = lower_function_with(&concrete, enums, structs).map_err(|error| match error {
+        FrontendError::Unsupported(reason) if struct_argument => unsupported(reason),
         FrontendError::Unsupported(reason) => unsupported(format!(
             "instantiated type is outside the supported subset: {reason}"
         )),
@@ -726,33 +728,6 @@ fn instantiate(
             concrete_signature,
         }),
     })
-}
-
-fn type_mentions_struct(ty: &Type, structs: &[StructDecl]) -> bool {
-    match ty {
-        Type::Path(path) => path.path.segments.iter().any(|segment| {
-            structs
-                .iter()
-                .any(|decl| segment.ident == decl.name)
-                || match &segment.arguments {
-                    PathArguments::AngleBracketed(args) => args.args.iter().any(|arg| {
-                        matches!(arg, GenericArgument::Type(inner) if type_mentions_struct(inner, structs))
-                    }),
-                    PathArguments::Parenthesized(args) => {
-                        args.inputs.iter().any(|ty| type_mentions_struct(ty, structs))
-                            || matches!(&args.output, ReturnType::Type(_, ty) if type_mentions_struct(ty, structs))
-                    }
-                    PathArguments::None => false,
-                }
-        }),
-        Type::Reference(reference) => type_mentions_struct(&reference.elem, structs),
-        Type::Paren(inner) => type_mentions_struct(&inner.elem, structs),
-        Type::Tuple(tuple) => tuple
-            .elems
-            .iter()
-            .any(|elem| type_mentions_struct(elem, structs)),
-        _ => false,
-    }
 }
 
 fn enum_names(enums: &[Ty]) -> Vec<String> {
@@ -1123,8 +1098,8 @@ fn widen(name: &str, values: &[i128]) -> Result<Option<String>, FrontendError> {
 fn evidence_of(shape: &Shape) -> Result<Option<Evidence>, FrontendError> {
     match shape {
         Shape::Unknown | Shape::None => Ok(None),
-        // A struct literal names that struct. Substituting it for a type
-        // parameter is still rejected after instantiation.
+        // A name, an enum, or a struct literal. The struct's name is a
+        // legal instantiation; field paths are expanded afterwards.
         Shape::Named(name) | Shape::Enum(name) | Shape::Struct { name, .. } => {
             Ok(Some(Evidence::Fixed(name.clone())))
         }

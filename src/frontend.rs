@@ -2409,6 +2409,11 @@ fn parse_typed_value(
             lower_match_value(match_expr, signature)
         }
         _ => {
+            if expected.is_int()
+                && let Some(lowered) = int_method_value(expr, signature)?
+            {
+                return Ok(lowered);
+            }
             if let Ty::Record { name, fields, form } = expected {
                 return match form {
                     RecordForm::Struct => parse_record_expr(expr, signature, name, fields),
@@ -2689,6 +2694,18 @@ fn parse_arith(
             };
             Ok(Some(Arith::Bin(op, Box::new(left), Box::new(right))))
         }
+        RustExpr::MethodCall(call) if call.attrs.is_empty() => {
+            let Some(recognized) = int_method_call(expr, signature)? else {
+                return Ok(None);
+            };
+            let IntMethod::Pow(exponent) = recognized.method else {
+                return Ok(None);
+            };
+            let Some(base) = parse_arith(&call.receiver, signature, expected)? else {
+                return Ok(None);
+            };
+            Ok(Some(pow_expansion(&base, exponent)))
+        }
         RustExpr::Lit(_) => Ok(int_literal(expr, expected).map(Arith::Lit)),
         RustExpr::Path(_) | RustExpr::Field(_) | RustExpr::Index(_) => {
             let Some(name) = axis_name(expr) else {
@@ -2706,6 +2723,459 @@ fn parse_arith(
         }
         _ => Ok(None),
     }
+}
+
+/// A pure scalar method on an integer parameter, read for lowering.
+#[derive(Clone, Copy)]
+enum IntMethod {
+    Abs,
+    Min(i128),
+    Max(i128),
+    Clamp(i128, i128),
+    Signum,
+    Pow(u32),
+    IsMultipleOf(i64),
+    IsPositive,
+    IsNegative,
+}
+
+/// An [`IntMethod`] with the signature index of its receiver.
+#[derive(Clone, Copy)]
+struct IntMethodCall {
+    param: usize,
+    method: IntMethod,
+}
+
+/// The integer parameter an expression names, with its type.
+fn int_axis<'a>(expr: &RustExpr, signature: &'a Signature) -> Option<(usize, &'a Ty)> {
+    let name = axis_name(expr)?;
+    let index = signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))?;
+    let ty = signature.param_types().get(index)?;
+    ty.is_int().then_some((index, ty))
+}
+
+/// Reads a pure scalar method call on an integer parameter.
+fn int_method_call(
+    expr: &RustExpr,
+    signature: &Signature,
+) -> Result<Option<IntMethodCall>, FrontendError> {
+    match expr {
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => int_method_call(&paren.expr, signature),
+        RustExpr::Group(group) if group.attrs.is_empty() => int_method_call(&group.expr, signature),
+        RustExpr::MethodCall(call) if call.attrs.is_empty() && call.turbofish.is_none() => {
+            let args: Vec<&RustExpr> = call.args.iter().collect();
+            int_method_parts(&call.receiver, &call.method.to_string(), &args, signature)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Reads the receiver, name, and arguments of an integer method call.
+fn int_method_parts(
+    receiver: &RustExpr,
+    name: &str,
+    args: &[&RustExpr],
+    signature: &Signature,
+) -> Result<Option<IntMethodCall>, FrontendError> {
+    let Some((param, ty)) = int_axis(receiver, signature) else {
+        return Ok(None);
+    };
+    let Ty::Int {
+        name: type_name, ..
+    } = ty
+    else {
+        return Ok(None);
+    };
+    let signed = type_name.starts_with('i');
+    let literal = |arg: &RustExpr| int_literal(arg, ty);
+    let unary = |method: IntMethod| -> Result<Option<IntMethodCall>, FrontendError> {
+        Ok(Some(IntMethodCall { param, method }))
+    };
+    let method = match (name, args) {
+        ("abs", []) => {
+            if !signed {
+                return Err(unsupported("method `abs` is not a supported observation"));
+            }
+            IntMethod::Abs
+        }
+        ("signum", []) => IntMethod::Signum,
+        ("is_positive", []) => {
+            if !signed {
+                return Err(unsupported(
+                    "method `is_positive` is not a supported observation",
+                ));
+            }
+            IntMethod::IsPositive
+        }
+        ("is_negative", []) => {
+            if !signed {
+                return Err(unsupported(
+                    "method `is_negative` is not a supported observation",
+                ));
+            }
+            IntMethod::IsNegative
+        }
+        ("min", [arg]) => {
+            let Some(value) = literal(arg) else {
+                return Ok(None);
+            };
+            IntMethod::Min(value)
+        }
+        ("max", [arg]) => {
+            let Some(value) = literal(arg) else {
+                return Ok(None);
+            };
+            IntMethod::Max(value)
+        }
+        ("clamp", [low, high]) => {
+            let (Some(low), Some(high)) = (literal(low), literal(high)) else {
+                return Ok(None);
+            };
+            if low > high {
+                return Err(unsupported("`clamp` lower bound exceeds its upper bound"));
+            }
+            IntMethod::Clamp(low, high)
+        }
+        ("pow", [arg]) => {
+            let Some(exponent) = const_int(arg).and_then(|value| u32::try_from(value).ok()) else {
+                return Ok(None);
+            };
+            if exponent > 4 {
+                return Ok(None);
+            }
+            IntMethod::Pow(exponent)
+        }
+        ("is_multiple_of", [arg]) => {
+            let Some(modulus) = literal(arg) else {
+                return Ok(None);
+            };
+            if modulus == 0 {
+                return Err(unsupported("`is_multiple_of` with a zero modulus"));
+            }
+            let Some(modulus) = i64::try_from(modulus.unsigned_abs()).ok() else {
+                return Ok(None);
+            };
+            IntMethod::IsMultipleOf(modulus)
+        }
+        _ => return Ok(None),
+    };
+    unary(method)
+}
+
+/// Expands `base.pow(exponent)` for a literal exponent of at most four.
+fn pow_expansion(base: &Arith, exponent: u32) -> Arith {
+    if exponent == 0 {
+        return Arith::Lit(1);
+    }
+    let mut result = base.clone();
+    for _ in 1..exponent {
+        result = Arith::Bin(ArithOp::Mul, Box::new(result), Box::new(base.clone()));
+    }
+    result
+}
+
+/// Lowers an integer method call in value position to an `if` over its receiver.
+fn int_method_value(
+    expr: &RustExpr,
+    signature: &Signature,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let Some(recognized) = int_method_call(expr, signature)? else {
+        return Ok(None);
+    };
+    let param = recognized.param;
+    let constant = |value: i128| ValueExpr::Const(Value::Int(value));
+    let if_ = |op: CmpOp, bound: i128, then_branch: ValueExpr, else_branch: ValueExpr| {
+        ValueExpr::If(
+            Box::new(Expr::Cmp(param, op, bound)),
+            Box::new(then_branch),
+            Box::new(else_branch),
+        )
+    };
+    let lowered = match recognized.method {
+        IntMethod::Abs => if_(
+            CmpOp::Ge,
+            0,
+            ValueExpr::Param(param),
+            ValueExpr::Arith(Arith::Neg(Box::new(Arith::Param(param)))),
+        ),
+        IntMethod::Min(bound) => if_(CmpOp::Le, bound, ValueExpr::Param(param), constant(bound)),
+        IntMethod::Max(bound) => if_(CmpOp::Ge, bound, ValueExpr::Param(param), constant(bound)),
+        IntMethod::Clamp(low, high) => if_(
+            CmpOp::Lt,
+            low,
+            constant(low),
+            if_(CmpOp::Gt, high, constant(high), ValueExpr::Param(param)),
+        ),
+        IntMethod::Signum => if_(
+            CmpOp::Gt,
+            0,
+            constant(1),
+            if_(CmpOp::Lt, 0, constant(-1), constant(0)),
+        ),
+        IntMethod::Pow(_)
+        | IntMethod::IsMultipleOf(_)
+        | IntMethod::IsPositive
+        | IntMethod::IsNegative => return Ok(None),
+    };
+    Ok(Some(lowered))
+}
+
+/// Lowers a Boolean-valued integer method call in condition position.
+fn int_method_atom(
+    call: &syn::ExprMethodCall,
+    signature: &Signature,
+) -> Result<Option<Expr>, FrontendError> {
+    if !call.attrs.is_empty() || call.turbofish.is_some() {
+        return Ok(None);
+    }
+    let args: Vec<&RustExpr> = call.args.iter().collect();
+    let Some(recognized) =
+        int_method_parts(&call.receiver, &call.method.to_string(), &args, signature)?
+    else {
+        return Ok(None);
+    };
+    let param = recognized.param;
+    let lowered = match recognized.method {
+        IntMethod::IsMultipleOf(modulus) => Expr::Rem {
+            param,
+            modulus,
+            residue: 0,
+            kind: RemKind::Trunc,
+        },
+        IntMethod::IsPositive => Expr::Cmp(param, CmpOp::Gt, 0),
+        IntMethod::IsNegative => Expr::Cmp(param, CmpOp::Lt, 0),
+        IntMethod::Abs
+        | IntMethod::Min(_)
+        | IntMethod::Max(_)
+        | IntMethod::Clamp(..)
+        | IntMethod::Signum
+        | IntMethod::Pow(_) => return Ok(None),
+    };
+    Ok(Some(lowered))
+}
+
+fn bool_and(left: Expr, right: Expr) -> Expr {
+    Expr::And(Box::new(left), Box::new(right))
+}
+
+fn bool_or(left: Expr, right: Expr) -> Expr {
+    Expr::Or(Box::new(left), Box::new(right))
+}
+
+fn negate_predicate(expr: Expr) -> Expr {
+    match expr {
+        Expr::Lit(value) => Expr::Lit(!value),
+        other => Expr::Not(Box::new(other)),
+    }
+}
+
+/// Distributes `abs(x) ⋈ value` over the sign of `x`.
+fn abs_ordering(param: usize, op: CmpOp, value: i128) -> Option<Expr> {
+    let cmp = |op: CmpOp, bound: i128| Expr::Cmp(param, op, bound);
+    let negated = value.checked_neg()?;
+    let lowered = match op {
+        CmpOp::Gt => bool_or(cmp(CmpOp::Gt, value), cmp(CmpOp::Lt, negated)),
+        CmpOp::Ge => bool_or(cmp(CmpOp::Ge, value), cmp(CmpOp::Le, negated)),
+        CmpOp::Lt => bool_and(cmp(CmpOp::Lt, value), cmp(CmpOp::Gt, negated)),
+        CmpOp::Le => bool_and(cmp(CmpOp::Le, value), cmp(CmpOp::Ge, negated)),
+    };
+    Some(lowered)
+}
+
+/// Distributes `x.min(bound) ⋈ value`; the bound side is decided at read time.
+fn min_ordering(param: usize, bound: i128, op: CmpOp, value: i128) -> Expr {
+    let cmp = |op: CmpOp| Expr::Cmp(param, op, value);
+    match op {
+        CmpOp::Gt if bound > value => cmp(CmpOp::Gt),
+        CmpOp::Ge if bound >= value => cmp(CmpOp::Ge),
+        CmpOp::Lt if bound >= value => cmp(CmpOp::Lt),
+        CmpOp::Le if bound > value => cmp(CmpOp::Le),
+        CmpOp::Gt | CmpOp::Ge => Expr::Lit(false),
+        CmpOp::Lt | CmpOp::Le => Expr::Lit(true),
+    }
+}
+
+/// Distributes `x.max(bound) ⋈ value`; the bound side is decided at read time.
+fn max_ordering(param: usize, bound: i128, op: CmpOp, value: i128) -> Expr {
+    let cmp = |op: CmpOp| Expr::Cmp(param, op, value);
+    match op {
+        CmpOp::Gt if bound <= value => cmp(CmpOp::Gt),
+        CmpOp::Ge if bound < value => cmp(CmpOp::Ge),
+        CmpOp::Lt if bound < value => cmp(CmpOp::Lt),
+        CmpOp::Le if bound <= value => cmp(CmpOp::Le),
+        CmpOp::Gt | CmpOp::Ge => Expr::Lit(true),
+        CmpOp::Lt | CmpOp::Le => Expr::Lit(false),
+    }
+}
+
+/// Distributes `x.clamp(low, high) ⋈ value` over the three regions of the clamp.
+fn clamp_ordering(param: usize, low: i128, high: i128, op: CmpOp, value: i128) -> Expr {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let cmp = |op: CmpOp| Expr::Cmp(param, op, value);
+    match (op, value.cmp(&low), value.cmp(&high)) {
+        (CmpOp::Gt, Less, _)
+        | (CmpOp::Ge, Less | Equal, _)
+        | (CmpOp::Lt, _, Greater)
+        | (CmpOp::Le, _, Greater | Equal) => Expr::Lit(true),
+        (CmpOp::Gt, _, Equal | Greater)
+        | (CmpOp::Ge, _, Greater)
+        | (CmpOp::Lt, Less | Equal, _)
+        | (CmpOp::Le, Less, _) => Expr::Lit(false),
+        (CmpOp::Gt, _, _) => cmp(CmpOp::Gt),
+        (CmpOp::Ge, _, _) => cmp(CmpOp::Ge),
+        (CmpOp::Lt, _, _) => cmp(CmpOp::Lt),
+        (CmpOp::Le, _, _) => cmp(CmpOp::Le),
+    }
+}
+
+/// Distributes `x.signum() ⋈ value` over the three sign classes.
+fn signum_ordering(param: usize, op: CmpOp, value: i128) -> Expr {
+    let applies = |class: i128| match op {
+        CmpOp::Lt => class < value,
+        CmpOp::Le => class <= value,
+        CmpOp::Gt => class > value,
+        CmpOp::Ge => class >= value,
+    };
+    let mut parts: Vec<Expr> = Vec::new();
+    if applies(-1) {
+        parts.push(Expr::Cmp(param, CmpOp::Lt, 0));
+    }
+    if applies(0) {
+        parts.push(Expr::Is(param, Value::Int(0)));
+    }
+    if applies(1) {
+        parts.push(Expr::Cmp(param, CmpOp::Gt, 0));
+    }
+    match parts.len() {
+        0 => Expr::Lit(false),
+        3 => Expr::Lit(true),
+        _ => parts
+            .into_iter()
+            .reduce(bool_or)
+            .unwrap_or(Expr::Lit(false)),
+    }
+}
+
+/// Distributes an ordering comparison over an integer method call.
+fn method_ordering(call: IntMethodCall, op: CmpOp, value: i128) -> Option<Expr> {
+    let param = call.param;
+    let lowered = match call.method {
+        IntMethod::Abs => abs_ordering(param, op, value)?,
+        IntMethod::Min(bound) => min_ordering(param, bound, op, value),
+        IntMethod::Max(bound) => max_ordering(param, bound, op, value),
+        IntMethod::Clamp(low, high) => clamp_ordering(param, low, high, op, value),
+        IntMethod::Signum => signum_ordering(param, op, value),
+        IntMethod::Pow(_)
+        | IntMethod::IsMultipleOf(_)
+        | IntMethod::IsPositive
+        | IntMethod::IsNegative => return None,
+    };
+    Some(lowered)
+}
+
+/// Reads `method call ⋈ literal` (or the mirrored form) as predicates over the receiver.
+fn parse_method_ordering(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    op: CmpOp,
+) -> Result<Option<Expr>, FrontendError> {
+    for (call_side, literal_side, op) in [(left, right, op), (right, left, op.flipped())] {
+        let Some(recognized) = int_method_call(call_side, signature)? else {
+            continue;
+        };
+        let Some(ty) = signature.param_types().get(recognized.param) else {
+            continue;
+        };
+        let Some(value) = int_literal(literal_side, ty) else {
+            continue;
+        };
+        if let Some(lowered) = method_ordering(recognized, op, value) {
+            return Ok(Some(lowered));
+        }
+    }
+    Ok(None)
+}
+
+/// The positive equality predicate for an integer method call against a literal.
+fn method_equality(call: IntMethodCall, value: i128) -> Option<Expr> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let param = call.param;
+    let is = |value: i128| Expr::Is(param, Value::Int(value));
+    let cmp = |op: CmpOp, bound: i128| Expr::Cmp(param, op, bound);
+    let lowered = match call.method {
+        IntMethod::Abs => {
+            if value < 0 {
+                Expr::Lit(false)
+            } else {
+                bool_or(is(value), is(value.checked_neg()?))
+            }
+        }
+        IntMethod::Min(bound) => match value.cmp(&bound) {
+            Less => is(value),
+            Equal => cmp(CmpOp::Ge, bound),
+            Greater => Expr::Lit(false),
+        },
+        IntMethod::Max(bound) => match value.cmp(&bound) {
+            Greater => is(value),
+            Equal => cmp(CmpOp::Le, bound),
+            Less => Expr::Lit(false),
+        },
+        IntMethod::Clamp(low, high) => {
+            if low == high {
+                Expr::Lit(value == low)
+            } else {
+                match (value.cmp(&low), value.cmp(&high)) {
+                    (Less, _) | (_, Greater) => Expr::Lit(false),
+                    (Equal, _) => cmp(CmpOp::Le, low),
+                    (_, Equal) => cmp(CmpOp::Ge, high),
+                    _ => is(value),
+                }
+            }
+        }
+        IntMethod::Signum => match value {
+            -1 => cmp(CmpOp::Lt, 0),
+            0 => is(0),
+            1 => cmp(CmpOp::Gt, 0),
+            _ => Expr::Lit(false),
+        },
+        IntMethod::Pow(_)
+        | IntMethod::IsMultipleOf(_)
+        | IntMethod::IsPositive
+        | IntMethod::IsNegative => return None,
+    };
+    Some(lowered)
+}
+
+/// Reads `method call == literal` (or `!=`, or the mirrored forms).
+fn parse_method_equality(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    negate: bool,
+) -> Result<Option<Expr>, FrontendError> {
+    for (call_side, literal_side) in [(left, right), (right, left)] {
+        let Some(recognized) = int_method_call(call_side, signature)? else {
+            continue;
+        };
+        let Some(ty) = signature.param_types().get(recognized.param) else {
+            continue;
+        };
+        let Some(value) = int_literal(literal_side, ty) else {
+            continue;
+        };
+        if let Some(positive) = method_equality(recognized, value) {
+            return Ok(Some(if negate {
+                negate_predicate(positive)
+            } else {
+                positive
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn arith_op(op: &BinOp) -> Option<ArithOp> {
@@ -5874,6 +6344,9 @@ fn parse_equality(
     if let Some(expr) = parse_remainder(left, right, signature, negate)? {
         return Ok(expr);
     }
+    if let Some(expr) = parse_method_equality(left, right, signature, negate)? {
+        return Ok(expr);
+    }
     parse_point_predicate(left, right, signature, negate)
 }
 
@@ -9010,6 +9483,9 @@ fn parse_method_atom(
     if let Some(expr) = parse_tag_method(call, signature)? {
         return Ok(expr);
     }
+    if let Some(expr) = int_method_atom(call, signature)? {
+        return Ok(expr);
+    }
     let name = call.method.to_string();
     if name == "contains"
         && let Some(expr) = char_range_contains(call, signature)?
@@ -9115,6 +9591,9 @@ fn parse_order_or_len(
         return Ok(expr);
     }
     if let Some(expr) = parse_index_order(left, right, signature, op)? {
+        return Ok(expr);
+    }
+    if let Some(expr) = parse_method_ordering(left, right, signature, op)? {
         return Ok(expr);
     }
     if let Some(reason) =

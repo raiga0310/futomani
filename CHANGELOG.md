@@ -6,6 +6,14 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Bodies now read pure scalar method calls on integer parameters:
+  `abs`, `min`, `max`, `clamp`, and `signum` lower to `if` shapes over
+  the receiver, `pow` with a literal exponent up to 4 expands to
+  multiplications, and `is_multiple_of`, `is_positive`, and
+  `is_negative` lower to the remainder and comparison predicates.
+  Method arguments are literals; a method on two parameters stays an
+  extraction limit (Phase 26).
+
 - Renamed the crate from `contract-lens` to `futomani` (`9438b08`),
   after the `futomani` (太占) bone-crack divination used to plan the
   opening of the Heavenly Rock Cave. The name fits the tool: diagnose

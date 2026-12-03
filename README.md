@@ -306,6 +306,7 @@ name every value.
 | Boolean body: literals, parameters, `!`, `&&`, `\|\|`, comparisons, equality, remainder predicates, `if` / `else`, `match` | ✓ | |
 | Valued body: a literal, a parameter, arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`), an `if` chain, or `match` | ✓ | |
 | Sequential plain `let` bindings before the tail expression (or a final `return`) | ✓ | Read by substitution, up to 256 nodes. `let mut`, destructuring, reassignment, loops, and calls are ✗ |
+| Pure scalar method calls on an integer parameter: `abs`, `min`, `max`, `clamp`, `signum`, `pow` (literal exponent ≤ 4), `is_multiple_of`, `is_positive`, `is_negative`, and `Option` / `Result` tag tests (`is_some`, `is_none`, `is_ok`, `is_err`) | Limited | Lowered onto the shapes above, so they work as a whole body, in comparisons, and in equality. Arguments are literals; a method on two parameters, or any other method call, is ✗ |
 | `assert_eq!` / `assert_ne!` with the call on either side, `assert!` around a call | ✓ | Trailing message arguments allowed; a negative case excludes its value instead of requiring it |
 | Test `let` bindings and `for` loops over literal tables | ✓ | Evaluated statically and read as cases |
 | Single-assertion helper functions, `use ... as ...` aliases | ✓ | A helper is inlined once at its call sites |

@@ -1,5 +1,7 @@
 # futomani
 
+<img src="assets/futomani-icon.svg" width="96" alt="futomani icon: a tortoiseshell plate cracked into cells">
+
 futomani diagnoses tests for a small Rust function from the cell
 decomposition its implementation already draws. Parameters may be `bool`,
 `Option<bool>`, `Option` of an integer, `Option<Option<integer>>`, a

@@ -38,7 +38,7 @@ use serde::Serialize;
 
 use crate::analyzer::SufficiencyEvidence;
 use crate::contract::{TestCase, is_false};
-use crate::ir::{ArgShape, Body, RecordForm, SeqForm, Signature, Ty, Value};
+use crate::ir::{ArgShape, Body, FloatPoint, RecordForm, SeqForm, Signature, Ty, Value};
 use crate::semantics::{assignments, eval};
 
 /// Default per-point timeout for execution, in milliseconds.
@@ -297,6 +297,7 @@ fn row_enumerated(ty: &Ty) -> bool {
         | Ty::Str
         | Ty::String
         | Ty::Char
+        | Ty::Float { .. }
         | Ty::Slice { .. }
         | Ty::Record { .. } => false,
         Ty::Bool | Ty::Int { .. } | Ty::Enum { .. } | Ty::Unit => true,
@@ -806,7 +807,8 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             .any(|variant| text == format!("{name}::{variant}"))
             .then(|| Value::Variant(text.to_owned())),
         Ty::Char => parse_char_output(text),
-        Ty::String => parse_string_output(text),
+        Ty::String | Ty::Str => parse_string_output(text),
+        Ty::Float { width } => FloatPoint::parse_finite(text, *width).map(Value::Float),
         Ty::Record {
             name,
             fields,
@@ -817,10 +819,9 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
             form: RecordForm::Tuple,
             ..
         } => parse_tuple_output(text, fields),
-        // These are parameter types, or returns the harness does not
-        // print. A slice, `Result`, or unit return is rejected before
-        // a harness is built. `&str` is not a return type.
-        Ty::Str | Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
+        // A slice, `Result`, or unit return is rejected before a
+        // harness is built.
+        Ty::Slice { .. } | Ty::Result { .. } | Ty::Unit => None,
     }
 }
 
@@ -1211,7 +1212,9 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
                 .join(", ");
             format!("match {call} {{ {arms} }}")
         }
-        Ty::Str | Ty::Char | Ty::String => format!("format!(\"{{:?}}\", {call})"),
+        Ty::Str | Ty::Char | Ty::String | Ty::Float { .. } => {
+            format!("format!(\"{{:?}}\", {call})")
+        }
         Ty::Slice { .. } => {
             return Err("slice return types have no harness output form".to_owned());
         }
@@ -1396,6 +1399,21 @@ fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
         }
         (Value::Unit, Ty::Unit) => Ok("()".to_owned()),
         (Value::Str(text), Ty::String) => Ok(format!("String::from({text:?})")),
+        (Value::Float(point), Ty::Float { width }) if point.width() == *width => {
+            let literal = point.literal();
+            if FloatPoint::parse_finite(&literal, *width) != Some(*point) {
+                return Err(format!(
+                    "value {literal} cannot be written as a {} literal",
+                    width.name()
+                ));
+            }
+            Ok(literal)
+        }
+        (Value::Float(point), Ty::Float { width }) => Err(format!(
+            "float value {} does not match {}",
+            point.width().name(),
+            width.name()
+        )),
         _ => Ok(value.render()),
     }
 }
@@ -1498,7 +1516,13 @@ fn enum_in_signature(signature: &Signature) -> Option<String> {
             Ty::Option(inner) | Ty::Slice { elem: inner, .. } => enum_name(inner),
             Ty::Result { ok, err } => enum_name(ok).or_else(|| enum_name(err)),
             Ty::Record { fields, .. } => fields.iter().find_map(|(_, ty)| enum_name(ty)),
-            Ty::Bool | Ty::Int { .. } | Ty::Str | Ty::String | Ty::Char | Ty::Unit => None,
+            Ty::Bool
+            | Ty::Int { .. }
+            | Ty::Str
+            | Ty::String
+            | Ty::Char
+            | Ty::Float { .. }
+            | Ty::Unit => None,
         }
     }
     signature

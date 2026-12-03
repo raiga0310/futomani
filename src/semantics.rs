@@ -119,6 +119,7 @@ fn integer_or_char(value: &Value) -> Option<i128> {
         | Value::Slice(_)
         | Value::Fin(_)
         | Value::NestInt(_)
+        | Value::Float(_)
         | Value::Record { .. } => None,
     }
 }

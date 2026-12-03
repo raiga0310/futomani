@@ -9,7 +9,8 @@ use serde::Serialize;
 /// is built. Parameters may be `bool`, `Option<bool>`, `Option` of an
 /// integer, `Result<T, E>` whose payloads are `bool`, an integer,
 /// `Option<bool>`, a same-file enum, or `()`, an enum declared in the
-/// same file, an integer type, `&str`, `String`, or `char`. A
+/// same file, an integer type, `&str`, `String`, `char`, `f32`, or
+/// `f64`. A
 /// named-field struct, a tuple, and a fixed-length array are expanded
 /// into those types, one per field path, before the signature exists.
 /// `Ty` has no array variant and no tuple variant for a parameter.
@@ -24,9 +25,13 @@ use serde::Serialize;
 /// `Option<Option<integer>>` is two dependent sums. A finite `Option`
 /// other than `Option<bool>`, at most three layers of `bool`, `()`,
 /// a same-file enum, or `Option` of those, is one discrete axis.
-/// `char` is lowered onto the integer axis by code point. The return
+/// `char` is lowered onto the integer axis by code point. `f32` and
+/// `f64` are an equality lattice: the finite float literals the body
+/// compares with `==` or `!=`, plus one "other" region. `-0.0` and
+/// `0.0` are one point. NaN and infinities are not points. The return
 /// type may be `bool`, `Option<bool>`, a declared enum, an integer
-/// type, `char`, `String`, a same-file named-field struct whose
+/// type, `char`, `String`, `&str` (including `&'static str`), `f32`,
+/// `f64`, a same-file named-field struct whose
 /// fields are those value types ([`Ty::Record`]), or a tuple of two
 /// to four scalars (an integer, `bool`, `char`, or `&str`) carried
 /// by that same record. A record is not an input axis.
@@ -95,6 +100,17 @@ pub enum Ty {
     /// lattice: a string literal, a conversion of one, or the
     /// argument itself.
     String,
+    /// A floating-point type, `f32` or `f64`.
+    ///
+    /// Equality with a finite float literal is the only supported
+    /// predicate, on the same shape of lattice as [`Ty::Str`]: one
+    /// cell per literal, plus one region for every other value.
+    /// The domain is not enumerated. `-0.0` is stored as `0.0`.
+    /// NaN and infinities are not values of this type.
+    Float {
+        /// `f32` or `f64`.
+        width: FloatWidth,
+    },
     /// A same-file named-field struct, or a tuple of scalars, used as
     /// a return type.
     ///
@@ -140,6 +156,194 @@ pub enum SeqForm {
     Vec,
     /// A shared reference to an owned vector, `&Vec<T>`.
     RefVec,
+}
+
+/// Width of a [`Ty::Float`] parameter or return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FloatWidth {
+    /// The 32-bit type `f32`.
+    F32,
+    /// The 64-bit type `f64`.
+    F64,
+}
+
+impl FloatWidth {
+    /// The Rust type name, `f32` or `f64`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    /// The width named by `name`, when it is `f32` or `f64`.
+    #[must_use]
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "f32" => Some(Self::F32),
+            "f64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+}
+
+/// One finite floating-point point, identified by its canonical bits.
+///
+/// `-0.0` and `0.0` are the same point: the sign of zero is cleared
+/// before the bits are stored. NaN and infinities cannot be
+/// constructed. Equality is Rust's `==` on the finite value, which
+/// for these points is equality of the stored bits. [`Ord`] is that
+/// bit order, not numeric order; cells are not sorted by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FloatPoint {
+    width: FloatWidth,
+    bits: u64,
+}
+
+impl FloatPoint {
+    /// A finite `f32`, or `None` when `value` is NaN or infinite.
+    ///
+    /// Negative zero is stored as positive zero.
+    #[must_use]
+    pub fn try_from_f32(value: f32) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let bits = if value.to_bits() == (-0.0f32).to_bits() {
+            0
+        } else {
+            u64::from(value.to_bits())
+        };
+        Some(Self {
+            width: FloatWidth::F32,
+            bits,
+        })
+    }
+
+    /// A finite `f64`, or `None` when `value` is NaN or infinite.
+    ///
+    /// Negative zero is stored as positive zero.
+    #[must_use]
+    pub fn try_from_f64(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let bits = if value.to_bits() == (-0.0f64).to_bits() {
+            0
+        } else {
+            value.to_bits()
+        };
+        Some(Self {
+            width: FloatWidth::F64,
+            bits,
+        })
+    }
+
+    /// Positive zero of `width`.
+    #[must_use]
+    pub(crate) fn zero(width: FloatWidth) -> Self {
+        Self { width, bits: 0 }
+    }
+
+    /// `f32` or `f64`.
+    #[must_use]
+    pub fn width(self) -> FloatWidth {
+        self.width
+    }
+
+    /// Canonical Rust literal of this point (`1.0`, never `1` or `-0.0`).
+    ///
+    /// The text is the value's `Debug`, which round-trips through
+    /// the same width. An `f32` point and an `f64` point can share
+    /// this text and still be different points.
+    #[must_use]
+    pub fn literal(self) -> String {
+        match self.width {
+            FloatWidth::F32 => {
+                let bits = u32::try_from(self.bits).unwrap_or(0);
+                format!("{:?}", f32::from_bits(bits))
+            }
+            FloatWidth::F64 => format!("{:?}", f64::from_bits(self.bits)),
+        }
+    }
+
+    /// This point with its sign flipped. Zero stays positive zero.
+    #[must_use]
+    pub(crate) fn negated(self) -> Option<Self> {
+        match self.width {
+            FloatWidth::F32 => {
+                let Ok(bits) = u32::try_from(self.bits) else {
+                    return None;
+                };
+                Self::try_from_f32(-f32::from_bits(bits))
+            }
+            FloatWidth::F64 => Self::try_from_f64(-f64::from_bits(self.bits)),
+        }
+    }
+
+    /// Parses harness or `Debug` text at `width`.
+    ///
+    /// `inf` and `NaN` are `None`. A source integer token is not
+    /// accepted here; callers that read Rust syntax must require a
+    /// float literal before calling this.
+    #[must_use]
+    pub(crate) fn parse_finite(text: &str, width: FloatWidth) -> Option<Self> {
+        match width {
+            FloatWidth::F32 => text.parse::<f32>().ok().and_then(Self::try_from_f32),
+            FloatWidth::F64 => text.parse::<f64>().ok().and_then(Self::try_from_f64),
+        }
+    }
+
+    /// The "other" representative: `1.0`, then `2.0`, and so on, at
+    /// `width`, skipping points already named.
+    ///
+    /// The search stays inside the integers that width can spell
+    /// exactly. If every one of those is taken, a few non-integers
+    /// are tried, then positive zero.
+    #[must_use]
+    pub(crate) fn other_than(width: FloatWidth, taken: &[Self]) -> Self {
+        /// Largest integer every `f32` value of `n.0` spells exactly.
+        const F32_EXACT_MAX: u32 = 16_777_216;
+        let mut n = 1u32;
+        loop {
+            if let Some(point) = Self::from_exact_u32(width, n)
+                && !taken.contains(&point)
+            {
+                return point;
+            }
+            if n == u32::MAX {
+                break;
+            }
+            n = n.saturating_add(1);
+            if matches!(width, FloatWidth::F32) && n > F32_EXACT_MAX {
+                break;
+            }
+        }
+        for token in ["0.5", "-1.0", "0.25"] {
+            if let Some(point) = Self::parse_finite(token, width)
+                && !taken.contains(&point)
+            {
+                return point;
+            }
+        }
+        Self::zero(width)
+    }
+
+    /// `n.0` when that integer is exact at `width`.
+    fn from_exact_u32(width: FloatWidth, n: u32) -> Option<Self> {
+        match width {
+            FloatWidth::F64 => Self::try_from_f64(f64::from(n)),
+            FloatWidth::F32 => {
+                if let Ok(narrow) = u16::try_from(n) {
+                    return Self::try_from_f32(f32::from(narrow));
+                }
+                let token = format!("{n}.0");
+                let point = Self::parse_finite(&token, FloatWidth::F32)?;
+                (point.literal() == token).then_some(point)
+            }
+        }
+    }
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
@@ -536,6 +740,7 @@ impl Ty {
             | (Ty::String, Ty::String)
             | (Ty::Char, Ty::Char)
             | (Ty::Unit, Ty::Unit) => true,
+            (Ty::Float { width: left }, Ty::Float { width: right }) => left == right,
             (Ty::Option(left), Ty::Option(right)) => left.same_type(right),
             (
                 Ty::Slice {
@@ -657,6 +862,21 @@ impl Ty {
         matches!(self, Self::Str | Self::String)
     }
 
+    /// Whether this type is `f32` or `f64`.
+    #[must_use]
+    pub(crate) fn is_float(&self) -> bool {
+        matches!(self, Self::Float { .. })
+    }
+
+    /// The float width when this type is `f32` or `f64`.
+    #[must_use]
+    pub(crate) fn float_width(&self) -> Option<FloatWidth> {
+        match self {
+            Self::Float { width } => Some(*width),
+            _ => None,
+        }
+    }
+
     /// Whether this type is a struct or tuple returned as one record.
     #[must_use]
     pub(crate) fn is_record(&self) -> bool {
@@ -689,6 +909,7 @@ impl Ty {
             Self::Str => "&str".to_owned(),
             Self::String => "String".to_owned(),
             Self::Char => "char".to_owned(),
+            Self::Float { width } => width.name().to_owned(),
             Self::Slice { elem, form } => match form {
                 SeqForm::Slice => format!("&[{}]", elem.rust_source()),
                 SeqForm::Vec => format!("Vec<{}>", elem.rust_source()),
@@ -719,6 +940,7 @@ impl Ty {
             Self::Str
             | Self::String
             | Self::Char
+            | Self::Float { .. }
             | Self::Slice { .. }
             | Self::Option(_)
             | Self::Result { .. }
@@ -763,6 +985,7 @@ impl Ty {
             Self::Str
             | Self::String
             | Self::Char
+            | Self::Float { .. }
             | Self::Slice { .. }
             | Self::Result { .. }
             | Self::Record { .. } => Vec::new(),
@@ -784,6 +1007,7 @@ impl Ty {
             | Self::Str
             | Self::String
             | Self::Char
+            | Self::Float { .. }
             | Self::Slice { .. }
             | Self::Option(_)
             | Self::Result { .. }
@@ -805,6 +1029,7 @@ impl Ty {
             Self::Str
             | Self::String
             | Self::Char
+            | Self::Float { .. }
             | Self::Slice { .. }
             | Self::Result { .. }
             | Self::Record { .. } => Vec::new(),
@@ -824,6 +1049,7 @@ impl Ty {
             | (Self::Str | Self::String, Value::Str(_))
             | (Self::Char, Value::Char(_))
             | (Self::Unit, Value::Unit) => true,
+            (Self::Float { width }, Value::Float(point)) => point.width() == *width,
             (Self::Option(inner), Value::Option(_)) => inner.is_bool(),
             (Self::Option(inner), Value::Fin(None)) => {
                 self.is_flat_option() && inner.is_flat_payload()
@@ -908,7 +1134,12 @@ impl Ty {
             || self.is_flat_option()
             || matches!(
                 self,
-                Self::Enum { .. } | Self::Int { .. } | Self::Str | Self::String | Self::Char
+                Self::Enum { .. }
+                    | Self::Int { .. }
+                    | Self::Str
+                    | Self::String
+                    | Self::Char
+                    | Self::Float { .. }
             )
     }
 
@@ -924,6 +1155,7 @@ impl Ty {
             | Self::Str
             | Self::String
             | Self::Char
+            | Self::Float { .. }
             | Self::Slice { .. }
             | Self::Result { .. }
             | Self::Record { .. } => None,
@@ -1108,6 +1340,11 @@ pub enum Value {
     Unit,
     /// A `char` argument, rendered as a character literal.
     Char(char),
+    /// A finite `f32` or `f64` argument.
+    ///
+    /// Rendered and serialized as the canonical literal, never as a
+    /// JSON number. `-0.0` is not a distinct value.
+    Float(FloatPoint),
     /// A finite `Option` other than `Option<bool>`: `None`, or
     /// `Some` of a payload this value can already hold.
     Fin(Option<Box<Value>>),
@@ -1142,6 +1379,7 @@ impl Value {
             Self::Variant(path) => path.clone(),
             Self::Int(value) => value.to_string(),
             Self::Char(value) => format!("{value:?}"),
+            Self::Float(point) => point.literal(),
             Self::Str(value) => format!("{value:?}"),
             Self::Slice(elements) => render_sequence(elements, SeqForm::Slice),
             Self::Ok(value) => format!("Ok({})", value.render()),
@@ -1227,6 +1465,9 @@ impl Serialize for Value {
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::Int(value) => serialize_int(value, serializer),
             Self::Str(value) => serializer.serialize_str(value),
+            // A float is the canonical literal, not a JSON number,
+            // so `1.0` is not reserialized as `1`.
+            Self::Float(point) => serializer.serialize_str(&point.literal()),
             Self::Option(_)
             | Self::Variant(_)
             | Self::Slice(_)

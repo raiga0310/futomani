@@ -3,7 +3,8 @@
 //! Each plain parameter is an axis. Integer order and remainder
 //! predicates split that axis; finite parameters contribute one cell
 //! per value; `&str` contributes one cell per equality literal plus
-//! an "other" cell. A shared slice contributes one axis per
+//! an "other" cell. `f32` and `f64` do the same with finite float
+//! literals. A shared slice contributes one axis per
 //! projection the body reads (length, sortedness, containment, or a
 //! quantifier). `Vec<T>` and `&Vec<T>` use those same axes; only a
 //! suggested call is spelled `vec!` or `&vec!`. A key absorbed into
@@ -18,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::contract::{DiagnosticStatus, TestCase};
 use crate::depend::{self, IndexPlan};
 use crate::ir::{
-    Arith, Body, CmpOp, ElementPred, Expr, PayloadSide, QuantKind, RecordForm, RemKind, Signature,
-    TagKind, Ty, Value, ValueExpr, arith_is_constant, render_arith, render_element_pred,
+    Arith, Body, CmpOp, ElementPred, Expr, FloatPoint, PayloadSide, QuantKind, RecordForm, RemKind,
+    Signature, TagKind, Ty, Value, ValueExpr, arith_is_constant, render_arith, render_element_pred,
     render_sequence,
 };
 use crate::semantics::eval;
@@ -392,6 +393,10 @@ enum AxisKind {
     StringOther {
         excluded: Vec<String>,
     },
+    /// Every finite float of this parameter except the named points.
+    FloatOther {
+        excluded: Vec<FloatPoint>,
+    },
     Integer {
         interval: Interval,
         order_index: usize,
@@ -493,6 +498,7 @@ struct Collected {
     flips: Vec<(usize, i128)>,
     rems: Vec<(usize, RemAtom)>,
     strings: BTreeMap<usize, Vec<String>>,
+    floats: BTreeMap<usize, Vec<FloatPoint>>,
     lengths: Vec<(usize, i128)>,
     sorted: BTreeSet<usize>,
     contains: BTreeMap<usize, Vec<Value>>,
@@ -515,6 +521,7 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         flips: Vec::new(),
         rems: Vec::new(),
         strings: BTreeMap::new(),
+        floats: BTreeMap::new(),
         lengths: Vec::new(),
         sorted: BTreeSet::new(),
         contains: BTreeMap::new(),
@@ -584,6 +591,9 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
                 .entry(*index)
                 .or_default()
                 .push(literal.clone());
+        }
+        Expr::Is(index, Value::Float(point)) => {
+            collected.floats.entry(*index).or_default().push(*point);
         }
         Expr::Cmp(index, op, value) => {
             for flip in cmp_flips(*op, *value) {
@@ -769,6 +779,12 @@ fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Resul
             name,
             collected.strings.get(&index).cloned().unwrap_or_default(),
         )),
+        Ty::Float { width } => Ok(float_axis(
+            index,
+            name,
+            *width,
+            collected.floats.get(&index).cloned().unwrap_or_default(),
+        )),
         Ty::Char => build_char_axis(index, name, collected),
         Ty::Int { .. } => build_int_axis(index, name, ty, collected),
         Ty::Slice { .. } => Err(Limit::Extraction(
@@ -932,6 +948,63 @@ fn string_axis(index: usize, name: &str, mut literals: Vec<String>) -> Axis {
         span: None,
         guard: None,
     }
+}
+
+fn float_axis(
+    index: usize,
+    name: &str,
+    width: crate::ir::FloatWidth,
+    mut points: Vec<FloatPoint>,
+) -> Axis {
+    let mut seen = BTreeSet::new();
+    points.retain(|point| seen.insert(*point));
+    if points.is_empty() {
+        return Axis {
+            name: name.to_owned(),
+            source: AxisSource::Param(index),
+            cells: vec![AxisCell {
+                label: format!("{name} (any)"),
+                representative: Value::Float(FloatPoint::other_than(width, &[])),
+                kind: AxisKind::FloatOther {
+                    excluded: Vec::new(),
+                },
+            }],
+            rem_atoms: Vec::new(),
+            span: None,
+            guard: None,
+        };
+    }
+    let mut cells: Vec<AxisCell> = points
+        .iter()
+        .map(|point| AxisCell {
+            label: format!("{name} == {}", point.literal()),
+            representative: Value::Float(*point),
+            kind: AxisKind::Discrete,
+        })
+        .collect();
+    let representative = FloatPoint::other_than(width, &points);
+    cells.push(AxisCell {
+        label: float_other_label(name, &points),
+        representative: Value::Float(representative),
+        kind: AxisKind::FloatOther { excluded: points },
+    });
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: None,
+    }
+}
+
+fn float_other_label(name: &str, points: &[FloatPoint]) -> String {
+    let listed = points
+        .iter()
+        .map(|point| point.literal())
+        .collect::<Vec<_>>()
+        .join(" nor ");
+    format!("{name} is neither {listed}")
 }
 
 fn other_representative(literals: &[String]) -> String {
@@ -1964,6 +2037,7 @@ fn default_payload(ty: &Ty) -> Value {
         }
         Ty::Str | Ty::String => Value::Str(String::new()),
         Ty::Char => Value::Char('\0'),
+        Ty::Float { width } => Value::Float(FloatPoint::zero(*width)),
         Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } | Ty::Record { .. } => Value::Unit,
     }
 }
@@ -2430,6 +2504,7 @@ fn relation_key_value(ty: &Ty, hit: bool) -> Option<Value> {
         | Ty::Str
         | Ty::String
         | Ty::Char
+        | Ty::Float { .. }
         | Ty::Slice { .. }
         | Ty::Result { .. }
         | Ty::Unit
@@ -2490,6 +2565,7 @@ fn zero_fill(elem: &Ty) -> Value {
         | Ty::Str
         | Ty::String
         | Ty::Char
+        | Ty::Float { .. }
         | Ty::Slice { .. }
         | Ty::Result { .. }
         | Ty::Unit
@@ -2867,6 +2943,7 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
             | Value::Char(_)
             | Value::Fin(_)
             | Value::NestInt(_)
+            | Value::Float(_)
             | Value::Record { .. } => None,
         },
         AxisSource::Index { param, index } => {
@@ -2939,6 +3016,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Slice(_)
             | Value::Fin(_)
             | Value::NestInt(_)
+            | Value::Float(_)
             | Value::Record { .. } => None,
         },
         AxisSource::Payload { param, side } => {
@@ -2966,6 +3044,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
                 | Value::Slice(_)
                 | Value::Fin(_)
                 | Value::NestInt(_)
+                | Value::Float(_)
                 | Value::Record { .. } => None,
             }
         }
@@ -2983,6 +3062,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Char(_)
             | Value::Fin(_)
             | Value::NestInt(_)
+            | Value::Float(_)
             | Value::Record { .. } => None,
         },
         AxisSource::Inner { .. }
@@ -2998,6 +3078,10 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
         AxisKind::Discrete => cell.representative == *value,
         AxisKind::StringOther { excluded } => match value {
             Value::Str(text) => excluded.iter().all(|literal| literal != text),
+            _ => false,
+        },
+        AxisKind::FloatOther { excluded } => match value {
+            Value::Float(point) => !excluded.contains(point),
             _ => false,
         },
         AxisKind::Integer {
@@ -3019,6 +3103,7 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
                 | Value::Slice(_)
                 | Value::Fin(_)
                 | Value::NestInt(_)
+                | Value::Float(_)
                 | Value::Record { .. } => return false,
             };
             let Some(span) = axis.span else {
@@ -3405,6 +3490,7 @@ fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
                 AxisKind::Integer { order_index, .. } => Some(*order_index),
                 AxisKind::Discrete
                 | AxisKind::StringOther { .. }
+                | AxisKind::FloatOther { .. }
                 | AxisKind::Tag { .. }
                 | AxisKind::Any => None,
             })

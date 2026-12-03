@@ -15,9 +15,9 @@ use syn::{
 
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
-    ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, Function, IntDomain, PayloadSide,
-    Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, TagKind, Ty, Value, ValueExpr,
-    integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
+    ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, FloatPoint, FloatWidth, Function,
+    IntDomain, PayloadSide, Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, TagKind,
+    Ty, Value, ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
 };
 use crate::semantics::eval;
 
@@ -3281,6 +3281,11 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
         if matches!(peel_type(&reference.elem), Type::Slice(_)) {
             return Err(unsupported("slice return types are unsupported"));
         }
+        // `&str` and `&'static str` are the string lattice. Other
+        // references stay rejected with the message tests match.
+        if is_str_ref(ty) {
+            return Ok(Ty::Str);
+        }
         return Err(unsupported("reference return types are unsupported"));
     }
     if let Some(decl) = instantiate_struct_type(ty, structs)? {
@@ -3288,6 +3293,9 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
     }
     if is_string_type(ty) {
         return Ok(Ty::String);
+    }
+    if let Some(width) = float_type_width(ty) {
+        return Ok(Ty::Float { width });
     }
     parse_scalar_return(ty, enums)
 }
@@ -3450,9 +3458,29 @@ fn parse_scalar_return(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
     if name == "String" {
         return Err(unsupported("String return types are unsupported"));
     }
+    if FloatWidth::from_name(&name).is_some() {
+        return Err(unsupported(
+            "float fields and tuple elements are unsupported",
+        ));
+    }
     Err(unsupported(
         "expected a bool, Option<bool>, declared enum, integer, or char return type",
     ))
+}
+
+/// `f32` or `f64` written as a path with no arguments.
+fn float_type_width(ty: &Type) -> Option<FloatWidth> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.last()?;
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    FloatWidth::from_name(&segment.ident.to_string())
 }
 
 /// Maps a source type to its descriptor, for the types the allowlist
@@ -3536,6 +3564,9 @@ fn parse_type(
     }
     if name == "String" {
         return Ok(Ty::String);
+    }
+    if let Some(width) = FloatWidth::from_name(&name) {
+        return Ok(Ty::Float { width });
     }
     Err(unsupported(
         "expected an unannotated bool, Option<bool>, &str, declared enum, or integer parameter",
@@ -3642,6 +3673,9 @@ fn parse_option_type(
     if parsed.is_string() || matches!(parsed, Ty::Str) {
         return Err(unsupported("Option<String> is unsupported"));
     }
+    if parsed.is_float() {
+        return Err(unsupported("Option of a float is unsupported"));
+    }
     if parsed.is_flat_payload() {
         let wrapped = Ty::Option(Box::new(parsed));
         if wrapped.option_depth() > crate::ir::MAX_OPTION_DEPTH {
@@ -3739,6 +3773,16 @@ fn parse_condition(
                 allow_ordering,
             )?)))
         }
+        RustExpr::Unary(unary)
+            if unary.attrs.is_empty() && float_param(&unary.expr, signature).is_some() =>
+        {
+            Err(unsupported(FLOAT_PURITY))
+        }
+        RustExpr::Cast(cast)
+            if cast.attrs.is_empty() && float_param(&cast.expr, signature).is_some() =>
+        {
+            Err(unsupported(FLOAT_PURITY))
+        }
         RustExpr::Binary(binary) if binary.attrs.is_empty() => match binary.op {
             BinOp::And(_) => Ok(Expr::And(
                 Box::new(parse_condition(&binary.left, signature, allow_ordering)?),
@@ -3761,6 +3805,11 @@ fn parse_condition(
             }
             BinOp::Le(_) if allow_ordering => {
                 parse_order_or_len(&binary.left, &binary.right, signature, CmpOp::Le)
+            }
+            _ if float_param(&binary.left, signature).is_some()
+                || float_param(&binary.right, signature).is_some() =>
+            {
+                Err(unsupported(FLOAT_PURITY))
             }
             _ => Err(unsupported("only && and || are supported binary operators")),
         },
@@ -4176,6 +4225,9 @@ fn param_var(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendErr
             "parameter `{name}` is a slice and is not a Boolean value"
         )));
     }
+    if signature.param_types().get(index).is_some_and(Ty::is_float) {
+        return Err(unsupported(FLOAT_PURITY));
+    }
     Ok(Expr::Var(index))
 }
 
@@ -4351,6 +4403,12 @@ fn param_lit(
             };
             Value::Char(value.value())
         }
+        Ty::Float { .. } => {
+            let Some(value) = literal_value(&RustExpr::Lit(lit.clone()), ty, true) else {
+                return Err(unsupported("expected a finite float literal pattern"));
+            };
+            value
+        }
         Ty::Slice { .. } => {
             return Err(unsupported("slice parameters are not matched as literals"));
         }
@@ -4400,6 +4458,14 @@ fn path_pattern(
     };
     if let Some(value) = enum_from_path(&path.path, ty) {
         return Ok(ArmTest::When(Expr::Is(*index, value)));
+    }
+    if ty.is_float() {
+        let reason = match float_path_kind(&path.path) {
+            Some(FloatPathKind::Nan) => FLOAT_NAN,
+            Some(FloatPathKind::Infinity) => FLOAT_NON_FINITE,
+            None => FLOAT_PURITY,
+        };
+        return Err(unsupported(reason));
     }
     if path_is_none(&path.path) {
         if ty.is_option_bool() {
@@ -4459,6 +4525,9 @@ fn range_pattern(
     let Some(ty) = ctx.signature.param_types().get(*index) else {
         return Err(pattern_error());
     };
+    if ty.is_float() {
+        return Err(unsupported(FLOAT_PURITY));
+    }
     if !ty.is_int() {
         return Err(unsupported(
             "range patterns are supported on integer parameters only",
@@ -6021,6 +6090,9 @@ fn parse_point_predicate(
             continue;
         }
         let Some(value) = literal_value(literal, ty, true) else {
+            if ty.is_float() {
+                return Err(unsupported(float_observation_reason(literal, ty)));
+            }
             if ty.is_string() {
                 return Err(unsupported(STRING_PURITY));
             }
@@ -6032,6 +6104,9 @@ fn parse_point_predicate(
         } else {
             predicate
         });
+    }
+    if mentions_float_param(left, signature) || mentions_float_param(right, signature) {
+        return Err(unsupported(FLOAT_PURITY));
     }
     Err(unsupported("only && and || are supported binary operators"))
 }
@@ -6057,6 +6132,7 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
             .map(Value::Char)
             .ok_or_else(|| unsupported("expected a char literal as the expected value")),
         Ty::String => string_expected(expr),
+        Ty::Float { width } => float_expected(expr, *width),
         Ty::Record { name, fields, form } => match form {
             RecordForm::Struct => record_expected(expr, name, fields),
             RecordForm::Tuple => tuple_expected(expr, fields),
@@ -6155,6 +6231,9 @@ fn parse_ordering_predicate(
         let Some(ty) = signature.param_types().get(index) else {
             continue;
         };
+        if ty.is_float() {
+            return Err(unsupported(FLOAT_PURITY));
+        }
         if ty.is_char() {
             let Some(ch) = char_literal(literal) else {
                 continue;
@@ -6165,6 +6244,9 @@ fn parse_ordering_predicate(
             continue;
         };
         return Ok(Expr::Cmp(index, op, value));
+    }
+    if mentions_float_param(left, signature) || mentions_float_param(right, signature) {
+        return Err(unsupported(FLOAT_PURITY));
     }
     Err(unsupported(
         "expected an integer parameter compared against an integer literal",
@@ -6187,6 +6269,10 @@ fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value>
             .map(Value::Int),
         Ty::Str | Ty::String => string_literal(expr).map(Value::Str),
         Ty::Char => char_literal(expr).map(Value::Char),
+        Ty::Float { width } => match float_token_status(expr, *width) {
+            FloatToken::Point(point) => Some(Value::Float(point)),
+            FloatToken::NonFinite | FloatToken::Absent => None,
+        },
         Ty::Option(_) if ty.is_flat_option() => flat_option_literal(expr, ty),
         Ty::Option(_) if ty.is_nested_option_int() => nest_int_literal(expr, ty),
         Ty::Slice { .. } | Ty::Option(_) | Ty::Result { .. } | Ty::Unit | Ty::Record { .. } => None,
@@ -7419,7 +7505,14 @@ impl<'a> TestReader<'a> {
                 expected,
                 negative,
             }),
-            Err(_) => self.skip(SkippedReason::NonLiteralArguments, Some(test.to_owned())),
+            Err(error) => {
+                let reason = if not_a_float_point(&error) {
+                    SkippedReason::NotAFloatPoint
+                } else {
+                    SkippedReason::NonLiteralArguments
+                };
+                self.skip(reason, Some(test.to_owned()));
+            }
         }
     }
 
@@ -7438,9 +7531,7 @@ impl<'a> TestReader<'a> {
                 .args
                 .iter()
                 .zip(self.target.param_types())
-                .map(|(argument, ty)| {
-                    input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)
-                })
+                .map(|(argument, ty)| read_argument(argument, ty))
                 .collect();
         }
         if call.args.len() != self.target.arg_shapes.len() {
@@ -8191,7 +8282,7 @@ fn read_shaped<'a>(
             let (ty, rest) = types
                 .split_first()
                 .ok_or(SkippedReason::NonLiteralArguments)?;
-            let value = input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)?;
+            let value = read_argument(argument, ty)?;
             Ok((vec![value], rest))
         }
         ArgShape::Struct { name, fields } => read_struct_literal(argument, name, fields, types),
@@ -8345,6 +8436,10 @@ fn input_value(argument: &RustExpr, ty: &Ty) -> Option<Value> {
         Ty::Str => string_literal(argument).map(Value::Str),
         Ty::String => owned_string_literal(argument),
         Ty::Char => char_literal(argument).map(Value::Char),
+        Ty::Float { width } => match float_token_status(argument, *width) {
+            FloatToken::Point(point) => Some(Value::Float(point)),
+            FloatToken::NonFinite | FloatToken::Absent => None,
+        },
         Ty::Option(_) if ty.is_nested_option_int() => nest_int_literal(argument, ty),
         Ty::Option(_) if ty.is_flat_option() => flat_option_literal(argument, ty),
         Ty::Result { ok, err } => result_literal(argument, ok, err),
@@ -8358,6 +8453,219 @@ const SLICE_REPEAT_CAP: usize = 100_000;
 
 /// String observations other than `==` / `!=` with a string literal.
 const STRING_PURITY: &str = "String is compared only with string literals; len, starts_with, chars, and other observations are outside that lowering";
+
+/// Float observations other than `==` / `!=` with a finite float literal.
+const FLOAT_PURITY: &str = "a float is compared only with finite float literals; ordering, arithmetic, casts, and other observations are outside that lowering";
+
+/// Equality against NaN. NaN is not a point, and the comparison does not split a cell.
+const FLOAT_NAN: &str = "NaN is not a float point";
+
+/// Equality against an infinity, or a literal that overflows to one.
+const FLOAT_NON_FINITE: &str = "infinity is not a float point";
+
+/// What a float-shaped expression contributed to a point predicate.
+enum FloatToken {
+    /// A finite point at the parameter's width.
+    Point(FloatPoint),
+    /// A float literal or infinity path that is not a point.
+    NonFinite,
+    /// Not a float literal of this width.
+    Absent,
+}
+
+/// `f32::NAN` / `f64::NAN`, optionally under `std` or `core`.
+enum FloatPathKind {
+    Nan,
+    Infinity,
+}
+
+/// Reads one call argument. A recognized non-finite float is its own
+/// skip reason; anything else the literal reader declines is a
+/// non-literal argument.
+fn read_argument(argument: &RustExpr, ty: &Ty) -> Result<Value, SkippedReason> {
+    if ty.is_float() && float_argument_is_non_finite(argument, ty) {
+        return Err(SkippedReason::NotAFloatPoint);
+    }
+    input_value(argument, ty).ok_or(SkippedReason::NonLiteralArguments)
+}
+
+/// Whether an expected-value error names NaN or infinity.
+fn not_a_float_point(error: &FrontendError) -> bool {
+    match error {
+        FrontendError::Unsupported(reason) => reason.contains("not a float point"),
+        FrontendError::Parse(_) => false,
+    }
+}
+
+/// A test argument that is NaN, an infinity path, or a non-finite literal.
+fn float_argument_is_non_finite(expr: &RustExpr, ty: &Ty) -> bool {
+    if float_path_kind_expr(expr).is_some() {
+        return true;
+    }
+    let Some(width) = ty.float_width() else {
+        return false;
+    };
+    matches!(float_token_status(expr, width), FloatToken::NonFinite)
+}
+
+/// Why `expr` is not a finite float point of `ty`.
+fn float_observation_reason(expr: &RustExpr, ty: &Ty) -> &'static str {
+    match float_path_kind_expr(expr) {
+        Some(FloatPathKind::Nan) => return FLOAT_NAN,
+        Some(FloatPathKind::Infinity) => return FLOAT_NON_FINITE,
+        None => {}
+    }
+    let Some(width) = ty.float_width() else {
+        return FLOAT_PURITY;
+    };
+    match float_token_status(expr, width) {
+        FloatToken::NonFinite => FLOAT_NON_FINITE,
+        FloatToken::Point(_) | FloatToken::Absent => FLOAT_PURITY,
+    }
+}
+
+/// A finite float literal of `width`, including a leading minus.
+///
+/// An integer token is [`FloatToken::Absent`]: `0` is not `0.0`.
+/// A suffix must be empty or name `width`. Overflow to infinity is
+/// [`FloatToken::NonFinite`].
+fn float_token_status(expr: &RustExpr, width: FloatWidth) -> FloatToken {
+    match strip(expr) {
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
+            match float_token_status(&unary.expr, width) {
+                FloatToken::Point(point) => point
+                    .negated()
+                    .map_or(FloatToken::NonFinite, FloatToken::Point),
+                other => other,
+            }
+        }
+        RustExpr::Lit(lit) if lit.attrs.is_empty() => float_lit_status(&lit.lit, width),
+        _ => FloatToken::Absent,
+    }
+}
+
+fn float_lit_status(lit: &Lit, width: FloatWidth) -> FloatToken {
+    let Lit::Float(token) = lit else {
+        return FloatToken::Absent;
+    };
+    let suffix = token.suffix();
+    if !suffix.is_empty() && suffix != width.name() {
+        return FloatToken::Absent;
+    }
+    let parsed = match width {
+        FloatWidth::F32 => token
+            .base10_parse::<f32>()
+            .ok()
+            .and_then(FloatPoint::try_from_f32),
+        FloatWidth::F64 => token
+            .base10_parse::<f64>()
+            .ok()
+            .and_then(FloatPoint::try_from_f64),
+    };
+    match parsed {
+        Some(point) => FloatToken::Point(point),
+        None if token.base10_parse::<f64>().is_ok() => FloatToken::NonFinite,
+        None => FloatToken::Absent,
+    }
+}
+
+/// The expected value of an `f32` or `f64` return: one finite literal.
+fn float_expected(expr: &RustExpr, width: FloatWidth) -> Result<Value, FrontendError> {
+    if matches!(float_path_kind_expr(expr), Some(FloatPathKind::Nan)) {
+        return Err(unsupported(FLOAT_NAN));
+    }
+    if matches!(float_path_kind_expr(expr), Some(FloatPathKind::Infinity)) {
+        return Err(unsupported(FLOAT_NON_FINITE));
+    }
+    match float_token_status(expr, width) {
+        FloatToken::Point(point) => Ok(Value::Float(point)),
+        FloatToken::NonFinite => Err(unsupported(FLOAT_NON_FINITE)),
+        FloatToken::Absent => Err(unsupported(
+            "expected a finite float literal as the expected value",
+        )),
+    }
+}
+
+fn float_path_kind_expr(expr: &RustExpr) -> Option<FloatPathKind> {
+    let RustExpr::Path(path) = strip(expr) else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    float_path_kind(&path.path)
+}
+
+fn float_path_kind(path: &syn::Path) -> Option<FloatPathKind> {
+    if path
+        .segments
+        .iter()
+        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+    {
+        return None;
+    }
+    let names: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (type_name, assoc) = match names.as_slice() {
+        [type_name, assoc] | ["std" | "core", type_name, assoc] => (*type_name, *assoc),
+        _ => return None,
+    };
+    if type_name != "f32" && type_name != "f64" {
+        return None;
+    }
+    match assoc {
+        "NAN" => Some(FloatPathKind::Nan),
+        "INFINITY" | "NEG_INFINITY" => Some(FloatPathKind::Infinity),
+        _ => None,
+    }
+}
+
+/// Whether `expr` observes an `f32` or `f64` parameter, including
+/// through a cast, a method, or arithmetic wrapped around it.
+fn mentions_float_param(expr: &RustExpr, signature: &Signature) -> bool {
+    match strip(expr) {
+        RustExpr::Path(_) => float_param(expr, signature).is_some(),
+        RustExpr::Unary(unary) => mentions_float_param(&unary.expr, signature),
+        RustExpr::Cast(cast) => mentions_float_param(&cast.expr, signature),
+        RustExpr::Paren(paren) => mentions_float_param(&paren.expr, signature),
+        RustExpr::Group(group) => mentions_float_param(&group.expr, signature),
+        RustExpr::Binary(binary) => {
+            mentions_float_param(&binary.left, signature)
+                || mentions_float_param(&binary.right, signature)
+        }
+        RustExpr::MethodCall(call) => {
+            float_param(&call.receiver, signature).is_some()
+                || call
+                    .args
+                    .iter()
+                    .any(|arg| mentions_float_param(arg, signature))
+        }
+        RustExpr::Call(call) => call
+            .args
+            .iter()
+            .any(|arg| mentions_float_param(arg, signature)),
+        RustExpr::Reference(reference) => mentions_float_param(&reference.expr, signature),
+        _ => false,
+    }
+}
+
+/// Index of an `f32` or `f64` parameter named by `expr`.
+fn float_param(expr: &RustExpr, signature: &Signature) -> Option<usize> {
+    let name = axis_name(expr)?;
+    let index = signature
+        .params()
+        .iter()
+        .position(|param| same_name(param, &name))?;
+    signature
+        .param_types()
+        .get(index)
+        .is_some_and(Ty::is_float)
+        .then_some(index)
+}
 
 /// Detail shared by slice observations this tool does not decompose.
 const POSITION_LIMIT: &str =
@@ -8829,6 +9137,9 @@ fn parse_field_atom(field: &syn::ExprField, signature: &Signature) -> Result<Exp
     if string_param(&field.base, signature).is_some() {
         return Err(unsupported(STRING_PURITY));
     }
+    if float_param(&field.base, signature).is_some() {
+        return Err(unsupported(FLOAT_PURITY));
+    }
     if slice_root(&field.base, signature).is_some() {
         let member = match &field.member {
             syn::Member::Named(name) => name.to_string(),
@@ -8847,6 +9158,9 @@ fn parse_index_atom(index: &syn::ExprIndex, signature: &Signature) -> Result<Exp
     }
     if string_param(&index.expr, signature).is_some() {
         return Err(unsupported(STRING_PURITY));
+    }
+    if float_param(&index.expr, signature).is_some() {
+        return Err(unsupported(FLOAT_PURITY));
     }
     if slice_root(&index.expr, signature).is_some() {
         return Err(unsupported(POSITION_LIMIT));
@@ -8871,6 +9185,9 @@ fn parse_method_atom(
         return Err(unsupported(format!(
             "String is compared only with string literals; method `{name}` is outside that lowering"
         )));
+    }
+    if float_param(&call.receiver, signature).is_some() {
+        return Err(unsupported(FLOAT_PURITY));
     }
     if name == "all" || name == "any" {
         if let Some(param) = exact_iter(&call.receiver, signature) {

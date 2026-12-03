@@ -70,6 +70,9 @@ pub enum SkippedReason {
     /// The slice is shorter than an index the body reads with no
     /// length guard, so the input is outside the function's domain.
     SliceTooShort,
+    /// The argument or expected value is NaN or another non-finite
+    /// float. Those values are not points on the equality lattice.
+    NotAFloatPoint,
 }
 
 impl SkippedReason {
@@ -85,6 +88,7 @@ impl SkippedReason {
             Self::Unparseable => "unparseable assertion",
             Self::StructUpdate => "struct update syntax",
             Self::SliceTooShort => "slice too short for the index",
+            Self::NotAFloatPoint => "not a finite float point",
         }
     }
 }
@@ -117,7 +121,7 @@ pub struct ParsedTests {
 /// summary such as `2 macro-generated, 1 non-literal arguments`.
 #[must_use]
 pub fn summarize_skipped(skipped: &[SkippedTest]) -> String {
-    const ORDER: [SkippedReason; 8] = [
+    const ORDER: [SkippedReason; 9] = [
         SkippedReason::MacroGenerated,
         SkippedReason::NonLiteralArguments,
         SkippedReason::UnsupportedAssertion,
@@ -126,6 +130,7 @@ pub fn summarize_skipped(skipped: &[SkippedTest]) -> String {
         SkippedReason::Unparseable,
         SkippedReason::StructUpdate,
         SkippedReason::SliceTooShort,
+        SkippedReason::NotAFloatPoint,
     ];
     ORDER
         .into_iter()

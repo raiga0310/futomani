@@ -7,7 +7,7 @@
 //! `Result<T, E>` whose payloads are `bool`, an integer, `Option<bool>`,
 //! a declared enum, or `()`, an enum declared in the
 //! same file (attributes such as `#[derive]` are allowed), an integer
-//! type, `&str`, `String`, `char`, a named-field struct declared in the same file, a
+//! type, `&str`, `String`, `char`, `f32`, `f64`, a named-field struct declared in the same file, a
 //! tuple of scalars (tuples may nest), a shared reference `&T`, or a
 //! fixed-length array `[T; N]` with `N` from 1 to 4 whose elements are
 //! `bool`, an integer, or an enum, or a shared slice `&[T]` whose
@@ -31,7 +31,8 @@
 //! signature line keeps the declaration. `&str` stays a string axis.
 //! `&mut`, a nested reference, and a tuple pattern in a parameter are
 //! unsupported, as are an array, a reference, a slice, or a `Vec` in
-//! return position. A tuple of two to four elements may be returned
+//! return position, except `&str` and `&'static str`, which are a
+//! string return. A tuple of two to four elements may be returned
 //! when each element is an integer, `bool`, `char`, or `&str`; it is
 //! carried by the same record shape as a struct return, and the
 //! report asks which tuple sits on which cell. An element the
@@ -53,13 +54,19 @@
 //! comparisons and the tests. `&str` and `String` are compared only
 //! with string literals, on one string axis. Any other observation of
 //! a `String` (`len`, `starts_with`, `chars`) is an extraction limit.
-//! `char` is lowered onto the integer axis by code point. Equality is
+//! `f32` and `f64` use that same equality lattice: finite float
+//! literals named by `==` or `!=`, plus one "other" region. `-0.0`
+//! and `0.0` are one point. NaN and infinities are not points, and
+//! ordering, arithmetic, casts, and method calls on a float are
+//! extraction limits. `char` is lowered onto the integer axis by code point. Equality is
 //! a degenerate interval on that same axis, and an interval that holds
 //! no Unicode scalar is dropped. The return type may be `bool`,
 //! `Option<bool>`, a declared enum, an integer type, `char`,
-//! `String`, a same-file named-field struct of those value types, or
+//! `String`, `&str` (including `&'static str`), `f32`, `f64`, a same-file named-field struct of those value types, or
 //! a tuple of two to four scalars. `String` is a valued return on
-//! the same point lattice as a `&str` argument. A record does not
+//! the same point lattice as a `&str` argument. An `f32` or `f64`
+//! return is a finite literal or the float argument of the same
+//! width. A record does not
 //! add input axes.
 //!
 //! A type parameter on the target is instantiated from the tests before

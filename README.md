@@ -7,7 +7,7 @@ finite `Option` of `bool`, `()`, a same-file enum, or `Option` of those
 (at most three layers), `Result<T, E>` whose payloads are
 `bool`, an integer, `Option<bool>`, a declared enum, or `()`, an enum
 declared in the same file, an integer type,
-`&str`, `String`, `char`, a named-field struct declared in the same file, a tuple of
+`&str`, `String`, `char`, `f32`, `f64`, a named-field struct declared in the same file, a tuple of
 those scalars, a shared reference `&T`, a fixed-length array
 `[T; N]` of `bool`, an integer, or an enum (`N` from 1 to 4), or a
 shared slice `&[T]` of `bool` or an integer. `Vec<T>` and `&Vec<T>`
@@ -28,14 +28,21 @@ comparison of two slice elements, `windows`, `first`, `last`,
 limits. The signature line
 keeps the declaration. `&str` and `String` are compared only with
 string literals, on one string axis. Any other observation of a
-`String` is an extraction limit. `char` is lowered onto the integer
+`String` is an extraction limit. `f32` and `f64` use that same
+equality lattice: a finite float literal compared with `==` or `!=`
+names a point, and every other finite value shares one "other"
+region. `-0.0` and `0.0` are one point. NaN and infinities are not
+points. Ordering, arithmetic, casts, and method calls on a float are
+extraction limits. `char` is lowered onto the integer
 axis by code point; equality is a degenerate interval, and an interval
 with no Unicode scalar is dropped. The return type may be `bool`,
 `Option<bool>`, an enum declared in the same file, an integer
-type, `char`, `String`, a same-file named-field struct whose fields are
+type, `char`, `String`, `&str` (including `&'static str`), `f32`,
+`f64`, a same-file named-field struct whose fields are
 those value types, or a tuple of two to four scalars (an integer,
-`bool`, `char`, or `&str`). A record does not add input axes. A slice, a
-`Vec`, an array, or a reference is not a return type. The absence of a
+`bool`, `char`, or `&str`). An `f32` or `f64` return is a finite
+literal or the argument of that same width. A record does not add input axes. A slice, a
+`Vec`, an array, or a reference other than `&str` is not a return type. The absence of a
 specification is intentional. Tests are the only statement of intended
 behavior. The implementation supplies the predicates that cut the input
 space into cells, and the tool asks what those tests fix about that

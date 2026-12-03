@@ -1,0 +1,188 @@
+# Changelog
+
+All notable changes to futomani are recorded here. Dates are commit dates.
+Versions before the rename were released as `contract-lens`; the crate,
+the CLI, and the repository are now `futomani`.
+
+## Unreleased
+
+- Renamed the crate from `contract-lens` to `futomani` (`9438b08`),
+  after the `futomani` (太占) bone-crack divination used to plan the
+  opening of the Heavenly Rock Cave. The name fits the tool: diagnose
+  from what is already there, then say which test to add next.
+- Added the futomani icon (`assets/futomani-icon.svg`, `d9174db`):
+  a tortoiseshell-framed plate, white inside, cracked into cells with
+  witness points. The icon is also the Playground favicon.
+
+## 0.30.0 — 2026-12-03
+
+- Phase 25: read sequential plain-name `let` bindings in bodies by
+  substitution into the final expression (up to 256 nodes). `let mut`,
+  loops, and early returns stay extraction limits. (`a7e800e`)
+
+## 0.29.0 — 2026-12-03
+
+- Phase 24: cap overflowing domain products in skipped reports with a
+  checked fold, so the CLI no longer panics on those inputs.
+  (`82992be`)
+
+## 0.28.0 — 2026-12-03
+
+- Phase 23: accept `use` items, module docs (`//!`), lint attributes,
+  and shebangs at the top of implementation files instead of rejecting
+  the whole file. (`56c8ea9`)
+
+## 0.27.0 — 2026-12-03
+
+- Phase 22: accept `f32` and `f64` equality lattices. A finite float
+  literal compared with `==` or `!=` names a point; `-0.0` and `0.0`
+  are one point; NaN and infinities are not points. Ordering,
+  arithmetic, casts, and method calls on floats stay extraction
+  limits. (`c8abdbd`)
+
+## 0.26.0 — 2026-12-03
+
+- Phase 21: expand a type parameter instantiated as a same-file
+  named-field struct, by connecting monomorphization to struct
+  expansion. (`42ae85c`)
+
+## 0.25.0 — 2026-12-03
+
+- Phase 20: read tuple and `String` returns on the existing shapes;
+  an argument passed through (`s.to_string()`) reduces to point
+  determination. (`c21613a`)
+
+## 0.24.0 — 2026-12-03
+
+- Phase 19: read `Vec<T>` and `&Vec<T>` arguments through the slice
+  projections, with no new axis; suggestions are spelled `vec!`.
+  (`ed61004`)
+
+## 0.23.0 — 2026-12-03
+
+- Phase 18: struct returns and generics combined with structs.
+  (`1a17ed8`)
+
+## 0.22.0 — 2026-12-03
+
+- Phase 17: `char`, `String` equality, and nested `Option`
+  (two-stage dependent-sum composition). (`005235d`)
+
+## 0.21.0 — 2026-12-03
+
+- Phase 16: dependent sums via one axis-guard mechanism, shared by
+  `Option<integer>`, `Result` payloads, and literal slice indices.
+  (`6841fa7`)
+
+## 0.20.0 — 2026-12-02
+
+- Phase 15: read slice arguments through length, order, and
+  quantifier projections, with purity conditions. (`d327b26`)
+
+## 0.19.0 — 2026-12-02
+
+- Phase 14: expand tuple, reference, and fixed-array arguments.
+  (`4dff75b`)
+
+## 0.18.0 — 2026-12-02
+
+- Phase 13: accept `u64` and `usize` on the integer axis (carrier
+  widened to `i128`; `usize` claims no maximum). (`056e9fe`)
+
+## 0.17.0 — 2026-12-02
+
+- Phase 12: structured cell evidence in the JSON report.
+  (`7a6e69f`)
+
+## 0.16.0 — 2026-12-02
+
+- Phase 11: expand struct arguments into field-path axes.
+  (`b0feebf`)
+
+## 0.15.0 — 2026-12-02
+
+- Phase 10: monomorphize generic functions from their tests.
+  (`19b49ee`)
+
+## 0.14.0 — 2026-12-02
+
+- Phase 9: static evaluation of `let` bindings and literal
+  `for`-tables in tests. (`42dca91`)
+
+## 0.13.1 — 2026-12-02
+
+- Phase 8b: `match`-expression bodies in the anchored engine.
+  (`c796289`)
+
+## 0.13.0 — 2026-12-02
+
+- Phase 8: anchored cell-decomposition diagnostics. (`053b01b`)
+
+## 0.12.0 — 2026-11-29
+
+- Phase 7: opt-in execution-based conformance in a generated
+  harness (`--execute`). (`5ccacd3`)
+
+## 0.11.0 — 2026-11-29
+
+- Phase 6: split A into consistency / realizability; interval
+  semantics for integers. (`aecadf5`)
+
+## 0.10.0 — 2026-11-29
+
+- Phase 5: the test frontend reads real-world tests partially.
+  (`b6e8ce6`)
+
+## 0.9.0 — 2026-11-29
+
+- Move per-form knowledge onto `Ty` as descriptor queries.
+  (`3bc248a`)
+
+## 0.8.0 — 2026-11-29
+
+- Widen return types and add `if` to the candidate grammar
+  (Phase 4b). (`da481a2`)
+
+## 0.7.0 — 2026-11-29
+
+- Infer integer domains from literals in play (Phase 4c).
+  (`9e0d305`)
+
+## 0.6.0 — 2026-11-29
+
+- Read integer domains from precondition guards (Phase 4a).
+  (`0a095d7`)
+
+## 0.5.0 — 2026-11-29
+
+- Phase 3 of type expansion: integer parameters with declared
+  domains. (`9855601`)
+
+## 0.4.0 — 2026-11-29
+
+- Phase 2 of type expansion: user-defined enum parameters.
+  (`e30cfdb`)
+
+## 0.3.0 — 2026-11-29
+
+- Phase 1 of type expansion: `Option<bool>` parameters.
+  (`4037020`)
+
+## 0.2.0 — 2026-11-23
+
+- Removed the specification; diagnose signature plus tests only.
+  (`969ae09`)
+- Pre-parse nesting depth cap of 256 (deeper input is
+  `Unsupported`). (`a1bc66c`)
+- Golden report snapshots and candidate-space regression pins.
+  (`fcd3ee6`)
+- Phase 0 of type expansion: carry a `Ty` descriptor on
+  `Signature`. (`abbd625`)
+
+## 0.1.0 — 2026-11-23
+
+- Initial commit: diagnostic CLI with a static harness
+  (`fmt` / `clippy -D warnings` / `test` / `rustdoc -D warnings` /
+  `cargo-audit` / `cargo-deny` / `cargo-machete`, plus
+  `cargo-semver-checks`). (`fbee895`, `c5d6b28`)
+- Styled text output (`--color auto|always|never`). (`5f2a1ba`)

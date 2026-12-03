@@ -21,8 +21,7 @@ use crate::ir::{
 };
 use crate::semantics::eval;
 
-/// Caps delimiter nesting before syn parses, since debug builds were measured
-/// overflowing the stack in syn at roughly 550–600 nested parentheses.
+/// Caps delimiter nesting before syn parses, since debug builds were measured overflowing the stack in syn at roughly 550–600 nested parentheses.
 const MAX_NESTING_DEPTH: usize = 256;
 /// Caps the size of a body after sequential `let` bindings are expanded.
 const MAX_LET_EXPANSION_NODES: usize = 256;
@@ -75,11 +74,6 @@ fn parse_file(source: &str) -> Result<syn::File, FrontendError> {
 }
 
 /// File attributes that carry no meaning for this frontend.
-///
-/// Inner documentation is `//!` or `#![doc = ...]`. syn stores both,
-/// and a `/*! ... */` block, as a `doc = ...` name-value attribute.
-/// `#![doc(...)]` is a different form and stays unsupported. Lint
-/// levels are the list forms `allow`, `warn`, `deny`, and `forbid`.
 fn ignored_file_attribute(attr: &syn::Attribute) -> bool {
     if !matches!(attr.style, syn::AttrStyle::Inner(_)) {
         return false;
@@ -250,9 +244,6 @@ fn after_char_literal(source: &str) -> Option<&str> {
 }
 
 /// The constants available to valued candidates for a signature:
-/// every value of a finite return type, or for an integer return
-/// the values appearing in the tests' expectations and in the
-/// body's constants (design R2), in ascending order.
 #[must_use]
 pub fn return_constants(
     signature: &Signature,
@@ -293,8 +284,7 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
     }
 }
 
-/// The record, when every field is a constant. Field integers are not
-/// returned on their own: a record return's constants are whole records.
+/// The record, when every field is a constant.
 fn constant_record(expr: &ValueExpr) -> Option<Value> {
     let ValueExpr::Record { name, fields, form } = expr else {
         return None;
@@ -327,12 +317,6 @@ fn collect_arith_constants(arith: &Arith, values: &mut Vec<Value>) {
 
 /// Lower the sole function of a Rust file into a Boolean function.
 ///
-/// A top-level `use` item is ignored, and the names it introduces are
-/// not resolved. A shebang is ignored. Inner documentation (`//!` and
-/// `#![doc = ...]`) and crate-level lint attributes
-/// (`#![allow(...)]`, `#![warn(...)]`, `#![deny(...)]`, `#![forbid(...)]`)
-/// are ignored.
-///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
@@ -359,29 +343,12 @@ pub struct ParsedImplementation {
     pub signature: Signature,
     /// Lowered body or the reason the body is unsupported.
     pub body: Result<Body, FrontendError>,
-    /// Integer literals the body compares against each parameter,
-    /// by parameter position: the seed material for inferred
-    /// domains, kept so `finalize_domains` can rebuild each point
-    /// set from the true literal union instead of from a
-    /// provisional set that may hold placeholder extremes.
+    /// Integer literals the body compares against each parameter, by parameter position: the seed material for inferred domains, kept so `finalize_domains` can rebuild each point set from the true literal union instead of from a provisional set that may hold placeholder extremes.
     pub(crate) body_literals: Vec<Vec<i128>>,
 }
 
 impl ParsedImplementation {
-    /// Completes the integer domains with the literals the tests
-    /// use: every test literal becomes a cut point of its
-    /// parameter's partition, so a test input inside the domain is
-    /// always one of the analysis rows. Inferred domains are
-    /// rebuilt from the union of the body's and the tests'
-    /// literals; stated domains keep their span and gain the
-    /// tests' literals inside it as cut points. Call this after
-    /// [`parse_tests`] and before generating candidates; without
-    /// it, a domain rests on the body's literals only.
-    ///
-    /// The completed domains may hold more rows than the candidate
-    /// checks range over. That is not an error: generation reports
-    /// it as an over-cap space and the candidate checks answer
-    /// Unsupported, while the row-independent checks still run.
+    /// Completes the integer domains with the literals the tests use: every test literal becomes a cut point of its parameter's partition, so a test input inside the domain is always one of the analysis rows.
     ///
     /// # Errors
     ///
@@ -421,10 +388,6 @@ impl ParsedImplementation {
 
 /// Extract the uniquely named target signature and attempt to lower its body.
 ///
-/// A top-level `use` item is ignored, and the names it introduces are
-/// not resolved. A shebang, inner documentation, and crate-level lint
-/// attributes are ignored, as in [`parse_function`].
-///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
@@ -444,9 +407,6 @@ pub fn parse_implementation(
 }
 
 /// The concrete signature diagnosed for a generic target.
-///
-/// The checks run on [`Self::concrete_signature`]. [`Self::generic_signature`]
-/// is the declaration the tests were written against, type parameters included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instantiation {
     /// Source declaration, including type parameters.
@@ -459,31 +419,12 @@ pub struct Instantiation {
 #[derive(Debug)]
 pub struct Instantiated {
     /// Signature and body passed to the ordinary pipeline.
-    ///
-    /// Type parameters have already been replaced. A target without
-    /// type parameters is lowered exactly as [`parse_implementation`] lowers it.
     pub implementation: ParsedImplementation,
     /// Present only when the target declared type parameters.
     pub instantiation: Option<Instantiation>,
 }
 
 /// Lower `target`, instantiating type parameters from `tests` when it has any.
-///
-/// This is a pre-pass in front of [`parse_implementation`]. A target
-/// with no type parameters takes that path unchanged, and
-/// [`Instantiated::instantiation`] is `None`, so its report is unchanged.
-/// Lifetime parameters and const generics are rejected with a reason.
-/// A `where` clause that does not mention a lifetime is ignored.
-///
-/// `tests` is the `--tests` source. `#[cfg(test)]` modules and `#[test]`
-/// functions in `implementation` are read as well. Calls of the target
-/// in those sources supply the concrete types: a turbofish, then a
-/// type ascription on a `let` (or on the parameter of a helper), then
-/// the shape of a literal. Every call must agree. An unsuffixed integer
-/// literal defaults to `i32`, or to `i64` when one of the literals for
-/// that parameter is outside `i32`. A parameter instantiated as a
-/// same-file named-field struct is then expanded into field paths
-/// by the same lowering as a struct parameter.
 ///
 /// # Errors
 ///
@@ -751,7 +692,7 @@ fn instantiate(
     let generic_signature = render_signature(&function.sig);
     let mut concrete = function.clone();
     apply_substitution(&mut concrete, &substitution);
-    // A substituted struct is a Phase 11 argument. Expansion errors
+    // A substituted struct argument. Expansion errors
     // (a field the allowlist rejects, a bad arity) keep that wording,
     // field name included. Any other concrete type still says the
     // instantiation left the signature allowlist.
@@ -797,8 +738,7 @@ enum OpenTy {
     Param(String),
     /// `Option<inner>`.
     Option(Box<OpenTy>),
-    /// A struct (or other named type) applied to type arguments, one of
-    /// which still contains a type parameter. `Option` stays [`Self::Option`].
+    /// A struct (or other named type) applied to type arguments, one of which still contains a type parameter.
     Apply {
         /// The type constructor's name (`Wrap`, `Result`).
         name: String,
@@ -807,9 +747,7 @@ enum OpenTy {
     },
     /// No type parameter here.
     Concrete,
-    /// A type parameter under a constructor the argument shapes do not open
-    /// (`Vec<T>` with a lifetime argument, for example). A turbofish can
-    /// still instantiate it.
+    /// A type parameter under a constructor the argument shapes do not open (`Vec<T>` with a lifetime argument, for example).
     Opaque,
 }
 
@@ -873,9 +811,7 @@ fn open_path(path: &syn::TypePath, names: &[String]) -> OpenTy {
     }
 }
 
-/// A generic application other than `Option`. Every argument concrete
-/// means the parameter shapes have nothing to open. A lifetime or
-/// const argument stays opaque.
+/// A generic application other than `Option`.
 fn open_application(
     name: &str,
     args: &syn::AngleBracketedGenericArguments,
@@ -898,9 +834,7 @@ fn open_application(
     }
 }
 
-/// Opens a struct field type, replacing the struct's own type parameters
-/// with the arguments of this application. Function type parameters that
-/// remain are ordinary [`OpenTy::Param`]s.
+/// Opens a struct field type, replacing the struct's own type parameters with the arguments of this application.
 fn open_in_struct(ty: &Type, params: &[String], args: &[OpenTy], fn_names: &[String]) -> OpenTy {
     let ty = peel_type(ty);
     if let Some(ident) = plain_type_ident(ty)
@@ -1038,8 +972,7 @@ enum Shape {
     Enum(String),
     /// Some other name (`String`, a type parameter of a helper).
     Named(String),
-    /// A named-field struct literal. `..` and an unreadable field stay
-    /// [`Self::Unknown`] instead of this variant.
+    /// A named-field struct literal.
     Struct {
         /// The literal's type name.
         name: String,
@@ -1111,8 +1044,7 @@ fn resolve_param(name: &str, evidence: &[Evidence]) -> Result<String, FrontendEr
     }
 }
 
-/// Default an unsuffixed integer to `i32`, widening to `i64` when any
-/// value for this parameter sits outside `i32`.
+/// Default an unsuffixed integer to `i32`, widening to `i64` when any value for this parameter sits outside `i32`.
 fn widen(name: &str, values: &[i128]) -> Result<Option<String>, FrontendError> {
     if values.is_empty() {
         return Ok(None);
@@ -1180,7 +1112,6 @@ fn evidence_of(shape: &Shape) -> Result<Option<Evidence>, FrontendError> {
 }
 
 /// Drops a named type that is one of the target's own parameters.
-/// `let x: T = ...` does not determine `T`.
 fn noted(shape: &Shape, names: &[String]) -> Result<Option<Evidence>, FrontendError> {
     if let Shape::Named(name) = shape
         && names.iter().any(|param| param == name)
@@ -1534,7 +1465,6 @@ impl Infer<'_> {
     }
 
     /// A struct literal's fields determine the struct's type arguments.
-    /// Any other shape, including `..`, contributes nothing.
     fn constrain_apply(
         &mut self,
         name: &str,
@@ -1801,9 +1731,7 @@ fn shape_of_expr(
     }
 }
 
-/// The shape of a named-field struct literal. `..`, attributes, or an
-/// unnamed field make the whole literal unknown so it cannot invent
-/// an instantiation.
+/// The shape of a named-field struct literal.
 fn struct_shape(
     literal: &syn::ExprStruct,
     env: &HashMap<String, Binding>,
@@ -2134,12 +2062,6 @@ fn is_test_module(module: &syn::ItemMod) -> bool {
 }
 
 /// Collects the file's enum declarations as type descriptors.
-///
-/// Only plain enums qualify: no generics or discriminants, and one
-/// to eight unit variants in declaration order. Visibility is
-/// ignored, because the tool does not model privacy across files.
-/// Attributes such as `#[derive(...)]` are kept; they do not change
-/// the variant set.
 fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
     let mut enums: Vec<Ty> = Vec::new();
     for item in &file.items {
@@ -2161,14 +2083,7 @@ fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
     Ok(enums)
 }
 
-/// Collects named-field struct declarations. Tuple structs and unit
-/// structs are rejected. A generic struct may declare type parameters;
-/// lifetime parameters, const generics, and a lifetime in a where
-/// clause are rejected. Trait bounds are ignored, as they are on
-/// functions. Visibility and attributes are ignored, as they are for
-/// enums. Field types are checked when a parameter or return uses the
-/// struct, so an unused struct with an unsupported field does not by
-/// itself reject the file.
+/// Collects named-field struct declarations.
 fn file_structs(file: &syn::File, enums: &[Ty]) -> Result<Vec<StructDecl>, FrontendError> {
     let mut structs = Vec::new();
     for item in &file.items {
@@ -2231,9 +2146,7 @@ fn lower_struct(declaration: &ItemStruct) -> Result<StructDecl, FrontendError> {
     })
 }
 
-/// Type parameters of a struct. Lifetime parameters, const generics,
-/// and a where clause that mentions a lifetime are rejected. Other
-/// where-clause bounds are ignored.
+/// Type parameters of a struct.
 fn struct_type_params(generics: &syn::Generics) -> Result<Vec<String>, FrontendError> {
     let mut names = Vec::new();
     for param in &generics.params {
@@ -2323,18 +2236,14 @@ fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, Frontend
     parse_expr(&expression, signature)
 }
 
-/// Lowers the tail expression of a function with a non-Boolean
-/// return type to a value expression. Leading guards are skipped the
-/// same way as for Boolean bodies.
+/// Lowers the tail expression of a function with a non-Boolean return type to a value expression.
 fn lower_value_body(function: &ItemFn, signature: &Signature) -> Result<ValueExpr, FrontendError> {
     let (_, rest) = split_guards(function)?;
     let expression = body_tail(rest, function, signature)?;
     parse_value_expr(&expression, signature)
 }
 
-/// Reads a function body as a tail expression, expanding its simple
-/// sequential `let` bindings first. The returned expression is owned because
-/// a binding may be replaced by a clone of an earlier right-hand side.
+/// Reads a function body as a tail expression, expanding its simple sequential `let` bindings first.
 fn body_tail(
     statements: &[Stmt],
     function: &ItemFn,
@@ -2395,8 +2304,7 @@ fn body_tail(
     Ok(tail)
 }
 
-/// Replaces plain paths with the already-expanded binding visible at that
-/// point. A later binding replaces an earlier one, matching Rust shadowing.
+/// Replaces plain paths with the already-expanded binding visible at that point.
 fn substitute_bindings(expression: &mut RustExpr, bindings: &HashMap<String, RustExpr>) {
     struct Substituter<'a> {
         bindings: &'a HashMap<String, RustExpr>,
@@ -2428,8 +2336,7 @@ fn substitute_bindings(expression: &mut RustExpr, bindings: &HashMap<String, Rus
     Substituter { bindings }.visit_expr_mut(expression);
 }
 
-/// Counts syn expression nodes with the same saturating-counting convention
-/// used by the lowered expression tree.
+/// Counts syn expression nodes with the same saturating-counting convention used by the lowered expression tree.
 fn expression_node_count(expression: &RustExpr) -> usize {
     struct Counter {
         count: usize,
@@ -2461,10 +2368,7 @@ fn parse_value_expr(expr: &RustExpr, signature: &Signature) -> Result<ValueExpr,
     parse_typed_value(expr, signature, signature.return_ty())
 }
 
-/// Lowers a value expression of type `expected`. A record return parses
-/// a struct literal whose fields are themselves value expressions of the
-/// field types. A `match` is accepted only for the function's return
-/// type, and its arms are lowered with that return type.
+/// Lowers a value expression of type `expected`.
 fn parse_typed_value(
     expr: &RustExpr,
     signature: &Signature,
@@ -2545,8 +2449,7 @@ fn parse_typed_value(
     }
 }
 
-/// A returned struct literal. Fields are matched by name and stored in
-/// declaration order. `..` is rejected.
+/// A returned struct literal.
 fn parse_record_expr(
     expr: &RustExpr,
     signature: &Signature,
@@ -2571,8 +2474,7 @@ fn parse_record_expr(
     })
 }
 
-/// A returned tuple expression. Elements are stored in source order
-/// under the names the tuple return already assigned (`"0"`, `"1"`, ...).
+/// A returned tuple expression.
 fn parse_tuple_expr(
     expr: &RustExpr,
     signature: &Signature,
@@ -2604,10 +2506,6 @@ fn parse_tuple_expr(
 }
 
 /// A parameter whose value is the returned value.
-///
-/// The types must agree, except a `String` return of a `&str` or
-/// `String` parameter: those share the string lattice, and the shape
-/// is the argument itself.
 fn passthrough_param(expr: &RustExpr, signature: &Signature, expected: &Ty) -> Option<usize> {
     let name = axis_name(expr)?;
     let index = signature
@@ -2622,8 +2520,7 @@ fn passthrough_param(expr: &RustExpr, signature: &Signature, expected: &Ty) -> O
     }
 }
 
-/// `"..." .to_string()`, `String::from(...)`, and the same forms on a
-/// string parameter. A bare literal is handled before this is called.
+/// `"..." .to_string()`, `String::from(...)`, and the same forms on a string parameter.
 ///
 /// # Errors
 ///
@@ -2706,8 +2603,7 @@ fn string_param_index(expr: &RustExpr, signature: &Signature) -> Option<usize> {
         .then_some(index)
 }
 
-/// Named fields of `literal` in `fields` order. Duplicates, missing
-/// fields, unknown fields, and `..` are unsupported.
+/// Named fields of `literal` in `fields` order.
 fn aligned_struct_fields<'a>(
     literal: &'a syn::ExprStruct,
     name: &str,
@@ -2759,8 +2655,7 @@ fn aligned_struct_fields<'a>(
     Ok(aligned)
 }
 
-/// Lowers integer arithmetic. `Ok(None)` means the expression is not
-/// arithmetic, so the caller keeps its own error.
+/// Lowers integer arithmetic.
 fn parse_arith(
     expr: &RustExpr,
     signature: &Signature,
@@ -2939,9 +2834,6 @@ struct ExpandedParam {
 }
 
 /// A named-field struct declared in the implementation file.
-///
-/// `params` is empty once type arguments have been substituted into
-/// the fields.
 #[derive(Clone)]
 struct StructDecl {
     name: String,
@@ -2950,10 +2842,6 @@ struct StructDecl {
 }
 
 /// Largest fixed-length array accepted as one parameter.
-///
-/// Each element is its own axis. Past this length the signature is
-/// rejected so the product stays on the existing cell cap instead of
-/// growing a new axis kind.
 const MAX_ARRAY_LEN: usize = 4;
 
 /// Strips parentheses and invisible groups around a type.
@@ -2965,8 +2853,7 @@ fn peel_type(ty: &Type) -> &Type {
     }
 }
 
-/// Strips parentheses around a pattern. Group patterns are not a
-/// `Pat` variant in syn.
+/// Strips parentheses around a pattern.
 fn peel_pat(pat: &Pat) -> &Pat {
     match pat {
         Pat::Paren(inner) => peel_pat(&inner.pat),
@@ -3029,8 +2916,6 @@ fn leaf_param(
 }
 
 /// Peels one shared reference. `&str` stays a string axis. `&mut`
-/// and a second reference are rejected. The referent is expanded
-/// with the same rules as a parameter of that type.
 fn expand_reference(
     name: &str,
     ty: &Type,
@@ -3065,11 +2950,6 @@ fn expand_reference(
 }
 
 /// Flattens a tuple into index paths (`p.0`, `p.1`, nested `p.0.1`).
-///
-/// An element is a scalar the allowlist already accepts, or another
-/// tuple. A struct, array, or reference other than `&str` is rejected
-/// here rather than expanded: those compositions are not part of this
-/// lowering.
 fn expand_tuple(
     tuple: &syn::TypeTuple,
     prefix: &str,
@@ -3136,9 +3016,6 @@ fn tuple_element_allowed(ty: &Type, structs: &[StructDecl]) -> bool {
 }
 
 /// Expands `[T; N]` into `prefix[0]` .. `prefix[N-1]`.
-///
-/// `N` is an integer literal from 1 to [`MAX_ARRAY_LEN`]. `T` is
-/// `bool`, an integer, or an enum declared in the same file.
 fn expand_array(
     array: &syn::TypeArray,
     prefix: &str,
@@ -3189,8 +3066,7 @@ fn is_array_scalar(ty: &Ty) -> bool {
     matches!(ty, Ty::Bool | Ty::Int { .. } | Ty::Enum { .. })
 }
 
-/// The integer literal length of a fixed-length array, when it is
-/// in `1..=MAX_ARRAY_LEN`.
+/// The integer literal length of a fixed-length array, when it is in `1..=MAX_ARRAY_LEN`.
 fn array_length(expr: &RustExpr) -> Result<usize, FrontendError> {
     let expr = strip_expr(expr);
     let RustExpr::Lit(lit) = expr else {
@@ -3225,8 +3101,7 @@ fn array_length(expr: &RustExpr) -> Result<usize, FrontendError> {
     Ok(len)
 }
 
-/// Flattens a struct into field-path parameters. Integer fields take
-/// an inferred domain: a guard does not state a span for a field.
+/// Flattens a struct into field-path parameters.
 fn expand_struct(
     decl: &StructDecl,
     prefix: &str,
@@ -3283,11 +3158,7 @@ fn expand_struct(
     })
 }
 
-/// The struct named by `ty`, with type arguments substituted into a
-/// clone of its fields. `Ok(None)` when `ty` is not a declared struct.
-///
-/// A generic struct without the right number of type arguments, and a
-/// non-generic struct written with type arguments, are unsupported.
+/// The struct named by `ty`, with type arguments substituted into a clone of its fields.
 fn instantiate_struct_type(
     ty: &Type,
     structs: &[StructDecl],
@@ -3407,19 +3278,7 @@ fn plain_type_ident(ty: &Type) -> Option<String> {
     Some(segment.ident.to_string())
 }
 
-/// Maps a return type to its descriptor: `bool`, `Option<bool>`, an
-/// enum declared in the same file, an integer type, `char`, `String`,
-/// one same-file named-field struct whose fields are those scalar
-/// value types, or a tuple of two to four scalars. An integer return
-/// type carries no domain: candidates draw their constants from the
-/// tests and the body instead (design R2), and the domain field is
-/// never enumerated for a return type.
-///
-/// A struct field that is not itself a scalar value type rejects the
-/// whole return. The reason names that field. Nested structs are not
-/// records. A tuple element that is not an integer, `bool`, `char`,
-/// or `&str` rejects the whole return, and the reason names that
-/// element's position.
+/// Maps a return type to its descriptor: `bool`, `Option<bool>`, an enum declared in the same file, an integer type, `char`, `String`, one same-file named-field struct whose fields are those scalar value types, or a tuple of two to four scalars.
 fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
     if let Type::Tuple(tuple) = ty {
@@ -3527,9 +3386,7 @@ fn scalar_record(decl: &StructDecl, enums: &[Ty]) -> Result<Ty, FrontendError> {
     })
 }
 
-/// A scalar value return: `bool`, `Option<bool>`, a declared enum, an
-/// integer, or `char`. A struct name is not accepted here, so a nested
-/// struct field fails the whole record.
+/// A scalar value return: `bool`, `Option<bool>`, a declared enum, an integer, or `char`.
 fn parse_scalar_return(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
     // A `Vec` return is named on its own. `&Vec` never reaches here:
@@ -3642,13 +3499,7 @@ fn float_type_width(ty: &Type) -> Option<FloatWidth> {
     FloatWidth::from_name(&segment.ident.to_string())
 }
 
-/// Maps a source type to its descriptor, for the types the allowlist
-/// accepts today: `bool`, `Option<bool>`, `Option` of an integer,
-/// `Option<Option<integer>>`, a finite `Option` nest, `Result<T, E>`
-/// whose payloads are `bool`, an integer, `Option<bool>`, a same-file
-/// enum, or `()`, `&str`, `String`, `char`, an enum declared in the
-/// same file, and an integer type whose domain a precondition guard
-/// in the function body determines for this parameter.
+/// Maps a source type to its descriptor, for the types the allowlist accepts today: `bool`, `Option<bool>`, `Option` of an integer, `Option<Option<integer>>`, a finite `Option` nest, `Result<T, E>` whose payloads are `bool`, an integer, `Option<bool>`, a same-file enum, or `()`, `&str`, `String`, `char`, an enum declared in the same file, and an integer type whose domain a precondition guard in the function body determines for this parameter.
 fn parse_type(
     ty: &Type,
     param: &str,
@@ -3751,9 +3602,7 @@ fn is_unit_type(ty: &Type) -> bool {
     matches!(peel_type(ty), Type::Tuple(tuple) if tuple.elems.is_empty())
 }
 
-/// `Option<integer>` and `Result<T, E>`. A payload's integer domain is
-/// the type range: a precondition guard names a bare integer parameter,
-/// and a binder comparison is not one of this parameter's literals.
+/// `Option<integer>` and `Result<T, E>`.
 fn parse_sum_type(
     segment: &syn::PathSegment,
     param: &str,
@@ -3791,8 +3640,7 @@ fn parse_sum_type(
     })
 }
 
-/// `Option<bool>`, `Option<()>` , `Option` of an integer through two
-/// layers, or `Option` of a finite payload at most three layers deep.
+/// `Option<bool>`, `Option<()>` , `Option` of an integer through two layers, or `Option` of a finite payload at most three layers deep.
 fn parse_option_type(
     inner: &Type,
     param: &str,
@@ -3905,9 +3753,7 @@ fn parse_expr(expr: &RustExpr, signature: &Signature) -> Result<Expr, FrontendEr
     parse_condition(expr, signature, true)
 }
 
-/// Lowers a Boolean condition. Ordering comparisons against an
-/// integer literal lower to ordering predicates when
-/// `allow_ordering` holds. Bodies and preconditions both allow them.
+/// Lowers a Boolean condition.
 fn parse_condition(
     expr: &RustExpr,
     signature: &Signature,
@@ -3988,8 +3834,7 @@ fn parse_condition(
     }
 }
 
-/// Lowers `if c { a } else { b }` to `(c && a) || (!c && b)` so the
-/// condition stays visible to predicate extraction.
+/// Lowers `if c { a } else { b }` to `(c && a) || (!c && b)` so the condition stays visible to predicate extraction.
 fn lower_bool_if(
     if_expr: &syn::ExprIf,
     signature: &Signature,
@@ -4035,9 +3880,7 @@ enum ArmTest {
     When(Expr),
 }
 
-/// Lowers `match` into the predicates and `if` chain the anchored model
-/// already reads. An arm that cannot be read fails the body, which the
-/// diagnosis reports as an extraction limit.
+/// Lowers `match` into the predicates and `if` chain the anchored model already reads.
 fn lower_match_bool(
     expr: &syn::ExprMatch,
     signature: &Signature,
@@ -4137,10 +3980,7 @@ fn fold_value(checked: Vec<(Expr, ValueExpr)>, fallback: ValueExpr) -> ValueExpr
     expr
 }
 
-/// The first irrefutable arm is the `else`. A finite parameter
-/// (`bool`, `Option<bool>`, enum) may instead be covered by its values,
-/// in which case the last arm is the `else` only when it matches every
-/// input the earlier arms miss.
+/// The first irrefutable arm is the `else`.
 fn split_match<T>(
     mut arms: Vec<(ArmTest, T)>,
     places: &[Place],
@@ -4318,10 +4158,7 @@ fn parameter_index(expr: &RustExpr, signature: &Signature) -> Option<usize> {
         .position(|param| same_name(param, &name))
 }
 
-/// The analysis parameter named by an expression: a bare parameter,
-/// a field chain (`p.x`, `w.inner.x`), a tuple index (`p.0`,
-/// `p.0.1`), or a literal array index (`p[0]`). A leading `*` or `&`
-/// is stripped, so `*x` names `x`.
+/// The analysis parameter named by an expression: a bare parameter, a field chain (`p.x`, `w.inner.x`), a tuple index (`p.0`, `p.0.1`), or a literal array index (`p[0]`).
 fn axis_name(expr: &RustExpr) -> Option<String> {
     match strip_expr(expr) {
         RustExpr::Reference(reference) if reference.attrs.is_empty() => axis_name(&reference.expr),
@@ -4347,8 +4184,7 @@ fn axis_name(expr: &RustExpr) -> Option<String> {
     }
 }
 
-/// A literal index such as `0` in `p[0]`. A variable or an expression
-/// is not an axis.
+/// A literal index such as `0` in `p[0]`.
 fn literal_index(expr: &RustExpr) -> Option<u32> {
     let RustExpr::Lit(lit) = strip_expr(expr) else {
         return None;
@@ -4774,8 +4610,7 @@ fn flat_some_pattern(
     disjoin(tests)
 }
 
-/// Values of `ty` that `pat` accepts. A wildcard or binder is every
-/// value of a finite type.
+/// Values of `ty` that `pat` accepts.
 fn pattern_values(pat: &Pat, ty: &Ty) -> Result<Vec<Value>, FrontendError> {
     match peel_pat(pat) {
         Pat::Wild(_) => Ok(ty.values()),
@@ -4974,9 +4809,7 @@ fn conjoin(mut parts: Vec<Expr>) -> Option<Expr> {
     Some(acc)
 }
 
-/// A plain binding of the whole parameter. Guards that name it are
-/// read as predicates on that parameter. A binding of a remainder or
-/// of one tuple element is not rewritten.
+/// A plain binding of the whole parameter.
 fn whole_binding(pat: &Pat, places: &[Place], ctx: &MatchCtx<'_>) -> Option<String> {
     match pat {
         Pat::Paren(paren) => whole_binding(&paren.pat, places, ctx),
@@ -5126,10 +4959,7 @@ fn sum_tags(ty: &Ty) -> &'static [TagKind] {
     }
 }
 
-/// A tag is covered by a pure [`Expr::Tag`] (or an `||` of those), by
-/// `true`, or by that predicate conjoined with `true`. A payload
-/// comparison does not cover the tag: `Some(n) if n >= 18` leaves the
-/// other `Some` values to a later arm.
+/// A tag is covered by a pure [`Expr::Tag`] (or an `||` of those), by `true`, or by that predicate conjoined with `true`.
 fn split_sum<T>(
     mut arms: Vec<(ArmTest, T)>,
     index: usize,
@@ -6016,9 +5846,7 @@ fn unit_literal(expr: &RustExpr) -> bool {
     )
 }
 
-/// Lowers `==` / `!=`. Remainder and Boolean equality are tried
-/// before a point predicate, so `year % 4 == 0` is not read as a
-/// comparison against the parameter itself.
+/// Lowers `==` / `!=`.
 fn parse_equality(
     left: &RustExpr,
     right: &RustExpr,
@@ -6050,7 +5878,6 @@ fn parse_equality(
 }
 
 /// Lowers `param == true` / `false` (either side, either polarity)
-/// to the parameter or its negation.
 fn parse_bool_equality(
     left: &RustExpr,
     right: &RustExpr,
@@ -6096,9 +5923,6 @@ fn bool_parameter(expr: &RustExpr, signature: &Signature) -> Option<usize> {
 }
 
 /// Lowers `(param % k) == c` and `param.rem_euclid(k) == c`.
-///
-/// `Ok(None)` means neither side is a remainder, so the caller tries
-/// a point predicate. A remainder with a bad modulus is an error.
 fn parse_remainder(
     left: &RustExpr,
     right: &RustExpr,
@@ -6222,9 +6046,7 @@ fn remainder_predicate(
     }))
 }
 
-/// Lowers `param == literal` (or `!=`) for a non-Boolean parameter
-/// to a point predicate. Either side may hold the parameter, and the
-/// parameter may be a field path such as `c.tier`.
+/// Lowers `param == literal` (or `!=`) for a non-Boolean parameter to a point predicate.
 fn parse_point_predicate(
     left: &RustExpr,
     right: &RustExpr,
@@ -6302,8 +6124,7 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
     }
 }
 
-/// A test's expected struct literal. Each field is a literal of that
-/// field's type. Fields may be written in any order.
+/// A test's expected struct literal.
 fn record_expected(
     expr: &RustExpr,
     name: &str,
@@ -6328,8 +6149,7 @@ fn record_expected(
     })
 }
 
-/// A test's expected tuple. Elements are literals of the element
-/// types, in source order. A `&str` element is a string literal.
+/// A test's expected tuple.
 fn tuple_expected(expr: &RustExpr, fields: &[(String, Ty)]) -> Result<Value, FrontendError> {
     let expr = strip(expr);
     let RustExpr::Tuple(tuple) = expr else {
@@ -6353,8 +6173,7 @@ fn tuple_expected(expr: &RustExpr, fields: &[(String, Ty)]) -> Result<Value, Fro
     })
 }
 
-/// A `String` expectation: a string literal, or `String::from` /
-/// `to_string` / `to_owned` of one.
+/// A `String` expectation: a string literal, or `String::from` / `to_string` / `to_owned` of one.
 fn string_expected(expr: &RustExpr) -> Result<Value, FrontendError> {
     if let Some(value) = owned_string_literal(expr) {
         return Ok(value);
@@ -6367,9 +6186,7 @@ fn string_expected(expr: &RustExpr) -> Result<Value, FrontendError> {
     ))
 }
 
-/// Lowers `param <op> literal` (or the mirrored form) for an integer
-/// parameter to an ordering predicate, on the precondition path.
-/// A field path such as `p.x` names the expanded parameter.
+/// Lowers `param <op> literal` (or the mirrored form) for an integer parameter to an ordering predicate, on the precondition path.
 fn parse_ordering_predicate(
     left: &RustExpr,
     right: &RustExpr,
@@ -6412,12 +6229,7 @@ fn parse_ordering_predicate(
     ))
 }
 
-/// Reads a literal of the given type, in predicate or body
-/// position. With `within_domain`, an integer literal must also
-/// belong to the parameter's domain (the point-predicate rule);
-/// without it, integer literals are checked against the type only
-/// (a constant of a value body, whose return type has no domain
-/// to belong to).
+/// Reads a literal of the given type, in predicate or body position.
 fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value> {
     match ty {
         Ty::Bool => bool_literal(expr).ok().map(Value::Bool),
@@ -6438,8 +6250,7 @@ fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value>
     }
 }
 
-/// Reads a string literal, including raw strings. Escape sequences
-/// are decoded by syn.
+/// Reads a string literal, including raw strings.
 fn string_literal(expr: &RustExpr) -> Option<String> {
     match expr {
         RustExpr::Lit(lit) if lit.attrs.is_empty() => match &lit.lit {
@@ -6451,13 +6262,6 @@ fn string_literal(expr: &RustExpr) -> Option<String> {
 }
 
 /// Reads an integer constant of the parameter's type.
-///
-/// A whole-argument literal suffix must name that type. Arithmetic,
-/// shifts, and `Type::MIN` / `Type::MAX` are evaluated in `i128`.
-/// A value that fits in `i64` is kept even when it sits outside the
-/// type, so the analyzer can still partition it by domain; a wider
-/// value is kept only when the type contains it. `usize::MAX` is
-/// not a value.
 fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i128> {
     let Ty::Int { name, .. } = ty else {
         return None;
@@ -6485,9 +6289,6 @@ fn accept_carrier(value: i128, limits: crate::ir::IntLimits) -> Option<i128> {
 }
 
 /// Evaluates a constant integer expression in the `i128` carrier.
-///
-/// A suffixed literal must fit the type its suffix names. `usize::MAX`
-/// has no claimed value and evaluates to nothing.
 fn const_int(expr: &RustExpr) -> Option<i128> {
     match strip(expr) {
         RustExpr::Lit(lit) if lit.attrs.is_empty() => literal_int(&lit.lit),
@@ -6556,8 +6357,7 @@ fn associated_int(path: &syn::ExprPath) -> Option<i128> {
     }
 }
 
-/// An integer parameter of the target function, identified from the
-/// signature at the syntax level, before any domain is known.
+/// An integer parameter of the target function, identified from the signature at the syntax level, before any domain is known.
 struct IntParam {
     name: String,
     type_min: i128,
@@ -6597,9 +6397,7 @@ fn int_params_of(function: &ItemFn) -> Vec<IntParam> {
     params
 }
 
-/// Splits a body into its leading precondition guards and the remaining
-/// statements. A guard is an `assert!` or `debug_assert!` statement;
-/// its condition is the macro's first argument (a message may follow).
+/// Splits a body into its leading precondition guards and the remaining statements.
 fn split_guards(function: &ItemFn) -> Result<(Vec<RustExpr>, &[Stmt]), FrontendError> {
     let mut guards = Vec::new();
     let mut rest = function.block.stmts.as_slice();
@@ -6628,8 +6426,7 @@ fn split_guards(function: &ItemFn) -> Result<(Vec<RustExpr>, &[Stmt]), FrontendE
     Ok((guards, rest))
 }
 
-/// Bounds for one integer parameter, accumulated in `i128` so the
-/// `bound + 1` adjustments for strict comparisons cannot overflow.
+/// Bounds for one integer parameter, accumulated in `i128` so the `bound + 1` adjustments for strict comparisons cannot overflow.
 #[derive(Default)]
 struct Bounds {
     min: Option<i128>,
@@ -6637,19 +6434,13 @@ struct Bounds {
     mentioned: bool,
 }
 
-/// What guard analysis extracted: completed integer domains, and the
-/// remaining condition atoms to lower as the Boolean precondition.
+/// What guard analysis extracted: completed integer domains, and the remaining condition atoms to lower as the Boolean precondition.
 struct GuardOutcome {
     domains: Vec<(String, i128, i128)>,
     bool_atoms: Vec<RustExpr>,
 }
 
 /// Reads precondition guards into integer domains plus Boolean atoms.
-///
-/// Integer atoms (comparisons and range containment against literals)
-/// may only appear inside `&&` conjunctions. An atom that mentions an
-/// integer parameter without matching that grammar is an error: the
-/// precondition cannot be read honestly, so nothing is guessed.
 fn analyze_guards(
     guards: &[RustExpr],
     int_params: &[IntParam],
@@ -6716,10 +6507,7 @@ fn split_conjunction(expr: &RustExpr, atoms: &mut Vec<RustExpr>) {
     }
 }
 
-/// Consumes one atom as an integer bound, returning the index of
-/// the parameter it bounds when it was one. `!=` against a literal
-/// is not a bound; it stays a Boolean atom (a point predicate the
-/// precondition filter evaluates per row).
+/// Consumes one atom as an integer bound, returning the index of the parameter it bounds when it was one.
 fn int_atom(
     atom: &RustExpr,
     int_params: &[IntParam],
@@ -6790,8 +6578,7 @@ fn int_atom(
     Ok(None)
 }
 
-/// Applies one comparison to a parameter's bounds. `flipped` records
-/// that the literal was written on the left of the operator.
+/// Applies one comparison to a parameter's bounds.
 fn apply_comparison(entry: &mut Bounds, op: &BinOp, value: i128, flipped: bool) {
     entry.mentioned = true;
     let (min, max) = match (op, flipped) {
@@ -6811,7 +6598,6 @@ fn apply_comparison(entry: &mut Bounds, op: &BinOp, value: i128, flipped: bool) 
 }
 
 /// Reads the bounds of a range expression with integer literal ends.
-/// A missing end leaves that side open.
 fn range_bounds(expr: &RustExpr) -> Option<(Option<i128>, Option<i128>)> {
     let expr = match expr {
         RustExpr::Paren(paren) => &paren.expr,
@@ -6832,8 +6618,7 @@ fn range_bounds(expr: &RustExpr) -> Option<(Option<i128>, Option<i128>)> {
     Some((lo, hi))
 }
 
-/// Resolves an expression that is just an integer parameter's name,
-/// optionally behind a reference or parentheses, to its index.
+/// Resolves an expression that is just an integer parameter's name, optionally behind a reference or parentheses, to its index.
 fn param_index(expr: &RustExpr, int_params: &[IntParam]) -> Option<usize> {
     let expr = match expr {
         RustExpr::Reference(reference) => &reference.expr,
@@ -6850,15 +6635,12 @@ fn param_index(expr: &RustExpr, int_params: &[IntParam]) -> Option<usize> {
     int_params.iter().position(|param| param.name == name)
 }
 
-/// Reads an integer constant in a guard. A suffix naming any
-/// supported integer type is accepted, and `Type::MIN` / `Type::MAX`
-/// and shifts are evaluated the same way as a test literal.
+/// Reads an integer constant in a guard.
 fn guard_literal(expr: &RustExpr) -> Option<i128> {
     const_int(expr)
 }
 
-/// Whether an expression mentions the given identifier anywhere in
-/// the shapes a guard atom can take.
+/// Whether an expression mentions the given identifier anywhere in the shapes a guard atom can take.
 fn mentions_ident(expr: &RustExpr, name: &str) -> bool {
     match expr {
         RustExpr::Path(path) => path
@@ -6895,14 +6677,7 @@ fn mentions_ident(expr: &RustExpr, name: &str) -> bool {
     }
 }
 
-/// Collects the integer literals the function body compares against
-/// the named parameter, in ascending order without duplicates.
-///
-/// The scan is syntactic and deliberately wider than the body grammar
-/// used for conformance: ordering comparisons and range containment
-/// count, wherever in the body they appear, because a literal the
-/// programmer compared against the parameter marks a boundary of the
-/// behavior whether or not the body itself can be lowered.
+/// Collects the integer literals the function body compares against the named parameter, in ascending order without duplicates.
 fn body_comparison_literals(function: &ItemFn, param: &str) -> Vec<i128> {
     let mut literals = Vec::new();
     for stmt in &function.block.stmts {
@@ -7024,15 +6799,12 @@ fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i128>)
     }
 }
 
-/// Whether an expression is just the named parameter, optionally
-/// behind a reference or parentheses. A field chain (`p.x`,
-/// `w.inner.x`) names the expanded parameter of that path.
+/// Whether an expression is just the named parameter, optionally behind a reference or parentheses.
 fn is_param_expr(expr: &RustExpr, param: &str) -> bool {
     axis_name(expr).is_some_and(|name| same_name(&name, param))
 }
 
-/// Which scrutinee slot is the named parameter. Remainder slots are
-/// not order cuts of the parameter, matching `year % 4 == 0`.
+/// Which scrutinee slot is the named parameter.
 enum LiteralSlot {
     Param,
     Other,
@@ -7188,19 +6960,6 @@ fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
 
 /// Read the tests in a tests source for the target signature.
 ///
-/// Reading is partial (redesign D25a): tests that do not call the
-/// target are ignored, readable assertions become cases, and tests
-/// that mention the target in a shape the reader does not model are
-/// reported as skipped with a reason, instead of rejecting the whole
-/// source. Assertions may be `assert_eq!` or `assert_ne!` with the
-/// call on either side, or `assert!` around a call (negated for
-/// `false`); trailing message arguments are ignored. Calls through
-/// a `use ... as ...` alias count as calls to the target, and a
-/// single-assertion helper function is inlined once at its call
-/// sites. Literal `let` bindings and literal `for` tables in a test
-/// function are evaluated statically (redesign D25b) before an
-/// assertion is read.
-///
 /// # Errors
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or
@@ -7219,10 +6978,6 @@ pub fn parse_tests(source: &str, target: &Signature) -> Result<ParsedTests, Fron
 }
 
 /// Read the tests embedded in an implementation source: `#[test]`
-/// functions at the top level, and everything inside `#[cfg(test)]`
-/// modules. Other items — the implementation itself — are not test
-/// code and are never read as helpers. The CLI unions this with
-/// [`parse_tests`] on the `--tests` file.
 ///
 /// # Errors
 ///
@@ -7240,10 +6995,7 @@ pub fn parse_embedded_tests(
     })
 }
 
-/// The names visible in one module of a tests source, resolved
-/// against the target: `use` aliases, single-assertion helpers that
-/// can be inlined, and functions that involve the target in a shape
-/// that cannot (whose call sites are reported as skipped).
+/// The names visible in one module of a tests source, resolved against the target: `use` aliases, single-assertion helpers that can be inlined, and functions that involve the target in a shape that cannot (whose call sites are reported as skipped).
 #[derive(Default)]
 struct Scope {
     /// Visible name → item name it refers to, one step.
@@ -7254,9 +7006,7 @@ struct Scope {
     tainted: HashSet<String>,
 }
 
-/// A non-`#[test]` function whose body is a single assertion
-/// involving the target: at a call site, its parameters are replaced
-/// by the call's arguments and the assertion is read as a case.
+/// A non-`#[test]` function whose body is a single assertion involving the target: at a call site, its parameters are replaced by the call's arguments and the assertion is read as a case.
 struct Helper {
     /// Parameter names in declaration order.
     params: Vec<String>,
@@ -7272,12 +7022,6 @@ struct TestReader<'a> {
 }
 
 /// Names bound by `let` and by `for` patterns in one test function.
-///
-/// `Expr` is spliced into later assertions in place of the name: a
-/// literal, a call of the target whose arguments were closed over
-/// this environment, or an unresolved right-hand side (so the
-/// assertion reader still sees the original shape and skips it).
-/// `Rows` is a literal table; it is not spliced into assertions.
 #[derive(Clone, Default)]
 struct Env {
     bindings: HashMap<String, Bound>,
@@ -7303,7 +7047,6 @@ impl Env {
     }
 
     /// Expressions that should replace names inside an assertion.
-    /// Tables are omitted: using the table's name is not a value.
     fn expr_map(&self) -> HashMap<String, RustExpr> {
         self.bindings
             .iter()
@@ -7337,9 +7080,7 @@ impl<'a> TestReader<'a> {
         self.skipped.push(SkippedTest { reason, test });
     }
 
-    /// Reads one module's items as a test context: the whole of a
-    /// tests file, or one module inside it, or a `#[cfg(test)]`
-    /// module of an implementation file.
+    /// Reads one module's items as a test context: the whole of a tests file, or one module inside it, or a `#[cfg(test)]` module of an implementation file.
     fn read_context(&mut self, items: &[Item]) {
         let mut scope = Scope::default();
         for item in items {
@@ -7378,9 +7119,7 @@ impl<'a> TestReader<'a> {
         }
     }
 
-    /// Reads the embedded tests of an implementation file: stray
-    /// top-level `#[test]` functions, and `#[cfg(test)]` modules
-    /// (which are full test contexts) wherever they appear.
+    /// Reads the embedded tests of an implementation file: stray top-level `#[test]` functions, and `#[cfg(test)]` modules (which are full test contexts) wherever they appear.
     fn read_embedded(&mut self, items: &[Item]) {
         let mut scope = Scope::default();
         for item in items {
@@ -7488,9 +7227,7 @@ impl<'a> TestReader<'a> {
         }
     }
 
-    /// Reads a statement-position call to a helper: inlinable
-    /// helpers are expanded once, uninlinable ones are skipped, and
-    /// any other call is setup code that does not mention the target.
+    /// Reads a statement-position call to a helper: inlinable helpers are expanded once, uninlinable ones are skipped, and any other call is setup code that does not mention the target.
     fn read_helper_call(&mut self, call: &ExprCall, scope: &Scope, test: &str, env: &Env) {
         let Some(name) = callee_name(&call.func) else {
             return;
@@ -7526,8 +7263,7 @@ impl<'a> TestReader<'a> {
         }
     }
 
-    /// Reads one assertion macro, optionally after substituting a
-    /// helper's parameters with its call-site arguments.
+    /// Reads one assertion macro, optionally after substituting a helper's parameters with its call-site arguments.
     fn read_assertion(
         &mut self,
         mac: &Macro,
@@ -7643,9 +7379,7 @@ impl<'a> TestReader<'a> {
         }
     }
 
-    /// Records a plain `assert!` whose condition involves the
-    /// target (or a helper involving it) in a shape other than a
-    /// direct, possibly negated call.
+    /// Records a plain `assert!` whose condition involves the target (or a helper involving it) in a shape other than a direct, possibly negated call.
     fn skip_unreadable_assert(&mut self, condition: &RustExpr, scope: &Scope, test: &str) {
         if self.mentions_expr(condition, scope) || calls_helper(condition, scope) {
             self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
@@ -7678,11 +7412,6 @@ impl<'a> TestReader<'a> {
     }
 
     /// Reads a target call's arguments as literal input values.
-    ///
-    /// A signature that was not expanded still takes one literal per
-    /// analysis parameter. An expanded argument is one source
-    /// argument; a struct, tuple, array, or shared reference flattens
-    /// into analysis order.
     fn read_inputs(&self, call: &ExprCall) -> Result<Vec<Value>, SkippedReason> {
         if self.target.arg_shapes.is_empty() {
             if call.args.len() != self.target.arity() {
@@ -7711,9 +7440,7 @@ impl<'a> TestReader<'a> {
         Ok(values)
     }
 
-    /// Binds a `let` into the environment. A literal table becomes
-    /// rows; anything else is closed over the current names and
-    /// stored as an expression to splice into later assertions.
+    /// Binds a `let` into the environment.
     fn bind_local(local: &syn::Local, env: &mut Env) {
         let Some(init) = &local.init else {
             forget_pattern(&local.pat, env);
@@ -7758,9 +7485,7 @@ impl<'a> TestReader<'a> {
         env.insert(owned, Bound::Expr(closed.clone()));
     }
 
-    /// Binds `(a, b) = (lit, lit)`. Returns false when the pattern or
-    /// the right-hand side is not that shape, so the caller can keep
-    /// the original expression for every name.
+    /// Binds `(a, b) = (lit, lit)`.
     fn bind_literal_tuple(pat: &Pat, closed: &RustExpr, env: &mut Env) -> bool {
         let Pat::Tuple(tuple) = peel_group(pat) else {
             return false;
@@ -7822,8 +7547,7 @@ impl<'a> TestReader<'a> {
         *env = outer;
     }
 
-    /// Binds one table row to the loop pattern. A row that is not a
-    /// literal of the pattern's shape is left unbound.
+    /// Binds one table row to the loop pattern.
     fn bind_row(pat: &Pat, row: &RustExpr, env: &mut Env) -> bool {
         let pat = peel_ref(pat);
         if let Some(name) = plain_ident(pat) {
@@ -7908,8 +7632,7 @@ fn close_expr(expr: &RustExpr, env: &Env) -> RustExpr {
     closed
 }
 
-/// Drops every name in the pattern so a later `let` without a value
-/// does not keep an earlier binding.
+/// Drops every name in the pattern so a later `let` without a value does not keep an earlier binding.
 fn forget_pattern(pat: &Pat, env: &mut Env) {
     let mut names = Vec::new();
     binding_names(pat, &mut names);
@@ -7918,9 +7641,7 @@ fn forget_pattern(pat: &Pat, env: &mut Env) {
     }
 }
 
-/// Points every name in the pattern at one expression. Used when a
-/// destructure cannot be read, so a later assertion still shows the
-/// original right-hand side.
+/// Points every name in the pattern at one expression.
 fn bind_pattern_to_expr(pat: &Pat, expr: &RustExpr, env: &mut Env) {
     let mut names = Vec::new();
     binding_names(pat, &mut names);
@@ -8013,8 +7734,7 @@ fn simple_ident(expr: &RustExpr) -> Option<String> {
     path.path.get_ident().map(ToString::to_string)
 }
 
-/// A scalar literal the assertion reader can accept: bool, integer
-/// (optionally negated), string, `None`, `Some(bool)`, or `Enum::Variant`.
+/// A scalar literal the assertion reader can accept: bool, integer (optionally negated), string, `None`, `Some(bool)`, or `Enum::Variant`.
 fn is_value_literal(expr: &RustExpr) -> bool {
     let expr = strip(expr);
     if let RustExpr::Unary(unary) = expr
@@ -8176,8 +7896,7 @@ fn assert_kind(mac: &Macro) -> Option<AssertionKind> {
     }
 }
 
-/// Whether a function carries an attribute whose path ends in the
-/// given name (`test`, `should_panic`, a framework's marker, ...).
+/// Whether a function carries an attribute whose path ends in the given name (`test`, `should_panic`, a framework's marker, ...).
 fn has_attr(function: &ItemFn, name: &str) -> bool {
     function.attrs.iter().any(|attr| {
         attr.path()
@@ -8187,15 +7906,12 @@ fn has_attr(function: &ItemFn, name: &str) -> bool {
     })
 }
 
-/// Whether a function is a test: any attribute path ending in
-/// `test`, which covers `#[test]` and framework spellings such as
-/// `#[tokio::test]`.
+/// Whether a function is a test: any attribute path ending in `test`, which covers `#[test]` and framework spellings such as `#[tokio::test]`.
 fn is_test_fn(function: &ItemFn) -> bool {
     has_attr(function, "test")
 }
 
-/// Attribute frameworks that generate or parameterize a test,
-/// with the reason their tests are skipped.
+/// Attribute frameworks that generate or parameterize a test, with the reason their tests are skipped.
 const TEST_FRAMEWORKS: [(&str, SkippedReason); 4] = [
     ("rstest", SkippedReason::MacroGenerated),
     ("case", SkippedReason::MacroGenerated),
@@ -8204,9 +7920,6 @@ const TEST_FRAMEWORKS: [(&str, SkippedReason); 4] = [
 ];
 
 /// Whether a function is read as a test rather than as a helper:
-/// a test, a `#[should_panic]` test, or a framework test. Framework
-/// tests usually carry no `#[test]` attribute of their own — the
-/// framework's attribute is what marks them.
 fn is_test_like(function: &ItemFn) -> bool {
     is_test_fn(function)
         || has_attr(function, "should_panic")
@@ -8215,10 +7928,7 @@ fn is_test_like(function: &ItemFn) -> bool {
             .any(|(framework, _)| has_attr(function, framework))
 }
 
-/// Collects the `use ... as ...` aliases of one module. The map
-/// records one step — visible name to the item name written before
-/// `as` — whatever path led to it, so `use super::super::f as g`
-/// makes `g` an alias of `f`.
+/// Collects the `use ... as ...` aliases of one module.
 fn collect_aliases(tree: &syn::UseTree, aliases: &mut HashMap<String, String>) {
     match tree {
         syn::UseTree::Rename(rename) => {
@@ -8234,10 +7944,7 @@ fn collect_aliases(tree: &syn::UseTree, aliases: &mut HashMap<String, String>) {
     }
 }
 
-/// Registers a non-test function in the scope: as an inlinable
-/// helper when its body is a single assertion involving the target,
-/// or as tainted when its body involves the target in any other
-/// shape (calls to it from tests are then reported as skipped).
+/// Registers a non-test function in the scope: as an inlinable helper when its body is a single assertion involving the target, or as tainted when its body involves the target in any other shape (calls to it from tests are then reported as skipped).
 fn register_helper(function: &ItemFn, scope: &mut Scope, target: &str) {
     let name = function.sig.ident.to_string();
     if let Some(helper) = single_assertion_helper(function, scope, target) {
@@ -8285,8 +7992,7 @@ fn single_assertion_helper(function: &ItemFn, scope: &Scope, target: &str) -> Op
     })
 }
 
-/// Whether a name, followed through the module's aliases, resolves
-/// to the target function.
+/// Whether a name, followed through the module's aliases, resolves to the target function.
 fn resolves_to_target(name: &str, scope: &Scope, target: &str) -> bool {
     let mut current: &str = name;
     for _ in 0..=scope.aliases.len() {
@@ -8301,10 +8007,7 @@ fn resolves_to_target(name: &str, scope: &Scope, target: &str) -> bool {
     false
 }
 
-/// The callee name of a direct call: the single identifier of the
-/// path, or its last segment for a qualified spelling such as
-/// `super::f` or a turbofish spelling such as `f::<i64>`.
-/// Parenthesized arguments and qualified-self paths do not resolve.
+/// The callee name of a direct call: the single identifier of the path, or its last segment for a qualified spelling such as `super::f` or a turbofish spelling such as `f::<i64>`.
 fn callee_name(func: &RustExpr) -> Option<String> {
     let RustExpr::Path(path) = func else {
         return None;
@@ -8324,8 +8027,7 @@ fn callee_name(func: &RustExpr) -> Option<String> {
     Some(segment.ident.to_string())
 }
 
-/// If an expression is a direct call to the target (through an
-/// alias, if any), the call itself.
+/// If an expression is a direct call to the target (through an alias, if any), the call itself.
 fn as_target_call<'e>(
     expr: &'e RustExpr,
     scope: &Scope,
@@ -8341,8 +8043,7 @@ fn as_target_call<'e>(
     resolves_to_target(&name, scope, target.name()).then_some(call)
 }
 
-/// Whether an expression is a call to a helper (inlinable or
-/// tainted) of the scope, directly or through an alias.
+/// Whether an expression is a call to a helper (inlinable or tainted) of the scope, directly or through an alias.
 fn calls_helper(expr: &RustExpr, scope: &Scope) -> bool {
     let RustExpr::Call(call) = strip(expr) else {
         return false;
@@ -8366,8 +8067,7 @@ fn strip(expr: &RustExpr) -> &RustExpr {
     }
 }
 
-/// Whether a token stream mentions the target, by name or through
-/// an alias, anywhere in its token trees.
+/// Whether a token stream mentions the target, by name or through an alias, anywhere in its token trees.
 fn tokens_mention_target(tokens: &proc_macro2::TokenStream, scope: &Scope, target: &str) -> bool {
     tokens.clone().into_iter().any(|tree| match tree {
         proc_macro2::TokenTree::Ident(ident) => {
@@ -8381,7 +8081,6 @@ fn tokens_mention_target(tokens: &proc_macro2::TokenStream, scope: &Scope, targe
 }
 
 /// Finds calls to the target (and macros whose tokens mention it)
-/// anywhere in the visited syntax.
 struct TargetMention<'a> {
     scope: &'a Scope,
     target: &'a str,
@@ -8405,8 +8104,7 @@ impl<'ast> Visit<'ast> for TargetMention<'_> {
     }
 }
 
-/// Replaces a helper's parameter names with the expressions of one
-/// call site.
+/// Replaces a helper's parameter names with the expressions of one call site.
 struct Substitution<'a> {
     values: &'a HashMap<String, RustExpr>,
 }
@@ -8430,9 +8128,7 @@ fn substitute(expr: &mut RustExpr, values: &HashMap<String, RustExpr>) {
     Substitution { values }.visit_expr_mut(expr);
 }
 
-/// Reads one declared argument according to its shape, consuming the
-/// analysis types that shape owns. The leftover types belong to the
-/// arguments that follow.
+/// Reads one declared argument according to its shape, consuming the analysis types that shape owns.
 fn read_shaped<'a>(
     argument: &RustExpr,
     shape: &ArgShape,
@@ -8454,8 +8150,7 @@ fn read_shaped<'a>(
     }
 }
 
-/// Reads `(literal, ...)` in element order, including a one-element
-/// tuple written with a trailing comma.
+/// Reads `(literal, ...)` in element order, including a one-element tuple written with a trailing comma.
 fn read_tuple_literal<'a>(
     argument: &RustExpr,
     elements: &[ArgShape],
@@ -8534,10 +8229,6 @@ fn read_ref_literal<'a>(
 }
 
 /// Reads `Name { field: literal, ... }` in declaration order.
-///
-/// `..` update syntax skips the case before the fields are checked,
-/// including when it appears inside a nested literal. A field written
-/// `Point { x, y }` has already had its names substituted.
 fn read_struct_literal<'a>(
     argument: &RustExpr,
     name: &str,
@@ -8584,9 +8275,7 @@ fn read_struct_literal<'a>(
     Ok((values, types))
 }
 
-/// Reads one call argument as a literal value of the parameter's
-/// type. Revised D8, as before: an out-of-domain integer is read
-/// like any other literal; the analyzer partitions by domain.
+/// Reads one call argument as a literal value of the parameter's type.
 fn input_value(argument: &RustExpr, ty: &Ty) -> Option<Value> {
     match ty {
         Ty::Bool => bool_literal(argument).ok().map(Value::Bool),
@@ -8640,9 +8329,7 @@ enum FloatPathKind {
     Infinity,
 }
 
-/// Reads one call argument. A recognized non-finite float is its own
-/// skip reason; anything else the literal reader declines is a
-/// non-literal argument.
+/// Reads one call argument.
 fn read_argument(argument: &RustExpr, ty: &Ty) -> Result<Value, SkippedReason> {
     if ty.is_float() && float_argument_is_non_finite(argument, ty) {
         return Err(SkippedReason::NotAFloatPoint);
@@ -8686,10 +8373,6 @@ fn float_observation_reason(expr: &RustExpr, ty: &Ty) -> &'static str {
 }
 
 /// A finite float literal of `width`, including a leading minus.
-///
-/// An integer token is [`FloatToken::Absent`]: `0` is not `0.0`.
-/// A suffix must be empty or name `width`. Overflow to infinity is
-/// [`FloatToken::NonFinite`].
 fn float_token_status(expr: &RustExpr, width: FloatWidth) -> FloatToken {
     match strip(expr) {
         RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
@@ -8785,8 +8468,7 @@ fn float_path_kind(path: &syn::Path) -> Option<FloatPathKind> {
     }
 }
 
-/// Whether `expr` observes an `f32` or `f64` parameter, including
-/// through a cast, a method, or arithmetic wrapped around it.
+/// Whether `expr` observes an `f32` or `f64` parameter, including through a cast, a method, or arithmetic wrapped around it.
 fn mentions_float_param(expr: &RustExpr, signature: &Signature) -> bool {
     match strip(expr) {
         RustExpr::Path(_) => float_param(expr, signature).is_some(),
@@ -8948,10 +8630,6 @@ fn expand_slice(name: &str, ty: &Type, enums: &[Ty]) -> Result<ExpandedParam, Fr
 }
 
 /// `Vec<T>` or, with [`SeqForm::RefVec`], the referent of `&Vec<T>`.
-///
-/// `Ok(None)` means `ty` is not a bare `Vec`. The sequence then uses
-/// the same carrier as `&[T]`: one argument, the slice projections,
-/// and [`SeqForm`] only for the signature, a suggestion, and the harness.
 fn try_expand_vec(
     name: &str,
     ty: &Type,
@@ -8965,10 +8643,6 @@ fn try_expand_vec(
 }
 
 /// The `T` of a single-segment `Vec<T>`.
-///
-/// A path that is not that name is `Ok(None)`, including `std::vec::Vec`.
-/// A `Vec` with a lifetime, a const, or any count other than one type
-/// argument is an error.
 fn vec_type_argument(ty: &Type) -> Result<Option<&Type>, FrontendError> {
     let Type::Path(path) = peel_type(ty) else {
         return Ok(None);
@@ -10214,8 +9888,7 @@ fn read_owned_vec(argument: &RustExpr, elem: &Ty) -> Result<Vec<Value>, SkippedR
     Err(SkippedReason::NonLiteralArguments)
 }
 
-/// `&vec![...]` or `&Vec::new()`. The `&` is the reference in `&Vec<T>`,
-/// not an extra borrow around an owned vector.
+/// `&vec![...]` or `&Vec::new()`.
 fn read_ref_vec(argument: &RustExpr, elem: &Ty) -> Result<Vec<Value>, SkippedReason> {
     let RustExpr::Reference(reference) = strip(argument) else {
         return Err(SkippedReason::NonLiteralArguments);
@@ -10246,8 +9919,6 @@ fn repeat_values(
 }
 
 /// `expr ; len`, with nothing left in the token stream.
-///
-/// `vec![0; 3]` is not an `ExprRepeat`. That form is `[0; 3]`.
 fn parse_vec_repeat(input: syn::parse::ParseStream<'_>) -> syn::Result<(RustExpr, RustExpr)> {
     let element = input.parse()?;
     input.parse::<Token![;]>()?;
@@ -10274,8 +9945,7 @@ fn values_of_vec_macro(expr: &RustExpr, elem: &Ty) -> Result<Vec<Value>, Skipped
     Ok(elements)
 }
 
-/// A bare `vec!` macro, not `std::vec!` and not a macro with arguments
-/// on the path.
+/// A bare `vec!` macro, not `std::vec!` and not a macro with arguments on the path.
 fn vec_macro(expr: &RustExpr) -> Option<&syn::ExprMacro> {
     let RustExpr::Macro(invocation) = strip(expr) else {
         return None;
@@ -10294,8 +9964,7 @@ fn vec_macro(expr: &RustExpr) -> Option<&syn::ExprMacro> {
     Some(invocation)
 }
 
-/// `Vec::new()`, `Vec::<T>::new()`, or the same call under a path
-/// prefix such as `std::vec::Vec::new()`. The call takes no arguments.
+/// `Vec::new()`, `Vec::<T>::new()`, or the same call under a path prefix such as `std::vec::Vec::new()`.
 fn is_vec_new_call(expr: &RustExpr) -> bool {
     let RustExpr::Call(call) = strip(expr) else {
         return false;
@@ -10325,7 +9994,6 @@ fn is_vec_new_call(expr: &RustExpr) -> bool {
 }
 
 /// A sequence literal that must be spliced into a later call:
-/// `vec!`, `Vec::new()`, or `&` of either.
 fn is_spliced_sequence(expr: &RustExpr) -> bool {
     let expr = strip(expr);
     if vec_macro(expr).is_some() || is_vec_new_call(expr) {

@@ -1,27 +1,16 @@
 //! Witnesses and emptiness for slice projections.
-//!
-//! A slice is not a new interval algebra. Length uses the integer
-//! axis, and the other projections are Boolean or three-state
-//! factors. This module only decides which of those cells are
-//! inhabited and what concrete slice stands for one.
 
 use crate::ir::{
     CmpOp, ElementPred, IntLimits, Polarity, QuantKind, RemKind, Ty, Value, integer_type_bounds,
 };
 
 /// Longest slice this module will allocate while looking for a witness.
-///
-/// A longer feasible length is reported as an emptiness that did not
-/// close, rather than allocated.
 const WITNESS_LEN_CAP: usize = 4096;
 
 /// How far around a cut to look for a remainder that the cut itself misses.
 const REM_SCAN: i128 = 128;
 
 /// Inclusive length bounds of one slice cell.
-///
-/// `hi` is `None` when the cell has no upper bound. `lo` is already
-/// clipped to zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LenRange {
     /// Smallest length in the cell.
@@ -76,9 +65,6 @@ pub(crate) struct QuantNeed {
 }
 
 /// The projections one product cell imposes on one slice.
-///
-/// `length` is `None` when the body never compared the length: every
-/// length from zero up is still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SliceProjection {
     /// Length interval, when the body compared `len`.
@@ -92,9 +78,6 @@ pub(crate) struct SliceProjection {
     /// Quantifier state, when the body has one `all` or `any`.
     pub quant: Option<QuantNeed>,
     /// Literal indices pinned to a representative element.
-    ///
-    /// Applied after the other projections. An index past the length
-    /// makes that length impossible.
     pub index_pins: Vec<(u32, Value)>,
 }
 
@@ -123,13 +106,7 @@ impl SliceProjection {
     }
 }
 
-/// A concrete slice for `projection`, or `Ok(None)` when every length
-/// in the cell is impossible.
-///
-/// # Errors
-///
-/// Returns an error when the cell is not proved empty and no witness
-/// was found. The message says that emptiness did not close.
+/// A concrete slice for `projection`, or `Ok(None)` when every length in the cell is impossible.
 pub(crate) fn witness_slice(
     elem: &Ty,
     projection: &SliceProjection,
@@ -153,9 +130,6 @@ pub(crate) fn witness_slice(
 }
 
 /// A slice of exactly `len` elements satisfying `projection`.
-///
-/// The length interval in `projection` is ignored. `None` means this
-/// length cannot be built, including when the search does not close.
 #[must_use]
 pub(crate) fn witness_at_len(
     elem: &Ty,
@@ -174,8 +148,6 @@ pub(crate) fn witness_at_len(
 }
 
 /// `len` copies of a zero element (`false` for `bool`).
-///
-/// Used for length suggestions that carry no other projection.
 #[must_use]
 pub(crate) fn length_fill(elem: &Ty, len: usize) -> Option<Vec<Value>> {
     if len > WITNESS_LEN_CAP {
@@ -186,9 +158,6 @@ pub(crate) fn length_fill(elem: &Ty, len: usize) -> Option<Vec<Value>> {
 }
 
 /// Whether `elements` is sorted in the element type's standard order.
-///
-/// The order is non-decreasing `<=`. Duplicates count as sorted.
-/// An empty slice and a one-element slice are sorted.
 #[must_use]
 pub(crate) fn is_sorted(elements: &[Value]) -> bool {
     elements.windows(2).all(|pair| {
@@ -203,7 +172,6 @@ pub(crate) fn is_sorted(elements: &[Value]) -> bool {
 }
 
 /// The quantifier's discrete state for this slice: `0` empty, `1`
-/// positive, `2` negative.
 #[must_use]
 pub(crate) fn quant_code(elements: &[Value], kind: QuantKind, pred: &ElementPred) -> i128 {
     if elements.is_empty() {
@@ -249,8 +217,7 @@ pub(crate) fn pred_holds(pred: &ElementPred, value: &Value) -> bool {
     }
 }
 
-/// Order cuts of an element predicate, in the same sense as an
-/// integer parameter's comparison flips.
+/// Order cuts of an element predicate, in the same sense as an integer parameter's comparison flips.
 #[must_use]
 pub(crate) fn pred_flips(pred: &ElementPred) -> Vec<i128> {
     let mut flips = Vec::new();
@@ -272,8 +239,7 @@ pub(crate) fn pred_rems(pred: &ElementPred) -> Vec<(i64, i64, RemKind)> {
     atoms
 }
 
-/// Whether the predicate mentions a remainder. Those are not constant
-/// between order cuts, so a failed witness search stays undecided.
+/// Whether the predicate mentions a remainder.
 #[must_use]
 pub(crate) fn pred_has_rem(pred: &ElementPred) -> bool {
     match pred {
@@ -491,9 +457,7 @@ fn push_len(lengths: &mut Vec<usize>, value: i128) {
     }
 }
 
-/// `lo` and `lo + 1` and `hi` cover the whole interval when it has at
-/// most three lengths, or when it is a single open-ended attempt that
-/// later fails for a reason that longer slices cannot repair.
+/// `lo` and `lo + 1` and `hi` cover the whole interval when it has at most three lengths, or when it is a single open-ended attempt that later fails for a reason that longer slices cannot repair.
 fn range_fully_tried(lo: i128, hi: Option<i128>) -> bool {
     let Some(limit) = hi else {
         return true;

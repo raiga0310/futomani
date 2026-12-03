@@ -327,9 +327,7 @@ fn remainder(value: i128, modulus: i64, kind: RemKind) -> i128 {
     }
 }
 
-/// Enumerate Boolean assignments in binary counting order, with the first
-/// parameter as the most significant bit and false before true. Arity must
-/// be 1 through 4.
+/// Enumerate Boolean assignments in binary counting order, with the first parameter as the most significant bit and false before true.
 ///
 /// # Panics
 ///
@@ -348,10 +346,7 @@ pub fn inputs(arity: usize) -> impl Iterator<Item = Vec<bool>> {
     })
 }
 
-/// Enumerate the input domain for the given parameter types, as the
-/// cartesian product of each type's values in [`Ty::values`] order.
-/// The first parameter varies slowest, matching [`inputs`] for
-/// all-Boolean signatures.
+/// Enumerate the input domain for the given parameter types, as the cartesian product of each type's values in [`Ty::values`] order.
 #[must_use]
 pub fn assignments(types: &[Ty]) -> Vec<Vec<Value>> {
     let mut rows = vec![Vec::new()];
@@ -381,8 +376,7 @@ pub fn behavior(expr: &Expr, rows: &[Vec<Value>]) -> Vec<bool> {
     rows.iter().map(|row| eval(expr, row)).collect()
 }
 
-/// Evaluate a value expression whose variable indices are valid for
-/// the supplied inputs.
+/// Evaluate a value expression whose variable indices are valid for the supplied inputs.
 ///
 /// # Panics
 ///
@@ -394,8 +388,7 @@ pub fn eval_value(expr: &ValueExpr, inputs: &[Value]) -> Value {
     try_eval_value(expr, inputs).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// Evaluate a value expression, returning an error when arithmetic
-/// overflows or divides by zero.
+/// Evaluate a value expression, returning an error when arithmetic overflows or divides by zero.
 ///
 /// # Errors
 ///
@@ -488,8 +481,7 @@ pub fn eval_arith(arith: &Arith, inputs: &[Value]) -> Result<i128, String> {
     }
 }
 
-/// The outputs of a value expression over a whole domain, in the
-/// domain's row order.
+/// The outputs of a value expression over a whole domain, in the domain's row order.
 #[must_use]
 pub fn value_behavior(expr: &ValueExpr, domain: &[Vec<Value>]) -> Vec<Value> {
     domain.iter().map(|row| eval_value(expr, row)).collect()

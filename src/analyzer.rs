@@ -37,10 +37,7 @@ pub struct Contradiction {
     pub inputs: Vec<Value>,
     /// Distinct outputs required for those arguments.
     pub expected_values: Vec<Value>,
-    /// Outputs a negative test (`assert_ne!`) excludes for these
-    /// arguments that a positive test also requires: the clash
-    /// between requiring a value and excluding it. Omitted from
-    /// JSON when empty.
+    /// Outputs a negative test (`assert_ne!`) excludes for these arguments that a positive test also requires: the clash between requiring a value and excluding it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excluded_values: Vec<Value>,
 }
@@ -52,17 +49,12 @@ pub struct ConsistencyEvidence {
     pub duplicate_count: usize,
     /// Contradictory inputs in domain order.
     pub contradictions: Vec<Contradiction>,
-    /// Tests whose inputs fall outside the precondition domain, in
-    /// file order. The function makes no promise there, so these are
-    /// reported as a consistency violation and excluded from the other
-    /// checks. Omitted from JSON when empty.
+    /// Tests whose inputs fall outside the precondition domain, in file order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outside_domain: Vec<Vec<Value>>,
 }
 
-/// Realisability carries no evidence beyond its status and
-/// reason: the candidates that realise the tests, when any do,
-/// are sufficiency's evidence.
+/// Realisability carries no evidence beyond its status and reason: the candidates that realise the tests, when any do, are sufficiency's evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RealisabilityEvidence;
 
@@ -73,12 +65,9 @@ pub struct FailingTest {
     pub inputs: Vec<Value>,
     /// Observed implementation output.
     pub implementation_output: Value,
-    /// Output required by the test (or excluded by it, when the
-    /// test is negative).
+    /// Output required by the test (or excluded by it, when the test is negative).
     pub expected: Value,
     /// The failing test was a negative expectation (`assert_ne!`):
-    /// the implementation failed by producing the excluded value.
-    /// Omitted from JSON when false.
     #[serde(skip_serializing_if = "is_false")]
     pub negative: bool,
 }
@@ -105,8 +94,7 @@ pub struct DistinguishingTest {
     pub expected_value_guidance: &'static str,
 }
 
-/// The smallest visited expression for a particular output column
-/// of a valued candidate.
+/// The smallest visited expression for a particular output column of a valued candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValuedRepresentative {
     /// Expression rendered with the target's parameter names.
@@ -121,29 +109,24 @@ pub struct ValuedRepresentative {
 pub enum SufficiencyEvidence {
     /// A representative for the single passing table.
     Unique(Representative),
-    /// A representative for the single passing output column of a
-    /// valued candidate class.
+    /// A representative for the single passing output column of a valued candidate class.
     UniqueValued(ValuedRepresentative),
     /// A distinguishing input for two passing tables.
     Ambiguous(DistinguishingTest),
 }
 
-/// The grammar of a candidate class, as a closed set so report
-/// rendering matches on the grammar instead of comparing its
-/// wording.
+/// The grammar of a candidate class, as a closed set so report rendering matches on the grammar instead of comparing its wording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grammar {
     /// Boolean parameters only.
     Boolean,
     /// Typed parameters with point predicates against their values.
     PointPredicates,
-    /// Integer parameters: point and ordering predicates against
-    /// the domains' cut points.
+    /// Integer parameters: point and ordering predicates against the domains' cut points.
     OrderingPredicates,
     /// A valued return whose `if` conditions use point predicates.
     Valued,
-    /// A valued return whose `if` conditions also use ordering
-    /// predicates.
+    /// A valued return whose `if` conditions also use ordering predicates.
     ValuedOrderingPredicates,
 }
 
@@ -178,9 +161,7 @@ pub struct CandidateClass {
     pub arity: usize,
 }
 
-/// An integer parameter's domain, read from the function's
-/// precondition guards and echoed so reports state
-/// the range every guarantee is relative to.
+/// An integer parameter's domain, read from the function's precondition guards and echoed so reports state the range every guarantee is relative to.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct DeclaredDomain {
     /// Name of the integer parameter.
@@ -193,22 +174,15 @@ pub struct DeclaredDomain {
     pub max: i128,
 }
 
-/// An integer parameter's inferred domain: the rows the analysis
-/// ranges over, echoed so reports state what was inferred and
-/// from what. The rows are the cut points — the literals the
-/// tests and the body compare against the parameter — plus one
-/// representative of each interval between them.
+/// An integer parameter's inferred domain: the rows the analysis ranges over, echoed so reports state what was inferred and from what.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct InferredDomain {
     /// Name of the integer parameter.
     pub parameter: String,
-    /// The rows in ascending order: cut points and interval
-    /// representatives.
+    /// The rows in ascending order: cut points and interval representatives.
     #[serde(serialize_with = "crate::ir::serialize_ints")]
     pub points: Vec<i128>,
-    /// The cut points in ascending order. Omitted from JSON when
-    /// there are none (no literal was ever compared against the
-    /// parameter).
+    /// The cut points in ascending order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[serde(serialize_with = "crate::ir::serialize_ints")]
     pub cut_points: Vec<i128>,
@@ -220,35 +194,19 @@ pub struct Metadata {
     /// Identifier of the implementation under analysis.
     pub function_name: String,
     /// Rendered target declaration used in reported witnesses.
-    ///
-    /// For a generic target this is the source declaration, type
-    /// parameters included. [`Self::concrete_signature`] is what the
-    /// checks ran on.
     pub signature: String,
-    /// Signature after type parameters were replaced by types inferred
-    /// from the tests. Absent for a non-generic target, and omitted
-    /// from JSON in that case so earlier reports are unchanged.
+    /// Signature after type parameters were replaced by types inferred from the tests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concrete_signature: Option<String>,
     /// Parameter names in signature order.
     pub parameters: Vec<String>,
-    /// Domains of integer parameters, in signature order, as read
-    /// from the function's precondition guards.
-    /// Empty for signatures without integer parameters, and omitted
-    /// from JSON in that case so earlier reports are unchanged.
+    /// Domains of integer parameters, in signature order, as read from the function's precondition guards.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<DeclaredDomain>,
     /// Inferred domains of integer parameters, in signature order.
-    /// Empty when every integer domain was stated by a precondition
-    /// guard, and omitted from JSON in that case so earlier reports
-    /// are unchanged.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inferred_domains: Vec<InferredDomain>,
-    /// Tests that mention the target but could not be read as
-    /// cases, in source order. The checks ran on the readable
-    /// cases only. Empty when every mentioning test was read, and
-    /// omitted from JSON in that case so earlier reports are
-    /// unchanged.
+    /// Tests that mention the target but could not be read as cases, in source order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_tests: Vec<SkippedTest>,
     /// Grammar, node bound, and arity used during enumeration.
@@ -286,12 +244,10 @@ pub struct ClassSufficiency {
     pub guarantee_scope: &'static str,
 }
 
-/// Anchored diagnosis, with the candidate checks kept for callers that
-/// still pass a candidate space.
+/// Anchored diagnosis, with the candidate checks kept for callers that still pass a candidate space.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Analysis {
-    /// Whether the tests contradict each other or assert behavior
-    /// outside the precondition domain.
+    /// Whether the tests contradict each other or assert behavior outside the precondition domain.
     pub consistency: Check<ConsistencyEvidence>,
     /// Whether the tests contradict a constant cell of the decomposition.
     pub anchored_feasibility: Check<AnchoredEvidence>,
@@ -306,32 +262,23 @@ pub struct Analysis {
     pub partition_determination: Option<Check<AnchoredEvidence>>,
     /// The decomposition the anchored checks are relative to.
     pub decomposition: Decomposition,
-    /// Whether some candidate in the candidate class realises the
-    /// in-domain tests. Omitted from reports; use [`ClassSufficiency`]
-    /// when the enumeration was requested.
+    /// Whether some candidate in the candidate class realises the in-domain tests.
     #[serde(skip)]
     pub realisability: Check<RealisabilityEvidence>,
     /// Whether passing candidates determine one truth table.
-    /// Omitted from reports unless [`Analysis::publish_class_sufficiency`]
-    /// copies it into [`Analysis::class_sufficiency`].
     #[serde(skip)]
     pub sufficiency: Check<Option<SufficiencyEvidence>>,
-    /// Candidate enumeration, present only after
-    /// [`Analysis::publish_class_sufficiency`].
+    /// Candidate enumeration, present only after [`Analysis::publish_class_sufficiency`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_sufficiency: Option<ClassSufficiency>,
     /// Whether the implementation body passes the tests.
     pub implementation_conformance: Check<Option<FailingTest>>,
     /// Target signature, candidate scope, and completeness of exploration.
     pub metadata: Metadata,
-    /// `C_k` wording for the class-sufficiency section. Not part of the
-    /// anchored verdict.
+    /// `C_k` wording for the class-sufficiency section.
     #[serde(skip)]
     pub class_guarantee_scope: &'static str,
-    /// Results of the opt-in execution layer (redesign D24), when
-    /// it ran. Execution is a development trace: it never feeds back
-    /// into the checks above, and the field is omitted from JSON when
-    /// execution did not run.
+    /// Results of the opt-in execution layer, when it ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionSection>,
 }
@@ -371,8 +318,7 @@ impl Check<AnchoredEvidence> {
 }
 
 impl Analysis {
-    /// Copy the candidate checks into the report section. The anchored
-    /// verdict is left as it is.
+    /// Copy the candidate checks into the report section.
     pub fn publish_class_sufficiency(&mut self) {
         self.class_sufficiency = Some(ClassSufficiency {
             note: CLASS_SUFFICIENCY_NOTE,
@@ -542,20 +488,6 @@ impl Metadata {
 
 /// Diagnose a suite against a signature, an optional supported body, and a candidate space.
 ///
-/// Supply the frontend reason in `body` when the implementation cannot be lowered.
-/// Tests must use the signature's arity. Candidate representatives arrive by increasing size.
-///
-/// `skipped` holds the tests that mention the target but could not
-/// be read; the checks run on `tests` alone. When no test could be
-/// read but some were skipped, consistency and sufficiency report
-/// that instead of the verdicts a genuinely empty suite earns
-/// (redesign D28).
-///
-/// Consistency is judged from the tests alone, without enumerating
-/// the domain, so it is reported even when the domain's rows
-/// exceed the candidate cap; realisability and sufficiency are
-/// Unsupported in that case.
-///
 /// # Panics
 ///
 /// Panics if the candidate space or any test has a different arity from the
@@ -635,11 +567,7 @@ pub fn analyze(
     )
 }
 
-/// Diagnose a suite against a signature with a non-Boolean return
-/// type, an optional supported body, and a valued candidate space.
-///
-/// The checks mirror [`analyze`], with behaviors compared as
-/// output columns of values instead of truth tables.
+/// Diagnose a suite against a signature with a non-Boolean return type, an optional supported body, and a valued candidate space.
 ///
 /// # Panics
 ///
@@ -722,10 +650,6 @@ pub fn analyze_valued(
 
 /// Diagnose without enumerating candidates.
 ///
-/// The candidate fields stay unrequested and are omitted from the
-/// report. Pass a space to [`analyze`] or [`analyze_valued`] and then
-/// [`Analysis::publish_class_sufficiency`] to add that section.
-///
 /// # Panics
 ///
 /// Panics if a test arity differs from the signature, under the same
@@ -803,8 +727,7 @@ struct PreparedSuite {
     unreadable: bool,
 }
 
-/// Drops slices that are shorter than an unguarded index, and treats
-/// a suite emptied only by that exclusion as readable.
+/// Drops slices that are shorter than an unguarded index, and treats a suite emptied only by that exclusion as readable.
 fn prepare_suite(
     signature: &Signature,
     body: Result<&Body, &str>,
@@ -856,10 +779,7 @@ fn suite_gate(
     }
 }
 
-/// Redesign D28: tests mention the target, but none could be read,
-/// so the suite is not empty — it is unreadable. Consistency stays
-/// Unknown and says so, rather than reporting the verdict a
-/// genuinely empty suite earns.
+/// Tests mention the target, but none could be read, so the suite is not empty — it is unreadable.
 fn no_readable_reason(signature: &Signature, skipped: &[SkippedTest]) -> String {
     format!(
         "No readable tests: all {} test(s) mentioning `{}` were skipped ({}).",
@@ -869,9 +789,7 @@ fn no_readable_reason(signature: &Signature, skipped: &[SkippedTest]) -> String 
     )
 }
 
-/// A parameter whose type claims no upper bound and that no guard
-/// or literal bounded. Candidate checks must not treat its empty
-/// row set as a vacuously satisfied domain.
+/// A parameter whose type claims no upper bound and that no guard or literal bounded.
 fn unclaimed_bound_reason(signature: &Signature) -> Option<String> {
     signature
         .params()
@@ -883,18 +801,14 @@ fn unclaimed_bound_reason(signature: &Signature) -> Option<String> {
         })
 }
 
-/// Why realisability and sufficiency cannot run: the domain's
-/// rows exceed the cap the candidate checks range over.
+/// Why realisability and sufficiency cannot run: the domain's rows exceed the cap the candidate checks range over.
 fn over_cap_reason(domain_size: usize) -> String {
     format!(
         "The input domain has {domain_size} rows, more than the maximum of 64 the candidate checks range over."
     )
 }
 
-/// The consistency verdict on the evidence alone: revised D8
-/// makes a test outside the precondition domain a violation of
-/// the suite — the function makes no promise there — while the
-/// remaining checks proceed on the in-domain tests.
+/// The consistency verdict on the evidence alone: a test outside the precondition domain a violation of the suite — the function makes no promise there — while the remaining checks proceed on the in-domain tests.
 fn consistency_verdict(evidence: ConsistencyEvidence) -> Check<ConsistencyEvidence> {
     if evidence.outside_domain.is_empty() {
         Check::new(Satisfied, evidence)
@@ -907,14 +821,7 @@ fn consistency_verdict(evidence: ConsistencyEvidence) -> Check<ConsistencyEviden
     }
 }
 
-/// Partitions the suite by the analysis domain without enumerating
-/// it: a test is in-domain when every input belongs to its
-/// parameter's domain and the precondition read from the body's
-/// guards (when there is one) holds on the inputs. Returns the
-/// in-domain tests and the inputs of the tests left outside.
-///
-/// Membership replaces row enumeration so consistency can be
-/// judged even when the domain's rows exceed the candidate cap.
+/// Partitions the suite by the analysis domain without enumerating it: a test is in-domain when every input belongs to its parameter's domain and the precondition read from the body's guards (when there is one) holds on the inputs.
 fn partition_tests(signature: &Signature, tests: &[TestCase]) -> (Vec<TestCase>, Vec<Vec<Value>>) {
     let in_domain = |test: &TestCase| {
         signature
@@ -939,22 +846,13 @@ fn partition_tests(signature: &Signature, tests: &[TestCase]) -> (Vec<TestCase>,
     (tests, outside_domain)
 }
 
-/// What the in-domain tests require per input: the required value
-/// of positive tests, and the values negative tests exclude. An
-/// input with several required values, or one that is both required
-/// and excluded, is a contradiction; it is reported as evidence and
-/// never reaches the candidate checks, so `required` keeps one
-/// value per input.
+/// What the in-domain tests require per input: the required value of positive tests, and the values negative tests exclude.
 struct Expectations<'a> {
     required: BTreeMap<&'a [Value], Value>,
     excluded: BTreeMap<&'a [Value], BTreeSet<Value>>,
 }
 
-/// Groups the in-domain tests into expectations per input, counting
-/// duplicates and collecting contradictions as consistency evidence.
-/// A duplicate is an exact repeat: same inputs, same value, same
-/// polarity. A positive and a negative case for one value are not
-/// duplicates — they contradict each other.
+/// Groups the in-domain tests into expectations per input, counting duplicates and collecting contradictions as consistency evidence.
 fn expectations_and_evidence<'a>(
     signature: &Signature,
     tests: &'a [TestCase],
@@ -1019,9 +917,7 @@ struct RecordedChecks {
     conformance: Check<Option<FailingTest>>,
 }
 
-/// Records the anchored check outcomes on the metadata and assembles
-/// the analysis. Candidate statuses stay on the struct for callers
-/// that passed a space, and are not part of the verdict list.
+/// Records the anchored check outcomes on the metadata and assembles the analysis.
 fn finish(
     mut metadata: Metadata,
     domain_size: usize,
@@ -1158,9 +1054,7 @@ fn check_implementation_valued(
     Check::new(Satisfied, None)
 }
 
-/// Enumerates the analysis domain: every assignment of the parameter
-/// types, filtered by the signature's precondition when one was read
-/// from the body's guards.
+/// Enumerates the analysis domain: every assignment of the parameter types, filtered by the signature's precondition when one was read from the body's guards.
 fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
     let rows = assignments(signature.param_types());
     match signature.precondition() {
@@ -1287,8 +1181,7 @@ fn check_candidates(
     (Check::new(Satisfied, RealisabilityEvidence), sufficiency)
 }
 
-/// The valued counterpart of [`check_candidates`]: behaviors are
-/// output columns of values, compared against the same expectations.
+/// The valued counterpart of [`check_candidates`]: behaviors are output columns of values, compared against the same expectations.
 fn check_candidates_valued(
     signature: &Signature,
     space: &ValuedCandidateSpace,

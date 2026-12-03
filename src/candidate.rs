@@ -31,10 +31,7 @@ impl CandidateSpace {
         self.truncated
     }
 
-    /// Returns whether exploration was skipped entirely because
-    /// the domain has more rows than the candidate checks range
-    /// over. The space then holds no candidates and visited
-    /// nothing; the domain size still reports the row count.
+    /// Returns whether exploration was skipped entirely because the domain has more rows than the candidate checks range over, as in [`CandidateSpace::over_cap`].
     #[must_use]
     pub fn over_cap(&self) -> bool {
         self.over_cap
@@ -67,16 +64,11 @@ struct Entry {
     table: u16,
 }
 
-/// Enumerate by increasing node count for arity 1 through 4. At size one,
-/// visit false, true, then variables in parameter order. At larger sizes,
-/// visit negations in operand order, then binary expressions by increasing
-/// left operand size, left operand order, and right operand order, visiting
-/// AND before OR for each pair. Operand order is the original structural order.
-/// The limit counts expressions before truth-table deduplication.
+/// The output column of one valued node over the domain rows.
 ///
 /// # Panics
 ///
-/// Panics if arity is outside 1 through 4.
+/// Panics if there are no parameters.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together. Operand sizes reference completed layers, whose ranges contain only initialized entries."
@@ -248,13 +240,6 @@ fn typed_leaves(types: &[Ty]) -> Vec<TypedNode> {
 }
 
 /// The size-three atoms of the typed grammar, in parameter order.
-/// Each predicate constant contributes a point predicate; an
-/// integer constant (always one of the parameter domain's cut
-/// points) also contributes the four ordering predicates against
-/// it, in `<`, `<=`, `>`, `>=` order. Representatives of the
-/// intervals between cut points never appear here: an ordering or
-/// equality predicate against a representative would not be
-/// constant on the interval it samples.
 fn typed_predicates(types: &[Ty]) -> Vec<TypedNode> {
     types
         .iter()
@@ -281,42 +266,14 @@ fn typed_predicates(types: &[Ty]) -> Vec<TypedNode> {
         .collect()
 }
 
-/// The number of domain rows for the given parameter types, or
-/// `None` when the product overflows. Callers compare it against
-/// the 64-row cap before enumerating anything: the product itself
-/// is computed from row counts, so an over-cap domain is detected
-/// without building its assignments.
+/// The number of domain rows for the given parameter types, or `None` when the product overflows.
 fn row_product(types: &[Ty]) -> Option<u64> {
     types
         .iter()
         .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()))
 }
 
-/// Enumerate bounded Boolean expressions over typed parameters, for
-/// signatures that are not all-Boolean. The domain is the cartesian
-/// product of the parameter types' rows, and each expression's
-/// behavior is a bitset over those rows.
-///
-/// Size-one leaves are the Boolean literals and the Boolean parameters.
-/// A predicate counts as three nodes and is visited at size three,
-/// before negations and binary expressions of that size: a point
-/// predicate `param == constant` for each predicate constant, and —
-/// for an integer parameter — the four ordering predicates against
-/// each cut point. Otherwise the visiting order mirrors [`generate`]:
-/// by increasing node count, negations in operand order, then binary
-/// expressions by increasing left operand size, left operand order,
-/// and right operand order, visiting AND before OR for each pair. The
-/// limit counts expressions before behavior deduplication.
-///
-/// A domain with more than 64 rows is not enumerated at all: the
-/// returned space is marked [`CandidateSpace::over_cap`] and holds
-/// no candidates, so the candidate checks report Unsupported while
-/// the row-independent checks still run.
-///
-/// A struct, tuple, or array parameter can expand into more than four
-/// field paths. The generator follows that list; the 64-row cap is
-/// what stops a product that is too large. The all-Boolean
-/// [`generate`] stays at four parameters because its tables are `u16`.
+/// The output column of one valued node over the domain rows.
 ///
 /// # Panics
 ///
@@ -423,8 +380,7 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
     space
 }
 
-/// Exploration counts shared by the Boolean and valued candidate
-/// spaces, for report metadata.
+/// Exploration counts shared by the Boolean and valued candidate spaces, for report metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SpaceSummary {
     /// Inclusive upper bound on candidate expression size.
@@ -454,8 +410,7 @@ impl CandidateSpace {
     }
 }
 
-/// The result of enumerating valued candidates: one smallest
-/// expression per distinct output column over the full type domain.
+/// The result of enumerating valued candidates: one smallest expression per distinct output column over the full type domain.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValuedCandidateSpace {
     pub(crate) arity: usize,
@@ -469,8 +424,7 @@ pub struct ValuedCandidateSpace {
 }
 
 impl ValuedCandidateSpace {
-    /// Returns the earliest expression for each visited output
-    /// column, in enumeration order.
+    /// Returns the earliest expression for each visited output column, in enumeration order.
     #[must_use]
     pub fn candidates(&self) -> &[ValueExpr] {
         &self.candidates
@@ -482,9 +436,7 @@ impl ValuedCandidateSpace {
         self.truncated
     }
 
-    /// Returns whether exploration was skipped entirely because
-    /// the domain has more rows than the candidate checks range
-    /// over, as in [`CandidateSpace::over_cap`].
+    /// Returns whether exploration was skipped entirely because the domain has more rows than the candidate checks range over, as in [`CandidateSpace::over_cap`].
     #[must_use]
     pub fn over_cap(&self) -> bool {
         self.over_cap
@@ -526,25 +478,7 @@ struct ValuedEntry {
     outputs: Vec<Value>,
 }
 
-/// Enumerate bounded value expressions for a non-Boolean return
-/// type. Leaves are the given constants (for an integer return, the
-/// values appearing in the tests and the body; for finite return
-/// types, every value of the type) and each parameter whose type is
-/// the return type. Larger expressions are `if` conditionals whose
-/// conditions come from the Boolean candidate enumeration over the
-/// same parameters, at one plus the condition's size plus both
-/// branches' sizes. Visiting order is by increasing size, then by
-/// increasing condition size and then-branch size, with conditions
-/// and branches in their own enumeration order. The limit counts
-/// expressions before output deduplication.
-///
-/// A domain with more than 64 rows is not enumerated at all, as in
-/// [`generate_typed`]: the returned space is marked
-/// [`ValuedCandidateSpace::over_cap`] and holds no candidates.
-///
-/// A struct, tuple, or array parameter can expand into more than four
-/// field paths, as in [`generate_typed`]. The 64-row cap still skips
-/// enumeration.
+/// The output column of one valued node over the domain rows.
 ///
 /// # Panics
 ///
@@ -667,15 +601,10 @@ pub fn generate_valued(
     space
 }
 
-/// Boolean candidate conditions grouped by node count, each with
-/// its truth table over the valued domain rows.
+/// Boolean candidate conditions grouped by node count, each with its truth table over the valued domain rows.
 type ConditionPool = Vec<Vec<(Expr, Vec<bool>)>>;
 
-/// The condition pool for valued generation: Boolean candidates
-/// over the same parameters, grouped by node count, each with its
-/// truth table over the same rows the valued outputs range over.
-/// Also returns whether the Boolean exploration truncated, which
-/// truncates the valued exploration too.
+/// The condition pool for valued generation: Boolean candidates over the same parameters, grouped by node count, each with its truth table over the same rows the valued outputs range over.
 fn condition_pool(
     types: &[Ty],
     rows: &[Vec<Value>],
@@ -717,6 +646,10 @@ fn to_value_expr(node: &ValuedNode, entries: &[ValuedEntry]) -> ValueExpr {
 }
 
 /// The output column of one valued node over the domain rows.
+///
+/// # Panics
+///
+/// Panics if there are no parameters.
 #[expect(
     clippy::indexing_slicing,
     reason = "Branch indices reference completed layers, whose entries are all initialized, as in generate_valued."

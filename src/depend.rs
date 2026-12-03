@@ -1,8 +1,4 @@
 //! Length guards that decide where a literal slice index is live.
-//!
-//! A guard is a length fact the expression has already established
-//! before the index is evaluated. An index with no such fact puts
-//! every shorter length outside the function domain.
 
 use std::collections::BTreeMap;
 
@@ -44,14 +40,7 @@ struct IndexRead {
     min_len: Option<i128>,
 }
 
-/// Plans for every literal index in `body`, plus the domain floor of
-/// each slice that has an unguarded read.
-///
-/// # Errors
-///
-/// Returns an extraction limit when more than [`MAX_LITERAL_INDICES`]
-/// distinct indices appear, and an undetermined limit when a floor
-/// does not fit in `i128`.
+/// Plans for every literal index in `body`, plus the domain floor of each slice that has an unguarded read.
 pub(crate) fn index_plans(
     signature: &Signature,
     body: &Body,
@@ -71,8 +60,7 @@ pub(crate) fn index_plans(
     group_reads(reads)
 }
 
-/// Domain floors: parameter index to the shortest length still inside
-/// the function. Empty when every index read is guarded.
+/// Domain floors: parameter index to the shortest length still inside the function.
 pub(crate) fn domain_floors(plans: &[IndexPlan]) -> BTreeMap<usize, i128> {
     let mut floors = BTreeMap::new();
     for plan in plans {
@@ -88,9 +76,6 @@ pub(crate) fn domain_floors(plans: &[IndexPlan]) -> BTreeMap<usize, i128> {
 }
 
 /// Removes tests whose slice is shorter than an unguarded index.
-///
-/// Those inputs are outside the function domain. The skip reason says
-/// the slice is too short for the index.
 pub(crate) fn without_short_slices(
     floors: &BTreeMap<usize, i128>,
     tests: &[TestCase],

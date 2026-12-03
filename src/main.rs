@@ -38,9 +38,7 @@ enum Command {
 struct AnalyzeArgs {
     #[arg(long)]
     implementation: PathBuf,
-    /// File with #[test] functions. Tests are also read from
-    /// #[cfg(test)] modules in the implementation file; the two
-    /// sources are combined, this file's cases first.
+    /// File with #[test] functions.
     #[arg(long)]
     tests: PathBuf,
     #[arg(long)]
@@ -54,33 +52,19 @@ struct AnalyzeArgs {
     /// Control ANSI styling for text reports.
     #[arg(long, value_enum, default_value = "auto")]
     color: Color,
-    /// Execute the target function in a generated harness and append
-    /// a development trace. The trace is not part of the verdict and
-    /// is omitted from Verified and Not verified. Off by default:
-    /// without this flag nothing is executed. The harness includes
-    /// the implementation file, unless --manifest-path selects the
-    /// target crate instead.
+    /// Execute the target function in a generated harness and append a development trace.
     #[arg(long)]
     execute: bool,
-    /// Path to the target crate's Cargo.toml. With --execute, the
-    /// harness depends on that crate by path and calls the public
-    /// function, inheriting the crate's toolchain, edition and
-    /// features through cargo. The target crate is never modified.
+    /// Path to the target crate's Cargo.toml.
     #[arg(long, requires = "execute")]
     manifest_path: Option<PathBuf>,
-    /// With --execute, also run untested points of stated domains
-    /// and report their measured outputs as samples. Inferred
-    /// domains are never sampled: their rows are interval
-    /// representatives, not points the code stated.
+    /// With --execute, also run untested points of stated domains and report their measured outputs as samples.
     #[arg(long, requires = "execute")]
     execute_sample_stated: bool,
-    /// Per-point timeout for --execute, in milliseconds. A point
-    /// that does not finish in time is recorded as a timeout.
+    /// Per-point timeout for --execute, in milliseconds.
     #[arg(long, requires = "execute", default_value_t = DEFAULT_TIMEOUT_MS)]
     execute_timeout_ms: u64,
     /// Also enumerate the candidate class and print it as 「クラス十分性」.
-    /// The heading states that the section does not change check B.
-    /// `--max-candidates` applies only there.
     #[arg(long)]
     class_sufficiency: bool,
 }
@@ -121,9 +105,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs the opt-in execution layer over a finished analysis and
-/// attaches its section. The notice goes to stderr before anything
-/// is executed, so a run never executes target code silently.
+/// Runs the opt-in execution layer over a finished analysis and attaches its section.
 fn attach_execution(
     args: &AnalyzeArgs,
     signature: &futomani::ir::Signature,

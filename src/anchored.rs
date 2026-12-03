@@ -1,18 +1,4 @@
 //! Cell decomposition read from the implementation's own predicates.
-//!
-//! Each plain parameter is an axis. Integer order and remainder
-//! predicates split that axis; finite parameters contribute one cell
-//! per value; `&str` contributes one cell per equality literal plus
-//! an "other" cell. `f32` and `f64` do the same with finite float
-//! literals. A shared slice contributes one axis per
-//! projection the body reads (length, sortedness, containment, or a
-//! quantifier). `Vec<T>` and `&Vec<T>` use those same axes; only a
-//! suggested call is spelled `vec!` or `&vec!`. A key absorbed into
-//! `xs.contains(&key)` contributes none. The diagnosis is about that
-//! decomposition:
-//! whether the tests contradict a constant cell, whether every cell
-//! is witnessed, and whether shared cut positions are pinned. It
-//! does not enumerate candidate expressions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,10 +12,7 @@ use crate::ir::{
 use crate::semantics::eval;
 use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
 
-/// Upper bound on the product of axis lengths. A larger product is
-/// reported as undetermined instead of being materialised. A
-/// dependent sum counts inhabited cells only; an independent product
-/// still counts the rectangle before empty cells are dropped.
+/// Upper bound on the product of axis lengths.
 const CELL_CAP: usize = 4096;
 
 /// Sentinel stored for an axis that is inactive in a dependent cell.
@@ -38,8 +21,7 @@ const INACTIVE: usize = usize::MAX;
 /// Note recorded when unguarded indices exclude short slices.
 pub(crate) use crate::depend::DOMAIN_EXCLUSION;
 
-/// Remainder periods above this are not grouped. The leap-year
-/// moduli (4, 100, 400) have least common multiple 400, far below it.
+/// Remainder periods above this are not grouped.
 const LCM_CAP: i64 = 1_000_000;
 
 /// Japanese tag for a body the decomposition cannot read.
@@ -70,16 +52,9 @@ pub struct Decomposition {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     /// Axes of a model that was fully built.
-    ///
-    /// Absent when extraction stopped before a fixed model, and omitted
-    /// from JSON in that case. Segment labels are the fragments the text
-    /// joins into a cell description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub axes: Option<Vec<DecompositionAxis>>,
     /// Cells of that model, in the same order as the text.
-    ///
-    /// Absent when extraction stopped before a fixed model, and omitted
-    /// from JSON in that case.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cells: Option<Vec<DecompositionCell>>,
 }
@@ -88,9 +63,6 @@ pub struct Decomposition {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DecompositionAxis {
     /// Name the cell text writes for this axis.
-    ///
-    /// A plain parameter uses its declared name. A slice projection
-    /// uses the observation, such as `xs.len()`.
     pub parameter: String,
     /// Segments in the order a cell's indices use.
     pub segments: Vec<DecompositionSegment>,
@@ -111,21 +83,12 @@ pub struct DecompositionCell {
     /// Whether a readable test input falls in this cell.
     pub witnessed: bool,
     /// Behavior notation for the cell.
-    ///
-    /// A Boolean cell is `true` or `false`. A valued cell uses the same
-    /// notation as the shape that sits on it. `None` when that shape is
-    /// not determined.
     pub label: Option<String>,
     /// Call written on this cell's `Suggested input:` line.
-    ///
-    /// `None` when the report suggests no input for the cell.
     pub suggestion: Option<String>,
 }
 
 /// Inclusive range of undetermined coordinates.
-///
-/// An open end is `None`. An end that fits in `i64` is a JSON
-/// number; a wider end is a decimal string.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UndeterminedRange {
     /// Inclusive lower end, or `None` when that end is open.
@@ -151,9 +114,6 @@ pub struct AnchoredEvidence {
     /// Report lines, in display order.
     pub lines: Vec<String>,
     /// Undetermined ranges from coordinate determination.
-    ///
-    /// Empty unless that check ran on a fixed model and found a gap.
-    /// Omitted from JSON when empty, so the other checks stay unchanged.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub undetermined: Vec<UndeterminedParameter>,
 }
@@ -228,10 +188,6 @@ fn partition_sentence(scope: PartitionScope) -> &'static str {
 }
 
 /// Diagnose the anchored checks.
-///
-/// `body` is the lowered implementation, or the frontend's reason.
-/// `tests` are the in-domain cases. `gate` forces the checks to
-/// Unknown when the suite itself cannot be judged.
 #[must_use]
 pub(crate) fn diagnose(
     signature: &Signature,
@@ -416,8 +372,7 @@ struct AxisCell {
     kind: AxisKind,
 }
 
-/// Where an axis reads its coordinate. A plain parameter stays one
-/// axis. A slice contributes one axis per projection the body reads.
+/// Where an axis reads its coordinate.
 #[derive(Clone)]
 enum AxisSource {
     Param(usize),
@@ -447,10 +402,6 @@ enum AxisSource {
         index: u32,
     },
     /// The inner `Option` of `Option<Option<integer>>`.
-    ///
-    /// Projects to [`Value::OptionInt`] so the tag axis can tell
-    /// `Some(None)` from `Some(Some(_))`. Live only under the outer
-    /// `Some` cell.
     Inner {
         /// Parameter index in signature order.
         param: usize,
@@ -797,8 +748,6 @@ fn build_axis(index: usize, name: &str, ty: &Ty, collected: &Collected) -> Resul
 }
 
 /// `char` on the integer axis. Equality is a degenerate interval.
-/// An interval with no Unicode scalar is dropped, and the remaining
-/// cells are renumbered so they stay adjacent.
 fn build_char_axis(index: usize, name: &str, collected: &Collected) -> Result<Axis, Limit> {
     let span = crate::ir::char_span();
     let mut flips: Vec<i128> = collected
@@ -1556,9 +1505,6 @@ fn length_axis(
 }
 
 /// Length cells on which an index of reach `reach` is live throughout.
-///
-/// A cell that contains both live and dead lengths is not a cell: the
-/// sum cannot be drawn, so the body is undetermined.
 fn live_length_cells(length: &Axis, reach: i128) -> Result<Vec<usize>, Limit> {
     let mut live = Vec::new();
     for (index, cell) in length.cells.iter().enumerate() {
@@ -1799,10 +1745,7 @@ fn build_sum_axes(
     Ok(axes)
 }
 
-/// Outer tag, then the inner tag guarded by outer `Some`, then the
-/// integer payload guarded by inner `Some`. The inner tag exists
-/// only when the body reads the payload: a tag-only body keeps one
-/// `Some(_)` cell.
+/// Outer tag, then the inner tag guarded by outer `Some`, then the integer payload guarded by inner `Some`.
 fn build_nested_int_axes(
     origin: usize,
     index: usize,
@@ -2052,8 +1995,7 @@ fn default_integer(ty: &Ty) -> i128 {
     if limits.contains(0) { 0 } else { limits.min }
 }
 
-/// Wraps a payload representative. `Option<Option<integer>>` keeps
-/// both layers; a bare integer option stays [`Value::OptionInt`].
+/// Wraps a payload representative.
 fn wrap_payload_for(ty: Option<&Ty>, side: PayloadSide, value: &Value) -> Value {
     if matches!(side, PayloadSide::Some) && ty.is_some_and(Ty::is_nested_option_int) {
         let Value::Int(number) = value else {
@@ -2261,9 +2203,6 @@ fn cell_labels(axes: &[Axis], axis_index: &[usize]) -> Vec<String> {
 }
 
 /// Builds the declared input vector for one product cell.
-///
-/// `Ok(None)` drops a cell that is empty for every length in its
-/// interval. An error means emptiness could not be decided.
 fn realize(
     signature: &Signature,
     axes: &[Axis],
@@ -2470,9 +2409,7 @@ fn apply_relations(
     Ok(())
 }
 
-/// A relation miss with no other element constraint. The witness is
-/// one element that is not the key, so both sides of `contains` are
-/// a slice a reader can see.
+/// A relation miss with no other element constraint.
 fn canonical_miss(projection: &SliceProjection) -> bool {
     projection.sorted.is_none()
         && projection.quant.is_none()
@@ -2604,8 +2541,6 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
 }
 
 /// One record. Every field constant means the cell holds that record.
-/// A varying field keeps the record's rendered shape, with constants
-/// written as values.
 fn record_behavior(
     name: &str,
     fields: &[(String, ValueExpr)],
@@ -2639,8 +2574,7 @@ fn record_behavior(
     }
 }
 
-/// One part of a varying record. A struct keeps `field: shape`. A
-/// tuple is the element shape alone.
+/// One part of a varying record.
 fn render_part(field: &str, text: &str, form: RecordForm) -> String {
     match form {
         RecordForm::Struct => format!("{field}: {text}"),
@@ -2668,8 +2602,6 @@ fn arith_behavior(arith: &Arith, inputs: &[Value], params: &[String]) -> Behavio
 }
 
 /// Whether unwitnessed cells receive a suggested input.
-///
-/// Feasibility has to fix one labeling before a suggestion is meaningful.
 #[derive(Clone, Copy)]
 enum Suggestions {
     /// The checks did not reach a fixed labeling.
@@ -2860,9 +2792,6 @@ fn cell_suggestion(
 }
 
 /// The `Unwitnessed cell` / `Suggested input` pairs.
-///
-/// The call is the cell's stored suggestion, so the line and the JSON
-/// field cannot drift apart.
 fn unwitnessed_lines(model: &Model, cells: &[DecompositionCell]) -> Vec<String> {
     let mut lines = Vec::new();
     for (cell, report) in model.cells.iter().zip(cells) {
@@ -2884,8 +2813,7 @@ fn locate(model: &Model, inputs: &[Value]) -> Option<usize> {
     })
 }
 
-/// An inactive choice matches when the guard is false, even if the
-/// index happens to exist at this particular length.
+/// An inactive choice matches when the guard is false, even if the index happens to exist at this particular length.
 fn choice_holds(axes: &[Axis], position: usize, chosen: usize, inputs: &[Value]) -> bool {
     let Some(factor) = axes.get(position) else {
         return false;
@@ -3266,8 +3194,6 @@ enum SuggestWrite {
     /// Replace the integer in this declared slot.
     IntSlot(usize),
     /// Rebuild the slice at this declared slot for an exact length.
-    ///
-    /// `base` is the cell's other projections, with the length left open.
     Length { param: usize, base: SliceProjection },
     /// Replace the slice with a one-element slice holding the age.
     Element { param: usize },

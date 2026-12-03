@@ -182,11 +182,6 @@ impl<'a> UnsupportedReport<'a> {
 }
 
 /// Product of the parameter row counts, capped at [`usize::MAX`].
-///
-/// [`Ty::domain_len`] is [`u64::MAX`] for a carrier that is not a
-/// finite row list. A skipped signature can contain two such
-/// factors, and a bare `usize` product overflows there. The cap
-/// means "too large to enumerate".
 fn capped_domain_size(signature: &Signature) -> usize {
     let rows = signature
         .param_types()
@@ -214,9 +209,7 @@ pub fn write_text(out: &mut impl Write, analysis: &Analysis) -> io::Result<()> {
     write_styled_text(out, analysis, TextStyle::Plain)
 }
 
-/// Renders the sufficiency evidence: a representative with its
-/// truth table or output column, or two witnesses with a
-/// distinguishing input and a suggested test.
+/// Renders the sufficiency evidence: a representative with its truth table or output column, or two witnesses with a distinguishing input and a suggested test.
 fn write_sufficiency_evidence(
     out: &mut impl Write,
     meta: &Metadata,
@@ -386,11 +379,7 @@ pub fn write_styled_text(
     )
 }
 
-/// Renders the opt-in execution section: per-point agreement with
-/// the readable tests, any additionally sampled untested points
-/// labelled as concrete samples, and agreement with the unique
-/// candidate when the sufficiency check pinned one. The section
-/// is additional evidence; it never restates the static checks.
+/// Renders the opt-in execution section: per-point agreement with the readable tests, any additionally sampled untested points labelled as concrete samples, and agreement with the unique candidate when the sufficiency check pinned one.
 fn write_execution_section(
     out: &mut impl Write,
     execution: &ExecutionSection,
@@ -458,8 +447,7 @@ fn write_execution_section(
     Ok(())
 }
 
-/// Renders one tested point that execution disagreed with, or
-/// whose call failed; agreeing points are covered by the count.
+/// Renders one tested point that execution disagreed with, or whose call failed; agreeing points are covered by the count.
 fn write_tested_disagreement(
     out: &mut impl Write,
     point: &TestedPoint,
@@ -531,8 +519,7 @@ fn write_candidate_agreement(
     Ok(())
 }
 
-/// Renders an outcome inline: the value for a return, or the
-/// failure for a panic or timeout.
+/// Renders an outcome inline: the value for a return, or the failure for a panic or timeout.
 fn outcome_text(outcome: &PointOutcome) -> String {
     match outcome {
         PointOutcome::Returned { output } => format!("-> {}", output.render()),
@@ -664,8 +651,7 @@ fn write_class_section(
     Ok(())
 }
 
-/// The "Inferred domains:" header line: each inferred partition
-/// as its rows, with the cut points named when there are any.
+/// The "Inferred domains:" header line: each inferred partition as its rows, with the cut points named when there are any.
 fn write_inferred_domains(
     out: &mut impl Write,
     meta: &Metadata,

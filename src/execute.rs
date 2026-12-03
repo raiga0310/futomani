@@ -1,28 +1,4 @@
 //! Opt-in execution of the target function (redesign D24).
-//!
-//! Nothing in this module runs unless the caller explicitly asks:
-//! the CLI gates it behind `--execute`. When it runs, a throwaway
-//! harness crate is generated in a scratch directory and the target
-//! function is executed there, once per sampled point, each time in
-//! its own process with a timeout. Two harness shapes exist:
-//!
-//! - *Self-contained*: the harness `include!`s the implementation
-//!   file, for implementations that compile on their own.
-//! - *Crate*: the harness depends on the target crate by path and
-//!   calls the public function, so the target's toolchain, edition
-//!   and dependencies apply through cargo. The target crate is
-//!   never modified.
-//!
-//! The sampled points are the readable test cases' inputs. Untested
-//! points of a *stated* domain may be added behind their own
-//! option; rows of an inferred domain are never sampled, because
-//! they are interval representatives of the candidate class, not
-//! points the code ever named, and a measurement at a
-//! representative is not a claim about the function on the whole
-//! interval.
-//!
-//! The results are an additional section of the report model. They
-//! never replace or alter the static conformance verdict.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -44,14 +20,10 @@ use crate::semantics::{assignments, eval};
 /// Default per-point timeout for execution, in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 
-/// How long a harness build may take before execution is given up
-/// as unavailable. Building a path dependency the first time can
-/// legitimately take minutes; the bound exists so a stuck build
-/// cannot hang the CLI forever.
+/// How long a harness build may take before execution is given up as unavailable.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Upper bound on additionally sampled untested points, so a wide
-/// stated domain cannot turn one run into thousands of processes.
+/// Upper bound on additionally sampled untested points, so a wide stated domain cannot turn one run into thousands of processes.
 const MAX_SAMPLED_POINTS: usize = 256;
 
 /// Upper bound on candidate call paths tried for the crate harness.
@@ -65,15 +37,12 @@ const OUTPUT_MARKER: &str = "CL_OUT ";
 /// Marker the harness prints before a panic message.
 const PANIC_MARKER: &str = "CL_PANIC ";
 
-/// How execution was requested: which harness shape, whether
-/// stated-domain points are sampled, and the per-point timeout.
+/// How execution was requested: which harness shape, whether stated-domain points are sampled, and the per-point timeout.
 #[derive(Debug, Clone)]
 pub struct ExecutionOptions {
-    /// Path to the target crate's `Cargo.toml`. When present, the
-    /// crate harness is used; when absent, the self-contained one.
+    /// Path to the target crate's `Cargo.toml`.
     pub manifest_path: Option<PathBuf>,
-    /// Also execute untested points of stated domains and report
-    /// the measured outputs as samples.
+    /// Also execute untested points of stated domains and report the measured outputs as samples.
     pub sample_stated: bool,
     /// Per-point timeout in milliseconds.
     pub timeout_ms: u64,
@@ -89,21 +58,16 @@ impl Default for ExecutionOptions {
     }
 }
 
-/// The outcome of an execution run, as an additional report
-/// section. Absent from the report unless execution was requested.
+/// The outcome of an execution run, as an additional report section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionSection {
-    /// Execution could not run at all; the reason summarises why
-    /// (a harness that does not compile, a generic target, no
-    /// points to run, ...). This is not a conformance failure.
+    /// Execution could not run at all; the reason summarises why (a harness that does not compile, a generic target, no points to run, ...).
     Unavailable {
         /// Why execution was unavailable.
         reason: String,
     },
     /// Execution ran; per-point outcomes follow.
-    ///
-    /// Boxed so the unavailable reason does not pay for the results.
     Ran(Box<ExecutionResults>),
 }
 
@@ -133,24 +97,15 @@ impl ExecutionPath {
 pub struct ExecutionResults {
     /// Which harness shape produced these results.
     pub path: ExecutionPath,
-    /// One row per readable test case, in suite order, with exact
-    /// duplicates removed.
+    /// One row per readable test case, in suite order, with exact duplicates removed.
     pub tested: Vec<TestedPoint>,
-    /// Rows for additionally sampled untested points of a stated
-    /// domain, in domain order. Empty unless stated-domain
-    /// sampling was requested and applied; omitted from JSON
-    /// when empty.
+    /// Rows for additionally sampled untested points of a stated domain, in domain order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub samples: Vec<SampledPoint>,
-    /// Why stated-domain sampling was limited or skipped, when it
-    /// was requested but did not fully apply. Omitted from JSON
-    /// when absent.
+    /// Why stated-domain sampling was limited or skipped, when it was requested but did not fully apply.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub samples_note: Option<String>,
-    /// Agreement between the measured outputs and the unique
-    /// candidate behavior pinned by the realisability and
-    /// sufficiency checks, when they pinned one. Omitted from
-    /// JSON when there is no unique candidate.
+    /// Agreement between the measured outputs and the unique candidate behavior pinned by the realisability and sufficiency checks, when they pinned one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateAgreement>,
 }
@@ -170,9 +125,7 @@ pub struct TestedPoint {
     pub inputs: Vec<Value>,
     /// Output the test requires (or excludes, when negative).
     pub expected: Value,
-    /// The test is a negative expectation (`assert_ne!`): it is
-    /// met when the function does *not* produce `expected`.
-    /// Omitted from JSON when false.
+    /// The test is a negative expectation (`assert_ne!`): it is met when the function does *not* produce `expected`.
     #[serde(skip_serializing_if = "is_false")]
     pub negative: bool,
     /// What the call did.
@@ -180,10 +133,7 @@ pub struct TestedPoint {
 }
 
 impl TestedPoint {
-    /// Whether the outcome meets the test case: a returned output
-    /// equal to the expected value (or, for a negative case,
-    /// different from the excluded value). A panic or a timeout
-    /// never meets a test case.
+    /// Whether the outcome meets the test case: a returned output equal to the expected value (or, for a negative case, different from the excluded value).
     #[must_use]
     pub fn agrees(&self) -> bool {
         match &self.outcome {
@@ -199,10 +149,7 @@ impl TestedPoint {
     }
 }
 
-/// One additionally sampled untested point and its measured
-/// outcome. A sample is a concrete point: the output is what the
-/// function produced at exactly that point, and claims nothing
-/// about neighbouring values.
+/// One additionally sampled untested point and its measured outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SampledPoint {
     /// Arguments of the sampled point, in signature order.
@@ -222,36 +169,29 @@ pub enum PointOutcome {
     },
     /// The call panicked; the row records the panic message.
     Panic {
-        /// The panic payload rendered as text, or a note that the
-        /// harness process ended without reporting one.
+        /// The panic payload rendered as text, or a note that the harness process ended without reporting one.
         message: String,
     },
-    /// The call did not finish within the per-point timeout and
-    /// its process was killed.
+    /// The call did not finish within the per-point timeout and its process was killed.
     Timeout {
         /// The timeout that expired, in milliseconds.
         timeout_ms: u64,
     },
 }
 
-/// Agreement between the measured outputs and the unique candidate
-/// behavior, over the sampled points that lie in the analysis
-/// domain.
+/// Agreement between the measured outputs and the unique candidate behavior, over the sampled points that lie in the analysis domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CandidateAgreement {
-    /// Sampled points that have a candidate output to compare
-    /// against.
+    /// Sampled points that have a candidate output to compare against.
     pub compared_points: usize,
     /// Whether every compared point agreed.
     pub agrees: bool,
-    /// The first point where measurement and candidate disagreed,
-    /// when any. Omitted from JSON when absent.
+    /// The first point where measurement and candidate disagreed, when any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_disagreement: Option<CandidateDisagreement>,
 }
 
-/// The first sampled point where the measured behavior left the
-/// unique candidate behavior.
+/// The first sampled point where the measured behavior left the unique candidate behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CandidateDisagreement {
     /// Arguments of the point, in signature order.
@@ -262,11 +202,7 @@ pub struct CandidateDisagreement {
     pub outcome: PointOutcome,
 }
 
-/// The unique candidate's output per domain row, as a map from
-/// inputs to output, when the sufficiency evidence pins exactly
-/// one behavior. `None` for ambiguous, unknown, or unsupported
-/// sufficiency — there is then nothing to compare execution
-/// against.
+/// The unique candidate's output per domain row, as a map from inputs to output, when the sufficiency evidence pins exactly one behavior.
 #[must_use]
 pub fn candidate_outputs(
     signature: &Signature,
@@ -304,9 +240,7 @@ fn row_enumerated(ty: &Ty) -> bool {
     }
 }
 
-/// The analysis domain rows, in the order candidate behaviors are
-/// tabulated: every assignment of the parameter types, filtered
-/// by the signature's precondition when one was read.
+/// The analysis domain rows, in the order candidate behaviors are tabulated: every assignment of the parameter types, filtered by the signature's precondition when one was read.
 fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
     // `Option` of an integer and `Result` are not point domains.
     // Enumerating them would ask [`Ty::values`] for a list it does
@@ -325,12 +259,6 @@ fn domain_rows(signature: &Signature) -> Vec<Vec<Value>> {
 }
 
 /// Tests that stay inside the function domain for `--execute`.
-///
-/// An unguarded literal slice index puts every shorter slice outside
-/// the domain. The analyzer already records those as skipped tests.
-/// Execution drops them and does not record the skip again: running
-/// one would panic on the index. A body that did not parse, or an
-/// index walk that cannot decide a floor, leaves the suite unchanged.
 #[must_use]
 pub fn tests_inside_domain(
     signature: &Signature,
@@ -347,15 +275,7 @@ pub fn tests_inside_domain(
     crate::depend::without_short_slices(&floors, tests).0
 }
 
-/// Executes the target function on the sampled points and returns
-/// the report section. Every failure to run — an uncompilable
-/// harness, a generic target, no points — is an
-/// [`ExecutionSection::Unavailable`] with the reason, never a
-/// panic and never a conformance verdict.
-///
-/// `tests` are the readable test cases; their inputs are always
-/// sampled. `candidate` is the unique candidate's outputs per
-/// domain row, from [`candidate_outputs`], when one was pinned.
+/// Executes the target function on the sampled points and returns the report section.
 #[must_use]
 pub fn run(
     signature: &Signature,
@@ -446,8 +366,7 @@ fn point_view(point: &TestedPoint) -> (&Vec<Value>, &PointOutcome) {
     (&point.inputs, &point.outcome)
 }
 
-/// Compares measured outcomes against the unique candidate's
-/// outputs on the points that lie in the analysis domain.
+/// Compares measured outcomes against the unique candidate's outputs on the points that lie in the analysis domain.
 fn compare_candidate<'a>(
     outputs: &BTreeMap<Vec<Value>, Value>,
     points: impl Iterator<Item = (&'a Vec<Value>, &'a PointOutcome)>,
@@ -476,8 +395,7 @@ fn compare_candidate<'a>(
     }
 }
 
-/// Removes exact duplicate test cases (same inputs, same expected
-/// value, same polarity), keeping the first occurrence of each.
+/// Removes exact duplicate test cases (same inputs, same expected value, same polarity), keeping the first occurrence of each.
 fn dedupe_tests(tests: &[TestCase]) -> Vec<TestCase> {
     let mut seen = BTreeSet::new();
     tests
@@ -487,14 +405,7 @@ fn dedupe_tests(tests: &[TestCase]) -> Vec<TestCase> {
         .collect()
 }
 
-/// The untested points of a stated domain, and a note when
-/// sampling did not fully apply.
-///
-/// Sampling is all-or-nothing across integer parameters: when any
-/// integer parameter's domain is inferred, its rows are interval
-/// representatives of the candidate class rather than points the
-/// code stated, so nothing is sampled and the note says why.
-/// Finite parameter types contribute their exact values.
+/// The untested points of a stated domain, and a note when sampling did not fully apply.
 fn stated_samples(signature: &Signature, tested: &[TestCase]) -> (Vec<Vec<Value>>, Option<String>) {
     for (param, ty) in signature.params().iter().zip(signature.param_types()) {
         if ty.inferred_domain().is_some() {
@@ -528,15 +439,7 @@ fn stated_samples(signature: &Signature, tested: &[TestCase]) -> (Vec<Vec<Value>
     (untested, None)
 }
 
-/// Why a generic target cannot be executed, when the target
-/// declaration in the source has generic parameters.
-///
-/// The frontend admits only plain signatures, so a generic target
-/// normally fails before execution is reached; this guard keeps
-/// the executor's own boundary honest for direct callers. A
-/// generic function could only run monomorphised at concrete
-/// types, and the readable tests are read against a plain
-/// signature, so they never determine the type parameters.
+/// Why a generic target cannot be executed, when the target declaration in the source has generic parameters.
 fn generic_target_reason(source: &str, target: &str) -> Option<String> {
     let file = syn::parse_file(source).ok()?;
     let function = file.items.iter().find_map(|item| match item {
@@ -587,8 +490,7 @@ impl Drop for ScratchDir {
     }
 }
 
-/// The cargo program: the one that built this binary when known,
-/// else `cargo` from `PATH`.
+/// The cargo program: the one that built this binary when known, else `cargo` from `PATH`.
 fn cargo_program() -> OsString {
     env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
@@ -617,9 +519,7 @@ fn wait_for(child: &mut Child, timeout: Duration) -> std::io::Result<Waited> {
     }
 }
 
-/// Runs a command with stdout and stderr redirected to files (so a
-/// verbose or chatty child cannot deadlock on a full pipe), waits
-/// at most `timeout`, and returns its exit status.
+/// Runs a command with stdout and stderr redirected to files (so a verbose or chatty child cannot deadlock on a full pipe), waits at most `timeout`, and returns its exit status.
 fn run_captured(
     command: &mut Command,
     stdout_path: &Path,
@@ -656,12 +556,6 @@ fn read_log(path: &Path) -> String {
 }
 
 /// Summarises a failed build from its captured stderr.
-///
-/// Cargo's progress line ends with `\r`, so a diagnostic can share a
-/// `\n` line with the progress bar. Split on either, then keep one
-/// line: the first rustc `error[E…]` line, otherwise the first
-/// `error` line, otherwise the last non-empty line. The line is
-/// truncated so the report stays readable.
 fn summarize_compiler_errors(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .split(['\n', '\r'])
@@ -679,8 +573,6 @@ fn summarize_compiler_errors(stderr: &str) -> String {
 }
 
 /// Builds the harness crate in `dir` and returns the binary path.
-/// `working_dir` is where cargo runs, which is how the crate
-/// harness inherits the target crate's toolchain file.
 fn build_harness(dir: &Path, working_dir: &Path) -> Result<PathBuf, String> {
     let stderr_path = dir.join("build.log");
     let mut command = Command::new(cargo_program());
@@ -711,9 +603,7 @@ fn build_harness(dir: &Path, working_dir: &Path) -> Result<PathBuf, String> {
         .join(format!("futomani-harness{}", env::consts::EXE_SUFFIX)))
 }
 
-/// Executes one point in its own harness process, bounded by the
-/// per-point timeout. A hang becomes a timeout row and a crash a
-/// panic row, so one bad point never ends the run.
+/// Executes one point in its own harness process, bounded by the per-point timeout.
 fn run_point(
     binary: &Path,
     dir: &Path,
@@ -751,10 +641,7 @@ fn run_point(
     }
 }
 
-/// Reads a finished point's outcome from its log: the last marker
-/// line the harness printed. Target code may print its own output
-/// before the marker; a process that ended with no marker (an
-/// abort, a stack overflow) is recorded as a panic row.
+/// Reads a finished point's outcome from its log: the last marker line the harness printed.
 fn interpret_point_log(log: &str, status: ExitStatus, return_ty: &Ty) -> PointOutcome {
     for line in log.lines().rev() {
         if let Some(text) = line.strip_prefix(OUTPUT_MARKER) {
@@ -1022,8 +909,7 @@ fn run_all_points(
         .collect()
 }
 
-/// The self-contained path: the harness includes the
-/// implementation file and calls the target by name.
+/// The self-contained path: the harness includes the implementation file and calls the target by name.
 fn run_self_contained(
     signature: &Signature,
     implementation_path: &Path,
@@ -1054,9 +940,7 @@ fn run_self_contained(
     ))
 }
 
-/// Writes the harness crate's manifest and source directory. The
-/// manifest declares its own empty workspace so the harness never
-/// joins a workspace an ancestor directory might define.
+/// Writes the harness crate's manifest and source directory.
 fn write_harness_crate(dir: &Path, dependency: Option<(&str, &Path)>) -> Result<(), String> {
     let mut manifest = String::from(
         "[package]\nname = \"futomani-harness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n",
@@ -1076,11 +960,7 @@ fn write_harness_crate(dir: &Path, dependency: Option<(&str, &Path)>) -> Result<
     Ok(())
 }
 
-/// Generates the harness `main.rs`: a table of the sampled points,
-/// each evaluated in `catch_unwind` and reported on one marker
-/// line. `include` is the implementation file for the
-/// self-contained path; `call` is the function name there, or the
-/// full crate path for the crate path.
+/// Generates the harness `main.rs`: a table of the sampled points, each evaluated in `catch_unwind` and reported on one marker line.
 fn harness_main(
     include: Option<&Path>,
     call: &str,
@@ -1148,8 +1028,7 @@ fn harness_main(
     Ok(main)
 }
 
-/// Why a struct argument is not executed. Kept verbatim: reports
-/// already name this sentence.
+/// Why a struct argument is not executed.
 const STRUCT_HARNESS_REASON: &str = concat!(
     "struct arguments are expanded into field paths for diagnosis; the harness ",
     "cannot rebuild the struct value"
@@ -1186,13 +1065,7 @@ impl<'a> ArgCursor<'a> {
     }
 }
 
-/// Renders one call of the target as an expression producing the
-/// output's canonical text form, for the harness's point table.
-///
-/// An unexpanded signature renders one literal per analysis
-/// parameter, as before. An expanded signature rebuilds each
-/// declared argument: a tuple or array is written as that literal,
-/// and a shared reference is passed with `&`.
+/// Renders one call of the target as an expression producing the output's canonical text form, for the harness's point table.
 fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<String, String> {
     let args = render_arguments(signature, inputs)?;
     let call = format!("{call}({args})");
@@ -1233,10 +1106,6 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
 }
 
 /// Renders a struct return as text the report can parse back.
-///
-/// The harness `include!`s the implementation, so private fields are
-/// visible. Braces in the format string are doubled so `format!` prints
-/// one struct literal.
 fn render_record_call(call: &str, name: &str, fields: &[(String, Ty)]) -> Result<String, String> {
     let mut parts = Vec::with_capacity(fields.len());
     let mut args = Vec::with_capacity(fields.len());
@@ -1297,8 +1166,7 @@ fn record_field_expr(field: &str, ty: &Ty) -> Result<String, String> {
     }
 }
 
-/// Renders the argument list. Empty shapes mean nothing was expanded,
-/// so each analysis parameter is one positional literal.
+/// Renders the argument list.
 fn render_arguments(signature: &Signature, inputs: &[Value]) -> Result<String, String> {
     if signature.arg_shapes.is_empty() {
         let mut rendered_args = Vec::new();
@@ -1320,9 +1188,7 @@ fn render_arguments(signature: &Signature, inputs: &[Value]) -> Result<String, S
     Ok(rendered_args.join(", "))
 }
 
-/// Renders one declared argument. A one-element tuple keeps the
-/// trailing comma so the expression is a tuple, not a parenthesized
-/// value.
+/// Renders one declared argument.
 fn render_shape(shape: &ArgShape, cursor: &mut ArgCursor<'_>) -> Result<String, String> {
     match shape {
         ArgShape::Leaf | ArgShape::Slice => {
@@ -1352,12 +1218,6 @@ fn render_shape_list(shapes: &[ArgShape], cursor: &mut ArgCursor<'_>) -> Result<
 }
 
 /// Renders a value as a Rust expression of the parameter's type.
-///
-/// Values that fit in `i64` keep the `as` cast (the `i64` extremes
-/// are written `i64::MIN` / `i64::MAX`, whose bare literals do not
-/// parse). Wider values take a type suffix. A value outside the
-/// type is refused: a cast would wrap, and the harness must not
-/// emit that.
 fn argument_literal(value: &Value, ty: &Ty) -> Result<String, String> {
     match (value, ty) {
         (Value::Int(value), Ty::Int { name, .. }) => {
@@ -1446,11 +1306,7 @@ fn render_slice_literal(elements: &[Value], elem: &Ty, form: SeqForm) -> Result<
     Ok(format!("{open}{}{close}", parts.join(", ")))
 }
 
-/// The crate path: the harness depends on the target crate by
-/// path and calls the public function. Candidate paths to the
-/// function are tried in order — public re-exports first, since
-/// they are the crate's intended surface — and the first one that
-/// compiles is used. The target crate is never modified.
+/// The crate path: the harness depends on the target crate by path and calls the public function.
 fn run_crate(
     signature: &Signature,
     implementation_path: &Path,
@@ -1504,8 +1360,7 @@ fn run_crate(
     ))
 }
 
-/// The name of an enum type used by the signature, if any: enum
-/// values are the one form the crate harness cannot construct.
+/// The name of an enum type used by the signature, if any: enum values are the one form the crate harness cannot construct.
 fn enum_in_signature(signature: &Signature) -> Option<String> {
     fn enum_name(ty: &Ty) -> Option<String> {
         match ty {
@@ -1531,8 +1386,7 @@ fn enum_in_signature(signature: &Signature) -> Option<String> {
 
 /// What the crate harness needs to know about the target crate.
 struct TargetCrate {
-    /// Library target name, used as the dependency and extern
-    /// crate name.
+    /// Library target name, used as the dependency and extern crate name.
     lib_name: String,
     /// Directory holding the target's `Cargo.toml`.
     crate_dir: PathBuf,
@@ -1542,9 +1396,7 @@ struct TargetCrate {
     lib_src: PathBuf,
 }
 
-/// Reads the target crate's library target through
-/// `cargo metadata`, so names come from cargo rather than from
-/// parsing TOML by hand.
+/// Reads the target crate's library target through `cargo metadata`, so names come from cargo rather than from parsing TOML by hand.
 fn read_target_crate(manifest_path: &Path) -> Result<TargetCrate, String> {
     let crate_dir = manifest_path
         .parent()
@@ -1636,10 +1488,6 @@ fn read_target_crate(manifest_path: &Path) -> Result<TargetCrate, String> {
 }
 
 /// Candidate paths at which the harness might call the target:
-/// public re-exports naming it (the crate's intended surface),
-/// its definition site, the implementation file's own position,
-/// and the crate root. Compilation arbitrates: private modules
-/// and shadowed names simply fail their attempt.
 fn candidate_call_paths(
     target: &TargetCrate,
     implementation_path: &Path,
@@ -1691,8 +1539,7 @@ fn candidate_call_paths(
     candidates
 }
 
-/// Joins a crate name, a module path, and an item name into a
-/// call path.
+/// Joins a crate name, a module path, and an item name into a call path.
 fn join_path(lib_name: &str, module: &[String], name: &str) -> String {
     let mut parts = vec![lib_name.to_owned()];
     parts.extend(module.iter().cloned());
@@ -1700,10 +1547,7 @@ fn join_path(lib_name: &str, module: &[String], name: &str) -> String {
     parts.join("::")
 }
 
-/// The module path of a source file inside the library tree, as
-/// segments below the crate root: `src/math/mod.rs` is `["math"]`,
-/// `src/math/perfect_square.rs` is `["math", "perfect_square"]`,
-/// and the root file itself is `[]`.
+/// The module path of a source file inside the library tree, as segments below the crate root: `src/math/mod.rs` is `["math"]`, `src/math/perfect_square.rs` is `["math", "perfect_square"]`, and the root file itself is `[]`.
 fn module_path(target: &TargetCrate, file: &Path) -> Option<Vec<String>> {
     if file == target.lib_src {
         return Some(Vec::new());
@@ -1737,9 +1581,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Collects the names a `use` tree exports: the last segment of
-/// each path, or the rename when there is one. Globs export an
-/// unknown set and are skipped.
+/// Collects the names a `use` tree exports: the last segment of each path, or the rename when there is one.
 fn collect_exported_names(tree: &syn::UseTree, out: &mut Vec<String>) {
     match tree {
         syn::UseTree::Path(path) => collect_exported_names(&path.tree, out),

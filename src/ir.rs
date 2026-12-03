@@ -3,38 +3,6 @@
 use serde::Serialize;
 
 /// A type that can appear in a supported signature.
-///
-/// The frontend's allowlist decides which variants a signature may
-/// actually use, and it rejects everything else before a descriptor
-/// is built. Parameters may be `bool`, `Option<bool>`, `Option` of an
-/// integer, `Result<T, E>` whose payloads are `bool`, an integer,
-/// `Option<bool>`, a same-file enum, or `()`, an enum declared in the
-/// same file, an integer type, `&str`, `String`, `char`, `f32`, or
-/// `f64`. A
-/// named-field struct, a tuple, and a fixed-length array are expanded
-/// into those types, one per field path, before the signature exists.
-/// `Ty` has no array variant and no tuple variant for a parameter.
-/// A tuple return of two to four scalars is a [`Ty::Record`] with
-/// [`RecordForm::Tuple`]: the same record shape, rendered as a tuple.
-/// A shared reference
-/// `&T` is peeled to `T` first (`&str` stays the string axis). A
-/// shared slice `&[T]` stays one parameter: the checks range over the
-/// projections the body reads, and `T` is `bool` or an integer.
-/// `Vec<T>` and `&Vec<T>` are that same carrier; [`SeqForm`] records
-/// only how the parameter was written.
-/// `Option<Option<integer>>` is two dependent sums. A finite `Option`
-/// other than `Option<bool>`, at most three layers of `bool`, `()`,
-/// a same-file enum, or `Option` of those, is one discrete axis.
-/// `char` is lowered onto the integer axis by code point. `f32` and
-/// `f64` are an equality lattice: the finite float literals the body
-/// compares with `==` or `!=`, plus one "other" region. `-0.0` and
-/// `0.0` are one point. NaN and infinities are not points. The return
-/// type may be `bool`, `Option<bool>`, a declared enum, an integer
-/// type, `char`, `String`, `&str` (including `&'static str`), `f32`,
-/// `f64`, a same-file named-field struct whose
-/// fields are those value types ([`Ty::Record`]), or a tuple of two
-/// to four scalars (an integer, `bool`, `char`, or `&str`) carried
-/// by that same record. A record is not an input axis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     /// The Boolean type.
@@ -56,28 +24,15 @@ pub enum Ty {
         domain: IntDomain,
     },
     /// A shared string (`&str`).
-    ///
-    /// Equality with a string literal is the only supported
-    /// predicate. The domain is not enumerated: candidate checks
-    /// treat it as larger than their row cap.
     Str,
     /// A sequence of `bool` or integer elements: `&[T]`, `Vec<T>`, or `&Vec<T>`.
-    ///
-    /// The sequence itself is not enumerated. Candidate checks treat it
-    /// as larger than their row cap. Cell decomposition uses the
-    /// projections the body actually reads. [`SeqForm`] does not change
-    /// those projections; it only keeps the declared spelling for the
-    /// signature line, a suggested call, and the execution harness.
     Slice {
         /// Element type. `bool` or an integer.
         elem: Box<Ty>,
         /// Whether the parameter was written `&[T]`, `Vec<T>`, or `&Vec<T>`.
         form: SeqForm,
     },
-    /// `Result<T, E>`. Payloads are the types a parameter may already
-    /// be, including `()`. The value is not row-enumerated: candidate
-    /// checks treat it as larger than their row cap. Cell decomposition
-    /// uses the tag, and a payload axis only when the body reads it.
+    /// `Result<T, E>`.
     Result {
         /// The `Ok` payload.
         ok: Box<Ty>,
@@ -87,41 +42,15 @@ pub enum Ty {
     /// The unit type `()`.
     Unit,
     /// A Unicode scalar value (`char`).
-    ///
-    /// Lowered onto the integer axis by code point. Surrogate code
-    /// points are not values of this type. The domain is not
-    /// enumerated.
     Char,
     /// An owned string (`String`).
-    ///
-    /// Equality with a string literal is the only supported
-    /// predicate, on the same axis as [`Ty::Str`]. The domain is
-    /// not enumerated. As a return it is a valued return on that
-    /// lattice: a string literal, a conversion of one, or the
-    /// argument itself.
     String,
     /// A floating-point type, `f32` or `f64`.
-    ///
-    /// Equality with a finite float literal is the only supported
-    /// predicate, on the same shape of lattice as [`Ty::Str`]: one
-    /// cell per literal, plus one region for every other value.
-    /// The domain is not enumerated. `-0.0` is stored as `0.0`.
-    /// NaN and infinities are not values of this type.
     Float {
         /// `f32` or `f64`.
         width: FloatWidth,
     },
-    /// A same-file named-field struct, or a tuple of scalars, used as
-    /// a return type.
-    ///
-    /// The parts stay one value. They are not input axes. Struct
-    /// field types are the scalar value returns the frontend already
-    /// accepts: `bool`, `Option<bool>`, a declared enum, an integer,
-    /// or `char`. A tuple ([`RecordForm::Tuple`]) has two to four
-    /// elements, each an integer, `bool`, `char`, or `&str`, stored
-    /// in source order under the names `"0"`, `"1"`, and so on.
-    /// [`RecordForm`] selects the spelling; the field vector is the
-    /// record either way.
+    /// A struct or tuple literal.
     Record {
         /// The struct's name as declared. Empty when `form` is a tuple.
         name: String,
@@ -133,9 +62,6 @@ pub enum Ty {
 }
 
 /// Whether a [`Ty::Record`] was written as a struct or a tuple.
-///
-/// Both spellings share the record shape. Rendering and the
-/// partition sentence follow this tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordForm {
     /// A named-field struct literal.
@@ -145,9 +71,6 @@ pub enum RecordForm {
 }
 
 /// How a sequence parameter was written.
-///
-/// The three spellings share one carrier. Observations, cells, and
-/// values do not branch on this; rendering does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeqForm {
     /// A shared slice `&[T]`.
@@ -189,12 +112,6 @@ impl FloatWidth {
 }
 
 /// One finite floating-point point, identified by its canonical bits.
-///
-/// `-0.0` and `0.0` are the same point: the sign of zero is cleared
-/// before the bits are stored. NaN and infinities cannot be
-/// constructed. Equality is Rust's `==` on the finite value, which
-/// for these points is equality of the stored bits. [`Ord`] is that
-/// bit order, not numeric order; cells are not sorted by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FloatPoint {
     width: FloatWidth,
@@ -203,8 +120,6 @@ pub struct FloatPoint {
 
 impl FloatPoint {
     /// A finite `f32`, or `None` when `value` is NaN or infinite.
-    ///
-    /// Negative zero is stored as positive zero.
     #[must_use]
     pub fn try_from_f32(value: f32) -> Option<Self> {
         if !value.is_finite() {
@@ -222,8 +137,6 @@ impl FloatPoint {
     }
 
     /// A finite `f64`, or `None` when `value` is NaN or infinite.
-    ///
-    /// Negative zero is stored as positive zero.
     #[must_use]
     pub fn try_from_f64(value: f64) -> Option<Self> {
         if !value.is_finite() {
@@ -253,10 +166,6 @@ impl FloatPoint {
     }
 
     /// Canonical Rust literal of this point (`1.0`, never `1` or `-0.0`).
-    ///
-    /// The text is the value's `Debug`, which round-trips through
-    /// the same width. An `f32` point and an `f64` point can share
-    /// this text and still be different points.
     #[must_use]
     pub fn literal(self) -> String {
         match self.width {
@@ -283,10 +192,6 @@ impl FloatPoint {
     }
 
     /// Parses harness or `Debug` text at `width`.
-    ///
-    /// `inf` and `NaN` are `None`. A source integer token is not
-    /// accepted here; callers that read Rust syntax must require a
-    /// float literal before calling this.
     #[must_use]
     pub(crate) fn parse_finite(text: &str, width: FloatWidth) -> Option<Self> {
         match width {
@@ -295,12 +200,7 @@ impl FloatPoint {
         }
     }
 
-    /// The "other" representative: `1.0`, then `2.0`, and so on, at
-    /// `width`, skipping points already named.
-    ///
-    /// The search stays inside the integers that width can spell
-    /// exactly. If every one of those is taken, a few non-integers
-    /// are tried, then positive zero.
+    /// The "other" representative: `1.0`, then `2.0`, and so on, at `width`, skipping points already named.
     #[must_use]
     pub(crate) fn other_than(width: FloatWidth, taken: &[Self]) -> Self {
         /// Largest integer every `f32` value of `n.0` spells exactly.
@@ -347,13 +247,6 @@ impl FloatPoint {
 }
 
 /// Inclusive integer bounds used by the anchored decomposition.
-///
-/// A stated span comes from a precondition guard. An inferred span
-/// is the integer type's own range; open ends stay open in cell
-/// descriptions so a full-width cell is not printed as a closed
-/// interval. `max` is `None` when the type has no claimed upper
-/// bound (`usize`): the top interval stays open, and nothing in a
-/// report invents a maximum for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntSpan {
     /// Smallest value the parameter can take.
@@ -365,10 +258,6 @@ pub struct IntSpan {
 }
 
 /// Inclusive limits of one supported integer type.
-///
-/// `max` is `None` for `usize`, whose upper bound this tool does
-/// not claim. `u128` and `i128` are absent: the successor of a cut
-/// at either maximum does not fit in the `i128` carrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IntLimits {
     /// Smallest value of the type.
@@ -445,9 +334,6 @@ pub(crate) fn code_point(ch: char) -> i128 {
 }
 
 /// Whether `[lo, hi]` contains at least one Unicode scalar.
-///
-/// The surrogate block is the only hole inside `char`'s span, so
-/// this does not scan the range.
 #[must_use]
 pub(crate) fn scalar_between(lo: i128, hi: i128) -> bool {
     if lo > hi {
@@ -461,8 +347,7 @@ pub(crate) fn scalar_between(lo: i128, hi: i128) -> bool {
     !(lo >= SURROGATE_START && hi <= SURROGATE_END)
 }
 
-/// A Unicode scalar inside `[lo, hi]`, preferring `preferred` and
-/// then the nearest scalar. `None` when the interval holds none.
+/// A Unicode scalar inside `[lo, hi]`, preferring `preferred` and then the nearest scalar.
 #[must_use]
 pub(crate) fn nearest_scalar(preferred: i128, lo: i128, hi: i128) -> Option<char> {
     if lo > hi {
@@ -517,8 +402,7 @@ pub(crate) fn last_scalar_through(end: i128) -> Option<char> {
     nearest_scalar(end, CHAR_MIN, end)
 }
 
-/// `u128` and `i128` cannot be carried: a cut at the maximum has no
-/// successor inside `i128`.
+/// `u128` and `i128` cannot be carried: a cut at the maximum has no successor inside `i128`.
 #[must_use]
 pub(crate) fn integer_carrier_gap(name: &str) -> bool {
     matches!(name, "u128" | "i128")
@@ -540,55 +424,31 @@ pub(crate) fn unclaimed_bound_reason(parameter: &str, type_name: &str) -> String
     )
 }
 
-/// The domain of an integer parameter: the values the analysis
-/// ranges over, and where they came from.
-///
-/// A domain is a partition of a range by *cut points* — the
-/// literals the tests, the body, and the guards compare against
-/// the parameter. The *rows* are the cut points plus one
-/// representative of each non-empty interval between them. Every
-/// predicate the candidate grammar builds is constant on an
-/// interval, so for a Boolean return a row speaks for its whole
-/// interval; for a valued return the rows are samples and claim
-/// nothing about the values between them.
+/// The domain of an integer parameter: the values the analysis ranges over, and where they came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntDomain {
     /// A span stated by a precondition guard in the function body.
-    /// Membership is the whole span; the rows partition it.
     Stated {
         /// Smallest value in the span.
         min: i128,
         /// Largest value in the span.
         max: i128,
-        /// Cut points inside the span, ascending, span ends
-        /// included.
+        /// Cut points (the literals) in ascending order.
         cuts: Vec<i128>,
-        /// Row values in ascending order: the cut points and one
-        /// representative of each non-empty interval between them.
+        /// Row values in ascending order: the cut points and one representative of each non-empty interval between them.
         rows: Vec<i128>,
     },
-    /// A domain inferred from the literals the body compares
-    /// against the parameter and the literals the tests use,
-    /// partitioned over the type's own range. Membership is the
-    /// row set: an inferred domain claims no span. With no
-    /// literals at all and a claimed type maximum, the rows are
-    /// the type's two extremes. A type with no claimed maximum
-    /// and no literals has no rows: the tool does not invent a
-    /// range for it.
+    /// A domain inferred from the literals the body compares against the parameter and the literals the tests use, partitioned over the type's own range.
     Inferred {
         /// Cut points (the literals) in ascending order.
         cuts: Vec<i128>,
-        /// Row values in ascending order: the cut points and one
-        /// representative of each non-empty interval between them.
+        /// Row values in ascending order: the cut points and one representative of each non-empty interval between them.
         rows: Vec<i128>,
     },
 }
 
 impl IntDomain {
-    /// A domain stated by a precondition guard: the span
-    /// `min..=max`, partitioned by the given cut points. The span
-    /// ends always cut, and cut points outside the span are
-    /// dropped.
+    /// A domain stated by a precondition guard: the span `min..=max`, partitioned by the given cut points.
     #[must_use]
     pub fn stated(min: i128, max: i128, cuts: &[i128]) -> Self {
         let mut all = cuts.to_vec();
@@ -603,27 +463,21 @@ impl IntDomain {
         }
     }
 
-    /// A domain inferred from literals, partitioned over the
-    /// type's own range `type_min..=type_max`. Cut points outside
-    /// the range are dropped.
+    /// A domain inferred from literals, partitioned over the type's own range `type_min..=type_max`.
     #[must_use]
     pub fn inferred(type_min: i128, type_max: i128, cuts: &[i128]) -> Self {
         let (cuts, rows) = partition(type_min, Some(type_max), cuts);
         Self::Inferred { cuts, rows }
     }
 
-    /// A domain inferred from literals over `type_min..`, with no
-    /// claimed upper bound. The interval above the last cut stays
-    /// open: its representative is the cut's successor when that
-    /// successor fits in `i128`. With no cuts, there are no rows.
+    /// A domain inferred from literals over `type_min..`, with no claimed upper bound.
     #[must_use]
     pub fn inferred_open(type_min: i128, cuts: &[i128]) -> Self {
         let (cuts, rows) = partition(type_min, None, cuts);
         Self::Inferred { cuts, rows }
     }
 
-    /// An inferred domain over [`IntLimits`], open at the top when
-    /// the type claims no maximum.
+    /// An inferred domain over [`IntLimits`], open at the top when the type claims no maximum.
     #[must_use]
     pub(crate) fn from_limits(limits: IntLimits, cuts: &[i128]) -> Self {
         match limits.max {
@@ -632,8 +486,7 @@ impl IntDomain {
         }
     }
 
-    /// The cut points that split this domain into intervals, in
-    /// ascending order.
+    /// The cut points that split this domain into intervals, in ascending order.
     #[must_use]
     pub fn cuts(&self) -> &[i128] {
         match self {
@@ -641,8 +494,7 @@ impl IntDomain {
         }
     }
 
-    /// The row values the analysis ranges over, in ascending
-    /// order: the cut points and the interval representatives.
+    /// The row values the analysis ranges over, in ascending order: the cut points and the interval representatives.
     #[must_use]
     pub fn rows(&self) -> &[i128] {
         match self {
@@ -650,8 +502,7 @@ impl IntDomain {
         }
     }
 
-    /// Whether a value belongs to this domain: inside the span for
-    /// a stated domain, one of the rows for an inferred one.
+    /// Whether a value belongs to this domain: inside the span for a stated domain, one of the rows for an inferred one.
     #[must_use]
     pub fn contains(&self, value: i128) -> bool {
         match self {
@@ -662,19 +513,6 @@ impl IntDomain {
 }
 
 /// Splits `lower..=upper` at the given cut points and samples it.
-/// `upper` is `None` when the type claims no maximum: cuts below
-/// `lower` are dropped, nothing is dropped for being too large,
-/// and an empty cut list produces no rows.
-///
-/// Returns the cut points inside the range, ascending and
-/// deduplicated, and the row values — each cut point, plus the
-/// value adjacent to a cut on the inside of each non-empty open
-/// interval between consecutive cut points and of each outer
-/// interval. An interval with no value in it (such as `(c, c + 1)`,
-/// or the space beside a type extreme) gets no representative, and
-/// representatives are computed with checked arithmetic so they
-/// never wrap around a type edge. With no cut points and a claimed
-/// upper bound, the rows are the range's two extremes.
 fn partition(lower: i128, upper: Option<i128>, cuts: &[i128]) -> (Vec<i128>, Vec<i128>) {
     let mut cuts: Vec<i128> = cuts
         .iter()
@@ -728,10 +566,7 @@ fn partition(lower: i128, upper: Option<i128>, cuts: &[i128]) -> (Vec<i128>, Vec
 }
 
 impl Ty {
-    /// Whether this type and another name the same type, ignoring
-    /// an integer type's domain: a parameter and a return type
-    /// written with the same integer type name are the same type
-    /// for passthrough, whatever domains they carry.
+    /// Whether this type and another name the same type, ignoring an integer type's domain: a parameter and a return type written with the same integer type name are the same type for passthrough, whatever domains they carry.
     #[must_use]
     pub fn same_type(&self, other: &Ty) -> bool {
         match (self, other) {
@@ -789,8 +624,7 @@ impl Ty {
         }
     }
 
-    /// Whether this is `Option<bool>`, the finite optional the flat
-    /// discrete axis already decomposes.
+    /// Whether this is `Option<bool>`, the finite optional the flat discrete axis already decomposes.
     #[must_use]
     pub fn is_option_bool(&self) -> bool {
         matches!(self, Self::Option(inner) if inner.is_bool())
@@ -817,8 +651,7 @@ impl Ty {
         }
     }
 
-    /// A payload a finite `Option` may wrap: `bool`, `()`, a same-file
-    /// enum, or an `Option` of those.
+    /// A payload a finite `Option` may wrap: `bool`, `()`, a same-file enum, or an `Option` of those.
     #[must_use]
     pub(crate) fn is_flat_payload(&self) -> bool {
         match self {
@@ -828,11 +661,7 @@ impl Ty {
         }
     }
 
-    /// An `Option` of a finite payload other than bare `Option<bool>`,
-    /// at most [`MAX_OPTION_DEPTH`] wrappers deep.
-    ///
-    /// `Option<bool>` keeps [`Value::Option`]. Deeper finite nests use
-    /// [`Value::Fin`].
+    /// An `Option` of a finite payload other than bare `Option<bool>`, at most [`MAX_OPTION_DEPTH`] wrappers deep.
     #[must_use]
     pub(crate) fn is_flat_option(&self) -> bool {
         let Self::Option(inner) = self else {
@@ -922,9 +751,7 @@ impl Ty {
         }
     }
 
-    /// Counts this type's rows without enumerating them. For an
-    /// integer this is the partition's row count, not the size of
-    /// any span the domain came from.
+    /// Counts this type's rows without enumerating them.
     #[must_use]
     pub fn domain_len(&self) -> u64 {
         match self {
@@ -948,10 +775,7 @@ impl Ty {
         }
     }
 
-    /// Enumerates this type's rows in domain order: `false` before
-    /// `true`, `None` before the `Some` values in inner order,
-    /// enum variants in declaration order, and an integer's
-    /// partition rows in ascending order.
+    /// Enumerates this type's rows in domain order: `false` before `true`, `None` before the `Some` values in inner order, enum variants in declaration order, and an integer's partition rows in ascending order.
     ///
     /// # Panics
     ///
@@ -992,8 +816,7 @@ impl Ty {
         }
     }
 
-    /// How many points a finite type has. Integer options and other
-    /// open carriers are not finite.
+    /// How many points a finite type has.
     fn flat_point_count(&self) -> u64 {
         match self {
             Self::Bool => 2,
@@ -1015,13 +838,7 @@ impl Ty {
         }
     }
 
-    /// The constants the candidate grammar may compare a parameter
-    /// of this type against in a point or ordering predicate. For
-    /// an integer these are the domain's cut points only: a row
-    /// that merely represents an interval is never a predicate
-    /// constant, because `param == representative` is not constant
-    /// on the interval the representative stands for. For the
-    /// finite types every value is a constant.
+    /// The constants the candidate grammar may compare a parameter of this type against in a point or ordering predicate.
     #[must_use]
     pub fn predicate_constants(&self) -> Vec<Value> {
         match self {
@@ -1039,9 +856,7 @@ impl Ty {
         }
     }
 
-    /// Whether a value belongs to this type's domain: for an
-    /// integer, membership in its [`IntDomain`]; for the finite
-    /// types, holding a value of the type at all.
+    /// Whether a value belongs to this type's domain: for an integer, membership in its [`IntDomain`]; for the finite types, holding a value of the type at all.
     #[must_use]
     pub fn contains_value(&self, value: &Value) -> bool {
         match (self, value) {
@@ -1123,11 +938,7 @@ impl Ty {
         matches!(self, Self::Int { .. })
     }
 
-    /// Whether parameters of this type take part in the candidate
-    /// grammar through `==` / `!=` point predicates against their
-    /// values. Boolean parameters are leaves of the grammar instead.
-    /// Slices are not point-predicate parameters: their observations
-    /// are projections, and the slice is not enumerated.
+    /// Whether parameters of this type take part in the candidate grammar through `==` / `!=` point predicates against their values.
     #[must_use]
     pub fn supports_point_predicates(&self) -> bool {
         self.is_option_bool()
@@ -1143,11 +954,7 @@ impl Ty {
             )
     }
 
-    /// The constants a valued candidate may use for this return
-    /// type without looking at the tests or the body: every value
-    /// of a finite type. An integer return has no such set; its
-    /// constants are the values appearing in the tests and the
-    /// body (design R2), so this returns `None` there.
+    /// The constants a valued candidate may use for this return type without looking at the tests or the body: every value of a finite type.
     #[must_use]
     pub fn enumerated_constants(&self) -> Option<Vec<Value>> {
         match self {
@@ -1165,11 +972,7 @@ impl Ty {
         }
     }
 
-    /// Bounds the anchored decomposition uses for an integer
-    /// parameter: the stated precondition span, or the type's own
-    /// range when the domain was inferred. `None` for a `usize`
-    /// parameter that has neither a guard nor a literal: no span
-    /// is invented.
+    /// Bounds the anchored decomposition uses for an integer parameter: the stated precondition span, or the type's own range when the domain was inferred.
     #[must_use]
     pub fn anchor_span(&self) -> Option<IntSpan> {
         let Self::Int { name, domain } = self else {
@@ -1195,9 +998,7 @@ impl Ty {
         }
     }
 
-    /// The integer type name when this parameter is an integer
-    /// with no span: `usize` and neither a guard nor a literal
-    /// bounded it.
+    /// The integer type name when this parameter is an integer with no span: `usize` and neither a guard nor a literal bounded it.
     #[must_use]
     pub(crate) fn unclaimed_type_name(&self) -> Option<&str> {
         match self {
@@ -1206,9 +1007,7 @@ impl Ty {
         }
     }
 
-    /// The stated (guard-given) domain of an integer type, as
-    /// `(min, max)`; `None` for other types and for inferred
-    /// domains.
+    /// The stated (guard-given) domain of an integer type, as `(min, max)`; `None` for other types and for inferred domains.
     #[must_use]
     pub fn stated_domain(&self) -> Option<(i128, i128)> {
         match self {
@@ -1220,9 +1019,7 @@ impl Ty {
         }
     }
 
-    /// The inferred domain of an integer type, as its cut points
-    /// and its rows; `None` for other types, for stated domains,
-    /// and for an inferred domain that has no rows.
+    /// The inferred domain of an integer type, as its cut points and its rows; `None` for other types, for stated domains, and for an inferred domain that has no rows.
     #[must_use]
     pub fn inferred_domain(&self) -> Option<(&[i128], &[i128])> {
         match self {
@@ -1236,9 +1033,6 @@ impl Ty {
 }
 
 /// Whether `value` belongs to `ty` over the type's carrier.
-///
-/// An integer payload is the whole type range. An inferred row set
-/// only samples that range, and a test may use any value of the type.
 fn payload_in_carrier(ty: &Ty, value: &Value) -> bool {
     match (ty, value) {
         (Ty::Int { name, .. }, Value::Int(value)) => {
@@ -1248,9 +1042,7 @@ fn payload_in_carrier(ty: &Ty, value: &Value) -> bool {
     }
 }
 
-/// Whether `value` is an element of `elem` over the element's full
-/// carrier, not over an inferred row set. Test slices carry elements
-/// the body never compared against, and those still belong to the type.
+/// Whether `value` is an element of `elem` over the element's full carrier, not over an inferred row set.
 fn elem_in_limits(elem: &Ty, value: &Value) -> bool {
     match (elem, value) {
         (Ty::Bool, Value::Bool(_)) => true,
@@ -1261,8 +1053,7 @@ fn elem_in_limits(elem: &Ty, value: &Value) -> bool {
     }
 }
 
-/// Writes `value` as a JSON number when it fits in `i64`, and as a
-/// decimal string otherwise. `None` stays JSON null.
+/// Writes `value` as a JSON number when it fits in `i64`, and as a decimal string otherwise.
 pub(crate) fn serialize_int<S: serde::Serializer>(
     value: &i128,
     serializer: S,
@@ -1310,18 +1101,13 @@ impl Serialize for JsonInt {
 }
 
 /// A concrete argument value of a supported type.
-///
-/// Values are built only by domain enumeration and by test parsing,
-/// so every value belongs to its parameter's [`Ty`] by construction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     /// A Boolean argument.
     Bool(bool),
     /// An `Option<bool>` argument.
     Option(Option<bool>),
-    /// An enum variant, rendered in full as `Enum::Variant`. The enum
-    /// name is part of the value, so variants of different enums never
-    /// compare equal.
+    /// An enum variant, rendered in full as `Enum::Variant`.
     Variant(String),
     /// An integer argument within its parameter's domain.
     Int(i128),
@@ -1329,8 +1115,7 @@ pub enum Value {
     Str(String),
     /// A slice argument, elements in source order.
     Slice(Vec<Value>),
-    /// An `Option` of an integer. Distinct from [`Value::Option`],
-    /// which stays the `Option<bool>` encoding.
+    /// An `Option` of an integer.
     OptionInt(Option<i128>),
     /// The `Ok` payload of a `Result` argument.
     Ok(Box<Value>),
@@ -1341,15 +1126,10 @@ pub enum Value {
     /// A `char` argument, rendered as a character literal.
     Char(char),
     /// A finite `f32` or `f64` argument.
-    ///
-    /// Rendered and serialized as the canonical literal, never as a
-    /// JSON number. `-0.0` is not a distinct value.
     Float(FloatPoint),
-    /// A finite `Option` other than `Option<bool>`: `None`, or
-    /// `Some` of a payload this value can already hold.
+    /// A finite `Option` other than `Option<bool>`: `None`, or `Some` of a payload this value can already hold.
     Fin(Option<Box<Value>>),
-    /// `Option<Option<integer>>`. The outer and inner `None` stay
-    /// distinct, which [`Value::OptionInt`] cannot express.
+    /// `Option<Option<integer>>`.
     NestInt(Option<Option<i128>>),
     /// A struct or tuple value, parts in source order.
     Record {
@@ -1423,11 +1203,6 @@ fn render_tuple_types(fields: &[(String, Ty)]) -> String {
 }
 
 /// Renders a sequence in the spelling of `form`.
-///
-/// A repeated element of length at least two uses `[value; n]`.
-/// `&[T]` stays `&[1, 0]`. `Vec<T>` is `vec![1, 0]`. `&Vec<T>` is
-/// `&vec![1, 0]`. [`Value::render`] always uses the slice spelling,
-/// because a stored value does not carry the parameter's form.
 #[must_use]
 pub(crate) fn render_sequence(elements: &[Value], form: SeqForm) -> String {
     let (open, close) = match form {
@@ -1484,15 +1259,6 @@ impl Serialize for Value {
 }
 
 /// How one declared argument lines up with the analysis parameters.
-///
-/// A signature that was not expanded leaves this empty: every
-/// parameter is then one declared argument. A struct argument lists
-/// its fields in declaration order, nested structs included, so a
-/// test literal flattens into the same order as [`Signature::params`].
-/// A tuple lists elements the same way (`p.0`, then `p.1`). A
-/// fixed-length array lists one leaf per index (`p[0]`, `p[1]`).
-/// A shared reference records that the harness must pass a reference,
-/// and the inner shape is what the checks range over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArgShape {
     /// One analysis parameter.
@@ -1509,10 +1275,6 @@ pub(crate) enum ArgShape {
     /// A fixed-length array, one leaf per element.
     Array(Vec<ArgShape>),
     /// A shared reference peeled before analysis.
-    ///
-    /// The inner shape is the referent. `&str` is a [`Self::Leaf`],
-    /// not a reference wrapper. `&[T]` is [`Self::Slice`], not a
-    /// reference wrapped around a slice.
     Ref(Box<ArgShape>),
     /// A shared slice. One declared argument and one analysis value.
     Slice,
@@ -1520,10 +1282,6 @@ pub(crate) enum ArgShape {
 
 impl ArgShape {
     /// Whether this shape, or anything nested in it, is a struct.
-    ///
-    /// The execution harness rebuilds tuples, arrays, and shared
-    /// references from their shapes. A struct value is still not
-    /// rebuilt.
     pub(crate) fn contains_struct(&self) -> bool {
         match self {
             Self::Leaf | Self::Slice => false,
@@ -1537,11 +1295,6 @@ impl ArgShape {
 }
 
 /// A parsed signature with one to four declared parameters.
-///
-/// A struct, tuple, or array parameter is expanded into one analysis
-/// parameter per field path before any check runs. A shared reference
-/// is peeled first. [`Signature::params`] is that expanded list.
-/// [`Signature::rust_source`] still renders the declaration.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Signature {
     pub(crate) name: String,
@@ -1554,9 +1307,6 @@ pub struct Signature {
     /// Declared argument shapes. Empty when nothing was expanded.
     pub(crate) arg_shapes: Vec<ArgShape>,
     /// Parameters absorbed into a whole-input relation (`xs.contains(&key)`).
-    ///
-    /// Each index is omitted from the axis list. The relation axis
-    /// covers that parameter together with the slice.
     pub(crate) absorbed: Vec<usize>,
 }
 
@@ -1580,10 +1330,6 @@ impl Signature {
     }
 
     /// Renders a Rust function header for use in diagnostic witnesses.
-    ///
-    /// An expanded signature renders the declaration (`p: Point`,
-    /// `p: (i32, bool)`, `x: &i32`), not the field paths the checks
-    /// range over.
     #[must_use]
     pub fn rust_source(&self) -> String {
         if let Some(header) = &self.source_header {
@@ -1609,9 +1355,7 @@ impl Signature {
         &self.return_ty
     }
 
-    /// Returns the precondition read from the body's leading assert
-    /// guards, when one was present. The analysis domain is the set of
-    /// inputs satisfying it.
+    /// Returns the precondition read from the body's leading assert guards, when one was present.
     #[must_use]
     pub fn precondition(&self) -> Option<&Expr> {
         self.precondition.as_ref()
@@ -1641,16 +1385,8 @@ pub enum Expr {
     /// Parameter index in signature order, so evaluation needs no name lookup.
     Var(usize),
     /// Point predicate: the parameter at this index equals the given value.
-    ///
-    /// Produced only for non-Boolean parameters compared against a
-    /// literal, in bodies and in generated candidates alike.
     Is(usize, Value),
-    /// Ordering predicate: the integer parameter at this index
-    /// compares to the literal by the given operator.
-    ///
-    /// Produced only when lowering precondition guards, where a
-    /// one-sided bound is kept as a condition instead of completing
-    /// a domain. Candidates never contain it.
+    /// Ordering predicate: the integer parameter at this index compares to the literal by the given operator.
     Cmp(usize, CmpOp, i128),
     /// Negation of its operand.
     Not(Box<Expr>),
@@ -1659,8 +1395,6 @@ pub enum Expr {
     /// Disjunction evaluated from left to right with short-circuiting.
     Or(Box<Expr>, Box<Expr>),
     /// Remainder predicate: the parameter leaves remainder `residue`
-    /// with `modulus`. This is the `==` form; `!=` is [`Expr::Not`]
-    /// of it. Candidates never contain it.
     Rem {
         /// Parameter index in signature order.
         param: usize,
@@ -1697,9 +1431,6 @@ pub enum Expr {
         key: Value,
     },
     /// `xs.contains(&key)` when `key` is another parameter.
-    ///
-    /// Produced only when the body is this atom or its negation and
-    /// `key` is not observed anywhere else.
     ContainsParam {
         /// Slice parameter index.
         slice: usize,
@@ -1716,18 +1447,13 @@ pub enum Expr {
         pred: ElementPred,
     },
     /// The parameter has this `Option` or `Result` tag.
-    ///
-    /// False for the other tag. A tag-only body uses this and does
-    /// not grow a payload axis.
     Tag {
         /// Parameter index in signature order.
         param: usize,
         /// The tag the predicate requires.
         kind: TagKind,
     },
-    /// Ordering on an integer payload. False when the tag differs,
-    /// so a `None` or the other `Result` tag is not a point on this
-    /// axis.
+    /// Ordering on an integer payload.
     PayloadCmp {
         /// Parameter index in signature order.
         param: usize,
@@ -1747,8 +1473,7 @@ pub enum Expr {
         /// Literal payload.
         value: i128,
     },
-    /// Equality with a finite payload (`bool`, `Option<bool>`, an
-    /// enum, or `()`). False when the tag differs.
+    /// Equality with a finite payload (`bool`, `Option<bool>`, an enum, or `()`).
     PayloadIs {
         /// Parameter index in signature order.
         param: usize,
@@ -1757,9 +1482,7 @@ pub enum Expr {
         /// Literal payload.
         value: Value,
     },
-    /// `xs[index]` compared with an integer literal. `index` is a
-    /// literal. False is not produced for a short slice: that length
-    /// is outside the function's domain.
+    /// `xs[index]` compared with an integer literal.
     IndexCmp {
         /// Slice parameter index.
         param: usize,
@@ -1800,9 +1523,6 @@ pub enum Polarity {
 }
 
 /// A predicate on one slice element.
-///
-/// Order, equality, and remainder use an integer literal. A Boolean
-/// element is the element itself. The binder in rendered labels is `x`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ElementPred {
     /// The Boolean element, or its negation.
@@ -1897,8 +1617,7 @@ impl CmpOp {
         }
     }
 
-    /// The operator with the operands swapped, for a literal written
-    /// on the left of the comparison.
+    /// The operator with the operands swapped, for a literal written on the left of the comparison.
     #[must_use]
     pub fn flipped(&self) -> Self {
         match self {
@@ -1911,9 +1630,6 @@ impl CmpOp {
 }
 
 /// Leaves count as one node. Each operator adds one to the size of its operands.
-///
-/// Counts saturate at `usize::MAX`, which still exceeds the small node limits
-/// used for bounded exploration.
 #[must_use]
 pub fn node_count(expr: &Expr) -> usize {
     match expr {
@@ -2221,9 +1937,6 @@ impl ArithOp {
 }
 
 /// Integer arithmetic over literals and integer parameters.
-///
-/// Candidates never contain it. A leaf with no parameter is a
-/// constant; a leaf that mentions a parameter varies inside a cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Arith {
     /// An integer literal.
@@ -2247,17 +1960,12 @@ pub fn arith_is_constant(arith: &Arith) -> bool {
     }
 }
 
-/// A value-producing expression for functions with a non-Boolean
-/// return type: a constant, a parameter of the return type passed
-/// through, a conditional whose condition is a Boolean [`Expr`], or
-/// integer arithmetic.
+/// A value-producing expression for functions with a non-Boolean return type: a constant, a parameter of the return type passed through, a conditional whose condition is a Boolean [`Expr`], or integer arithmetic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueExpr {
     /// A constant result independent of the input assignment.
     Const(Value),
-    /// Parameter index in signature order. The parameter's type is
-    /// the return type, except a `String` return of a `&str` or
-    /// `String` parameter: that shape is the argument itself.
+    /// Parameter index in signature order.
     Param(usize),
     /// Conditional: condition, then-branch, else-branch.
     If(Box<Expr>, Box<ValueExpr>, Box<ValueExpr>),
@@ -2275,7 +1983,6 @@ pub enum ValueExpr {
 }
 
 /// A lowered function body: a Boolean expression for `bool`
-/// returns, a value expression otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
     /// Body of a function returning `bool`.
@@ -2284,8 +1991,7 @@ pub enum Body {
     Valued(ValueExpr),
 }
 
-/// Counts nodes in a value expression: leaves count as one, and an
-/// `if` adds one to the sizes of its condition and both branches.
+/// Counts nodes in a value expression: leaves count as one, and an `if` adds one to the sizes of its condition and both branches.
 #[must_use]
 pub fn value_node_count(expr: &ValueExpr) -> usize {
     match expr {

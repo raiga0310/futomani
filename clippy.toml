@@ -1,4 +1,4 @@
-# Clippy configuration for contract-lens. See HARNESS.md for the rationale
+# Clippy configuration for futomani. See HARNESS.md for the rationale
 # behind every setting here and in the [lints] tables in Cargo.toml.
 
 # Tests are allowed to panic: a panic *is* the assertion there.

@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, Check, analyze_primary},
     anchored::{AnchoredEvidence, ReasonTag},
     contract::DiagnosticStatus::{Satisfied, Unknown, Violated},
@@ -57,7 +57,7 @@ fn report(analysis: &Analysis) -> String {
     String::from_utf8(out).unwrap()
 }
 
-fn evidence(check: &contract_lens::analyzer::Check<AnchoredEvidence>) -> String {
+fn evidence(check: &futomani::analyzer::Check<AnchoredEvidence>) -> String {
     check.evidence.lines.join("\n")
 }
 
@@ -669,7 +669,7 @@ fn literal_pattern_on_an_inferred_integer_is_read() {
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

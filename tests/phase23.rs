@@ -12,7 +12,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, Check, analyze_primary},
     anchored::{AnchoredEvidence, ReasonTag},
     contract::{
@@ -108,7 +108,7 @@ fn diagnose_parsed(
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, analyze_primary},
     contract::{
         DiagnosticStatus::{Satisfied, Violated},
@@ -77,7 +77,7 @@ fn acceptance_generic(case: &str, function: &str) -> Run {
 fn finish(
     case: &str,
     function: &str,
-    implementation: &mut contract_lens::frontend::ParsedImplementation,
+    implementation: &mut futomani::frontend::ParsedImplementation,
     tests: &str,
 ) -> Run {
     let parsed = parse_tests(tests, &implementation.signature)
@@ -121,7 +121,7 @@ fn finish(
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

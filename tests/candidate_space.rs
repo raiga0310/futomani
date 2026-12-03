@@ -7,7 +7,7 @@
 //! candidate class, so a grammar, leaf-set, or enumeration-order change
 //! has to update them deliberately rather than drift past unnoticed.
 
-use contract_lens::{
+use futomani::{
     candidate::{generate, generate_typed, generate_valued},
     ir::{Expr, IntDomain, Ty, Value},
     semantics::{assignments, behavior},

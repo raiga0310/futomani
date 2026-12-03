@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use contract_lens::frontend::parse_implementation;
+use futomani::frontend::parse_implementation;
 
 fn wishlist(case: &str, file: &str) -> String {
     let path = format!("../.scratch/phase25-wishlist/{case}/{file}");

@@ -1,4 +1,4 @@
-# cargo-deny configuration for contract-lens. See HARNESS.md.
+# cargo-deny configuration for futomani. See HARNESS.md.
 # Dependency rot is a supply-chain problem, not a style problem: known
 # vulnerabilities fail the harness; hygiene issues warn.
 

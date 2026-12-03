@@ -37,7 +37,7 @@ fn wishlist_path(case: &str, file: &str) -> PathBuf {
 }
 
 fn analyze(implementation: &Path, tests: &Path, function: &str) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

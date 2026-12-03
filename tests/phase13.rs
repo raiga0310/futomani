@@ -22,7 +22,7 @@ fn wishlist(name: &str, file: &str) -> PathBuf {
 }
 
 fn run(implementation: &Path, tests: &Path, function: &str, format: &str, execute: bool) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_contract-lens"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_futomani"));
     command
         .arg("analyze")
         .arg("--implementation")
@@ -176,7 +176,7 @@ fn execute_report(name: &str, function: &str) -> Value {
 
 #[test]
 fn unbounded_usize_is_reported_without_inventing_a_maximum() {
-    let dir = std::env::temp_dir().join("contract-lens-phase13-unclaimed");
+    let dir = std::env::temp_dir().join("futomani-phase13-unclaimed");
     fs::create_dir_all(&dir).expect("temp dir");
     let implementation = dir.join("impl.rs");
     let tests = dir.join("tests.rs");
@@ -195,7 +195,7 @@ fn unbounded_usize_is_reported_without_inventing_a_maximum() {
 
 #[test]
 fn u128_and_i128_are_rejected_because_the_cut_successor_overflows() {
-    let dir = std::env::temp_dir().join("contract-lens-phase13-carrier");
+    let dir = std::env::temp_dir().join("futomani-phase13-carrier");
     fs::create_dir_all(&dir).expect("temp dir");
     let tests = dir.join("tests.rs");
     fs::write(&tests, "#[test]\nfn t() { let _ = 1; }\n").expect("tests");

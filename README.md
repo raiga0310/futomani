@@ -1,6 +1,6 @@
-# contract-lens
+# futomani
 
-contract-lens diagnoses tests for a small Rust function from the cell
+futomani diagnoses tests for a small Rust function from the cell
 decomposition its implementation already draws. Parameters may be `bool`,
 `Option<bool>`, `Option` of an integer, `Option<Option<integer>>`, a
 finite `Option` of `bool`, `()`, a same-file enum, or `Option` of those

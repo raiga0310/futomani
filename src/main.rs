@@ -10,7 +10,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, analyze, analyze_primary, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
     contract::{SkippedTest, TestCase},
@@ -126,7 +126,7 @@ fn main() -> ExitCode {
 /// is executed, so a run never executes target code silently.
 fn attach_execution(
     args: &AnalyzeArgs,
-    signature: &contract_lens::ir::Signature,
+    signature: &futomani::ir::Signature,
     body: Option<&Body>,
     implementation_source: &str,
     tests: &[TestCase],

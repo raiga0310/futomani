@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, analyze_primary},
     contract::{
         DiagnosticStatus::{Satisfied, Unknown, Unsupported, Violated},
@@ -37,7 +37,7 @@ fn wishlist(case: &str, file: &str) -> String {
 struct Run {
     analysis: Analysis,
     cases: Vec<TestCase>,
-    skipped: Vec<contract_lens::contract::SkippedTest>,
+    skipped: Vec<futomani::contract::SkippedTest>,
     params: Vec<String>,
     generic: String,
     concrete: String,
@@ -107,7 +107,7 @@ struct CliOutput {
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> CliOutput {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

@@ -29,7 +29,7 @@ fn reports(dir: &str, implementation: &str, tests: &str, function: &str) -> (Val
 }
 
 fn run(implementation: &Path, tests: &Path, function: &str, format: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

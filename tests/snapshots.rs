@@ -149,7 +149,7 @@ fn run_scenario(scenario: &Scenario, format: &str) -> Output {
     // Relative fixture paths keep the paths embedded in unsupported
     // reports stable, so goldens do not depend on the checkout location.
     let fixture = PathBuf::from("tests/fixtures").join(scenario.name);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_contract-lens"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_futomani"));
     command
         .current_dir(manifest_dir())
         .arg("analyze")

@@ -1,6 +1,6 @@
 //! Integration tests for the three diagnostics and their evidence.
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, SufficiencyEvidence, analyze, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
     contract::{

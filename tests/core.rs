@@ -1,11 +1,11 @@
 //! Integration tests for the frontend, IR, and semantics: parsing the supported
 //! subset, rejecting unsupported syntax, and evaluating truth tables.
 
-use contract_lens::contract::{ParsedTests, SkippedReason};
-use contract_lens::frontend::{
+use futomani::contract::{ParsedTests, SkippedReason};
+use futomani::frontend::{
     FrontendError, parse_embedded_tests, parse_function, parse_implementation, parse_tests,
 };
-use contract_lens::ir::{Body, Expr, Value};
+use futomani::ir::{Body, Expr, Value};
 
 const IMPLEMENTATION: &str = include_str!("../examples/eligible/implementation.rs");
 const TESTS: &str = include_str!("../examples/eligible/tests.rs");

@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output},
 };
 
-use contract_lens::report::{TextStyle, UnsupportedReport};
+use futomani::report::{TextStyle, UnsupportedReport};
 use serde_json::{Value, json};
 
 fn example(file: &str) -> PathBuf {
@@ -17,7 +17,7 @@ fn example(file: &str) -> PathBuf {
 }
 
 fn analyze_command(implementation: &Path, tests: &Path, format: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_contract-lens"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_futomani"));
     command
         .arg("analyze")
         .arg("--implementation")
@@ -103,7 +103,7 @@ fn eligible_json_reports_check_statuses_scope_and_witnesses() {
 
 #[test]
 fn unsupported_body_and_unparseable_inputs_have_different_reports() {
-    let temp = std::env::temp_dir().join(format!("contract-lens-cli-{}", std::process::id()));
+    let temp = std::env::temp_dir().join(format!("futomani-cli-{}", std::process::id()));
     fs::create_dir_all(&temp).unwrap();
     let implementation = temp.join("implementation.rs");
     let tests = temp.join("tests.rs");

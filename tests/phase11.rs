@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, Check, analyze_primary},
     anchored::AnchoredEvidence,
     contract::{
@@ -37,7 +37,7 @@ fn wishlist_path(name: &str) -> PathBuf {
 struct Run {
     analysis: Analysis,
     cases: Vec<TestCase>,
-    skipped: Vec<contract_lens::contract::SkippedTest>,
+    skipped: Vec<futomani::contract::SkippedTest>,
     params: Vec<String>,
     text: String,
 }
@@ -77,7 +77,7 @@ fn acceptance(impl_name: &str, tests_name: &str, function: &str) -> Run {
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

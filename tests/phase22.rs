@@ -12,7 +12,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, Check, analyze_primary},
     anchored::{AnchoredEvidence, ReasonTag},
     contract::{
@@ -43,8 +43,8 @@ struct Run {
     params: Vec<String>,
     source: String,
     text: String,
-    cases: Vec<contract_lens::contract::TestCase>,
-    skipped: Vec<contract_lens::contract::SkippedTest>,
+    cases: Vec<futomani::contract::TestCase>,
+    skipped: Vec<futomani::contract::SkippedTest>,
 }
 
 fn acceptance(case: &str, function: &str) -> Run {
@@ -76,8 +76,8 @@ fn acceptance(case: &str, function: &str) -> Run {
 
 fn diagnose_parsed(
     implementation: &ParsedImplementation,
-    cases: &[contract_lens::contract::TestCase],
-    skipped: &[contract_lens::contract::SkippedTest],
+    cases: &[futomani::contract::TestCase],
+    skipped: &[futomani::contract::SkippedTest],
 ) -> Analysis {
     let body = implementation.body.as_ref().map_err(ToString::to_string);
     analyze_primary(
@@ -110,7 +110,7 @@ fn diagnose(source: &str, tests: &str, function: &str) -> Run {
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

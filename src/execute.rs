@@ -562,10 +562,7 @@ impl ScratchDir {
         let base = env::temp_dir();
         loop {
             let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!(
-                "contract-lens-execute-{}-{count}",
-                std::process::id()
-            ));
+            let dir = base.join(format!("futomani-execute-{}-{count}", std::process::id()));
             match fs::create_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -711,7 +708,7 @@ fn build_harness(dir: &Path, working_dir: &Path) -> Result<PathBuf, String> {
     Ok(dir
         .join("target")
         .join("debug")
-        .join(format!("contract-lens-harness{}", env::consts::EXE_SUFFIX)))
+        .join(format!("futomani-harness{}", env::consts::EXE_SUFFIX)))
 }
 
 /// Executes one point in its own harness process, bounded by the
@@ -1062,7 +1059,7 @@ fn run_self_contained(
 /// joins a workspace an ancestor directory might define.
 fn write_harness_crate(dir: &Path, dependency: Option<(&str, &Path)>) -> Result<(), String> {
     let mut manifest = String::from(
-        "[package]\nname = \"contract-lens-harness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        "[package]\nname = \"futomani-harness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n",
     );
     if let Some((crate_name, crate_dir)) = dependency {
         // Writing into a String is infallible.

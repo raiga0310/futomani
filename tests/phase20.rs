@@ -1,8 +1,8 @@
 //! Tuple returns and `String` returns.
 //!
 //! The five acceptance pairs live under `../.scratch/phase20-wishlist`.
-//! A tuple of two to four scalars is a [`contract_lens::ir::Ty::Record`]
-//! with [`contract_lens::ir::RecordForm::Tuple`]. `String` is a valued
+//! A tuple of two to four scalars is a [`futomani::ir::Ty::Record`]
+//! with [`futomani::ir::RecordForm::Tuple`]. `String` is a valued
 //! return on the `&str` point lattice. Neither adds an input axis.
 
 use std::{
@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, analyze_primary},
     anchored::ReasonTag,
     contract::{
@@ -85,7 +85,7 @@ fn acceptance(case: &str, function: &str) -> Run {
 }
 
 fn cli(implementation: &Path, tests: &Path, function: &str, extra: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_contract-lens"))
+    let output = Command::new(env!("CARGO_BIN_EXE_futomani"))
         .arg("analyze")
         .arg("--implementation")
         .arg(implementation)

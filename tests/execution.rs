@@ -13,7 +13,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use contract_lens::{
+use futomani::{
     analyzer::{Analysis, analyze},
     candidate::generate_typed,
     contract::{DiagnosticStatus, TestCase},
@@ -33,7 +33,7 @@ impl TempDir {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let count = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!(
-            "contract-lens-test-{label}-{}-{count}",
+            "futomani-test-{label}-{}-{count}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -168,7 +168,7 @@ fn is_square(n: i32) -> bool {
         panic!("expected a completed run, got {section:?}");
     };
     assert_eq!(results.tested_agreeing(), 5);
-    let disagreements: Vec<&contract_lens::execute::TestedPoint> = results
+    let disagreements: Vec<&futomani::execute::TestedPoint> = results
         .tested
         .iter()
         .filter(|point| !point.agrees())
@@ -497,8 +497,8 @@ fn cases() {
 /// section's text and JSON shapes are pinned byte-for-byte without
 /// paying for a harness build in the golden test.
 fn recorded_analysis() -> Analysis {
-    use contract_lens::candidate::generate;
-    use contract_lens::execute::{
+    use futomani::candidate::generate;
+    use futomani::execute::{
         CandidateAgreement, CandidateDisagreement, ExecutionResults, SampledPoint, TestedPoint,
     };
 

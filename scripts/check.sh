@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# contract-lens static harness. Every stage is a gate: the script exits
+# futomani static harness. Every stage is a gate: the script exits
 # non-zero at the first failing stage. See HARNESS.md for what each stage
 # covers and, just as important, what it does not.
 #

@@ -123,15 +123,7 @@ impl<'a> UnsupportedReport<'a> {
                     max_nodes,
                     arity,
                 },
-                input_domain_size: signature.map(|signature| {
-                    // A parsed signature's total domain is at most 64,
-                    // so every factor fits in usize.
-                    signature
-                        .param_types()
-                        .iter()
-                        .map(|ty| usize::try_from(ty.domain_len()).unwrap_or(usize::MAX))
-                        .product()
-                }),
+                input_domain_size: signature.map(capped_domain_size),
                 max_candidates,
                 generated_count: 0,
                 truncated: None,
@@ -187,6 +179,20 @@ impl<'a> UnsupportedReport<'a> {
             style,
         )
     }
+}
+
+/// Product of the parameter row counts, capped at [`usize::MAX`].
+///
+/// [`Ty::domain_len`] is [`u64::MAX`] for a carrier that is not a
+/// finite row list. A skipped signature can contain two such
+/// factors, and a bare `usize` product overflows there. The cap
+/// means "too large to enumerate".
+fn capped_domain_size(signature: &Signature) -> usize {
+    let rows = signature
+        .param_types()
+        .iter()
+        .try_fold(1_u64, |size, ty| size.checked_mul(ty.domain_len()));
+    usize::try_from(rows.unwrap_or(u64::MAX)).unwrap_or(usize::MAX)
 }
 
 /// Write a pretty-printed JSON report followed by a newline.

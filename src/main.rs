@@ -17,7 +17,7 @@ use futomani::{
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{
         FrontendError, parse_embedded_module_tests, parse_embedded_tests, parse_instantiated,
-        parse_tests, return_constants,
+        parse_tests, parse_tests_and_embedded_modules, return_constants,
     },
     ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
@@ -220,6 +220,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         args,
         &SourceSet {
             embedded_module_only: false,
+            combined_module_tests: false,
             implementation_path: Some(implementation_path.clone()),
             implementation_label: implementation_path.display().to_string(),
             tests_label: tests_path.display().to_string(),
@@ -235,6 +236,9 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
 /// plus every text tests are read from.
 struct SourceSet {
     embedded_module_only: bool,
+    /// Project mode reads each test text's module-embedded tests in
+    /// the same parse, so `embedded_sources` stays empty there.
+    combined_module_tests: bool,
     implementation_path: Option<PathBuf>,
     implementation_label: String,
     tests_label: String,
@@ -247,8 +251,17 @@ struct SourceSet {
 /// files first, then tests embedded in implementation sources.
 fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, FrontendError> {
     let mut total: Option<ParsedTests> = None;
+    let mut embedded_total = ParsedTests {
+        cases: Vec::new(),
+        skipped: Vec::new(),
+    };
     for text in &set.test_texts {
-        let parsed = parse_tests(text, signature)?;
+        let (parsed, embedded) = if set.combined_module_tests {
+            let (parsed, embedded) = parse_tests_and_embedded_modules(text, signature)?;
+            (parsed, Some(embedded))
+        } else {
+            (parse_tests(text, signature)?, None)
+        };
         match &mut total {
             Some(total) => {
                 total.cases.extend(parsed.cases);
@@ -256,11 +269,19 @@ fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, 
             }
             None => total = Some(parsed),
         }
+        if let Some(embedded) = embedded {
+            embedded_total.cases.extend(embedded.cases);
+            embedded_total.skipped.extend(embedded.skipped);
+        }
     }
     let mut total = total.unwrap_or(ParsedTests {
         cases: Vec::new(),
         skipped: Vec::new(),
     });
+    // Embedded cases keep their place after every plain case, as
+    // when the two reads happen separately.
+    total.cases.extend(embedded_total.cases);
+    total.skipped.extend(embedded_total.skipped);
     for text in &set.embedded_sources {
         let embedded = if set.embedded_module_only {
             parse_embedded_module_tests(text, signature)
@@ -479,6 +500,7 @@ fn route_state(
 fn route_state_project(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
+    free_function_claims: bool,
 ) -> Option<Result<(), Box<dyn Error>>> {
     // A file that never mentions the target name cannot define it,
     // call it, or hold its traces: only mentioning files are parsed.
@@ -535,10 +557,7 @@ fn route_state_project(
             .into()),
         });
     }
-    if mentioning
-        .iter()
-        .any(|file| futomani::state::has_free_function(&file.source, &args.function))
-    {
+    if free_function_claims {
         return None;
     }
     let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
@@ -600,9 +619,8 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         project.files.len(),
         project.root.display()
     );
-    if let Some(result) = route_state_project(args, &project) {
-        return result;
-    }
+    // The free-function scan runs once here; the state route reuses
+    // its outcome instead of parsing the mentioning files again.
     let defining: Vec<&futomani::project::ProjectFile> = project
         .files
         .iter()
@@ -611,6 +629,9 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                 && futomani::state::has_free_function(&file.source, &args.function)
         })
         .collect();
+    if let Some(result) = route_state_project(args, &project, !defining.is_empty()) {
+        return result;
+    }
     match defining.as_slice() {
         [only] => {
             // Tests for the target can only live in files that
@@ -625,12 +646,13 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                 args,
                 &SourceSet {
                     embedded_module_only: true,
+                    combined_module_tests: true,
                     implementation_path: None,
                     implementation_label: only.path.display().to_string(),
                     tests_label: "the project".to_string(),
                     implementation: futomani::project::function_view(&only.source),
-                    test_texts: all.clone(),
-                    embedded_sources: all,
+                    test_texts: all,
+                    embedded_sources: Vec::new(),
                 },
                 false,
             )

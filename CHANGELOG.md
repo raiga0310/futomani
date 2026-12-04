@@ -6,6 +6,16 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Project mode is much faster. A standard single-package layout is
+  now read directly, without spawning `cargo metadata` (any other
+  shape — workspaces, custom target paths, disabled autodiscovery —
+  still goes through `cargo metadata`), and the readers share
+  parses: state-type discovery parses each file once instead of
+  once per struct, the free-function scan runs once per project,
+  and a file's tests and module-embedded tests are read over one
+  parse. Median end-to-end times on this machine: the benchmark
+  fixture 16.3 ms → 2.6 ms, a generated 400-file project
+  19.2 ms → 6.3 ms.
 - A benchmark gate in the harness: `scripts/check.sh` now runs
   `benches/perf.rs` and fails when a scenario's best time regresses
   past the recorded baseline (`benches/baseline.json`, +30% + 1 ms),

@@ -330,6 +330,12 @@ fn unsupported(message: impl Into<String>) -> FrontendError {
 /// a readable method of the type.
 fn parse_state_type(source: &str, type_name: &str) -> Result<StateImpl, FrontendError> {
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
+    parse_state_type_in(&file, type_name)
+}
+
+/// [`parse_state_type`] over an already parsed file, so discovery
+/// can try every struct in a file against one parse.
+fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, FrontendError> {
     let mut map_field: Option<(String, Ty, Ty)> = None;
     for item in &file.items {
         let Item::Struct(strukt) = item else { continue };
@@ -441,7 +447,7 @@ pub fn parse_state_implementation(
         if parsed.iter().any(|imp| imp.type_name == name) {
             continue;
         }
-        if let Ok(imp) = parse_state_type(source, &name) {
+        if let Ok(imp) = parse_state_type_in(&file, &name) {
             parsed.push(imp);
         }
     }

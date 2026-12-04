@@ -55,10 +55,12 @@ cell unwitnessed, so B1 (or partition determination) is **Violated**.
 
 ## Usage
 
-With no file options, the tool scans the whole Cargo project (via
-`cargo metadata`): the target function or state type and its tests
-are resolved across the project's sources, including unit tests in
-`#[cfg(test)]` modules and integration tests under `tests/`.
+With no file options, the tool scans the whole Cargo project: the
+target function or state type and its tests are resolved across the
+project's sources, including unit tests in `#[cfg(test)]` modules
+and integration tests under `tests/`. A standard single-package
+layout is read directly; anything else (workspaces, custom target
+paths) is resolved through `cargo metadata`.
 Installed under the name `cargo-futomani`, it runs as a cargo
 subcommand:
 

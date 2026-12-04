@@ -7714,6 +7714,33 @@ pub fn parse_embedded_module_tests(
     })
 }
 
+/// Read a source's tests and its module-embedded tests over one
+/// parse: the pair ([`parse_tests`], [`parse_embedded_module_tests`])
+/// without paying for the parse twice.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_tests_and_embedded_modules(
+    source: &str,
+    target: &Signature,
+) -> Result<(ParsedTests, ParsedTests), FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = TestReader::new(target);
+    reader.read_context(&file.items);
+    let plain = ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    };
+    let mut reader = TestReader::new(target);
+    reader.read_embedded_modules(&file.items);
+    let embedded = ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    };
+    Ok((plain, embedded))
+}
+
 /// The names visible in one module of a tests source, resolved against the target: `use` aliases, single-assertion helpers that can be inlined, and functions that involve the target in a shape that cannot (whose call sites are reported as skipped).
 #[derive(Default)]
 struct Scope {

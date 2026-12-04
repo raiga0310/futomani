@@ -4,7 +4,7 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
-## Unreleased
+## 0.38.0 — 2026-12-04
 
 - Remainder-class suggestions are anchored at zero and state the
   family: the suggested member of an unwitnessed remainder cell is

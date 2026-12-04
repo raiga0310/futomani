@@ -480,16 +480,27 @@ fn route_state_project(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
 ) -> Option<Result<(), Box<dyn Error>>> {
-    let all_sources: Vec<&str> = project
+    // A file that never mentions the target name cannot define it,
+    // call it, or hold its traces: only mentioning files are parsed.
+    // The substring scan itself is the cheap part.
+    let mentioning: Vec<&futomani::project::ProjectFile> = project
         .files
         .iter()
-        .map(|file| file.source.as_str())
+        .filter(|file| file.source.contains(&args.function))
         .collect();
+    let trace_sources = |type_name: &str| -> Vec<&str> {
+        project
+            .files
+            .iter()
+            .filter(|file| file.source.contains(type_name))
+            .map(|file| file.source.as_str())
+            .collect()
+    };
     if let Some(type_name) = &args.type_name {
         note_state_flags(args);
         let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
         let mut struct_error: Option<String> = None;
-        for file in &project.files {
+        for file in &mentioning {
             match futomani::state::parse_state_implementation(
                 &file.source,
                 Some(type_name),
@@ -504,7 +515,9 @@ fn route_state_project(
             }
         }
         return Some(match candidates.as_slice() {
-            [(imp, target)] => report_state(args, imp, *target, "", &all_sources),
+            [(imp, target)] => {
+                report_state(args, imp, *target, "", &trace_sources(&imp.type_name))
+            }
             [] => report_state_unavailable(
                 args,
                 &format!("{type_name}::{}", args.function),
@@ -522,15 +535,14 @@ fn route_state_project(
             .into()),
         });
     }
-    if project
-        .files
+    if mentioning
         .iter()
         .any(|file| futomani::state::has_free_function(&file.source, &args.function))
     {
         return None;
     }
     let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
-    for file in &project.files {
+    for file in &mentioning {
         if let Ok((imp, target)) =
             futomani::state::parse_state_implementation(&file.source, None, &args.function)
         {
@@ -550,7 +562,13 @@ fn route_state_project(
     match candidates.as_slice() {
         [(imp, target)] => {
             note_state_flags(args);
-            Some(report_state(args, imp, *target, "", &all_sources))
+            Some(report_state(
+                args,
+                imp,
+                *target,
+                "",
+                &trace_sources(&imp.type_name),
+            ))
         }
         [] => None,
         several => Some(Err(format!(
@@ -588,13 +606,19 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     let defining: Vec<&futomani::project::ProjectFile> = project
         .files
         .iter()
-        .filter(|file| futomani::state::has_free_function(&file.source, &args.function))
+        .filter(|file| {
+            file.source.contains(&args.function)
+                && futomani::state::has_free_function(&file.source, &args.function)
+        })
         .collect();
     match defining.as_slice() {
         [only] => {
+            // Tests for the target can only live in files that
+            // mention its name; the rest are not parsed at all.
             let all: Vec<String> = project
                 .files
                 .iter()
+                .filter(|file| file.source.contains(&args.function))
                 .map(|file| file.source.clone())
                 .collect();
             diagnose_files(

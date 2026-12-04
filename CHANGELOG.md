@@ -6,6 +6,17 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Performance: project mode now parses only the files that mention
+  the target name (a file that never mentions it can neither define
+  it nor test it). On TheAlgorithms/Rust (421 files) a diagnosis
+  drops from seconds to ~0.05 s; a 400-file generated project from
+  ~100 ms to ~20 ms. `cargo bench` runs the end-to-end scenarios in
+  `benches/perf.rs`.
+- Inert attributes on the target function and on enum variants —
+  documentation comments above all, plus lint levels, `must_use`,
+  `inline`, and `track_caller` — are now read past instead of making
+  the signature unavailable. Attributes that can change meaning
+  (`cfg`, `cfg_attr`, procedural attributes) are still rejected.
 - Project mode: with no `--implementation` / `--tests`, the whole
   Cargo project is scanned (`cargo metadata`), and the target and
   its tests are resolved across all sources — unit tests inside

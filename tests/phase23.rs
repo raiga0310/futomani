@@ -410,8 +410,18 @@ fn g(a: bool) -> bool { a }
 }
 
 #[test]
-fn an_outer_doc_on_the_function_stays_unsupported() {
-    let source = "/// Function documentation.\nfn f(a: bool) -> bool { a }\n";
+fn inert_attributes_on_the_function_are_ignored() {
+    // A doc comment is an attribute in Rust syntax, and real code
+    // carries one on most public functions; it cannot change what
+    // the function computes, so it is read past.
+    let source = "/// Function documentation.\n#[must_use]\nfn f(a: bool) -> bool { a }\n";
+    let parsed = parse_function(source).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(parsed.signature.name(), "f");
+}
+
+#[test]
+fn a_meaningful_attribute_on_the_function_stays_unsupported() {
+    let source = "#[cfg(test)]\nfn f(a: bool) -> bool { a }\n";
     let error = parse_function(source).unwrap_err().to_string();
     assert!(
         error.contains("attributes on Boolean functions are unsupported"),

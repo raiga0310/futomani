@@ -85,6 +85,29 @@ fn ignored_file_attribute(attr: &syn::Attribute) -> bool {
     }
 }
 
+/// Attributes on a function or enum variant that carry no meaning
+/// for this frontend: documentation, lint levels, and inert markers
+/// (`must_use`, `inline`, `track_caller`). Anything that can change
+/// what the item is or does — `cfg`, `cfg_attr`, procedural
+/// attributes — is not ignored.
+fn ignored_item_attribute(attr: &syn::Attribute) -> bool {
+    if matches!(attr.style, syn::AttrStyle::Inner(_)) {
+        return false;
+    }
+    match &attr.meta {
+        syn::Meta::NameValue(meta) => meta.path.is_ident("doc"),
+        syn::Meta::List(meta) => {
+            meta.path.is_ident("doc")
+                || is_lint_level(&meta.path)
+                || meta.path.is_ident("must_use")
+                || meta.path.is_ident("inline")
+        }
+        syn::Meta::Path(path) => {
+            path.is_ident("must_use") || path.is_ident("inline") || path.is_ident("track_caller")
+        }
+    }
+}
+
 /// `#![allow(...)]`, `#![warn(...)]`, `#![deny(...)]`, or `#![forbid(...)]`.
 fn is_lint_level(path: &syn::Path) -> bool {
     path.is_ident("allow")
@@ -2215,7 +2238,10 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
     }
     let mut variants: Vec<String> = Vec::with_capacity(declaration.variants.len());
     for variant in &declaration.variants {
-        if !variant.attrs.is_empty()
+        if variant
+            .attrs
+            .iter()
+            .any(|attr| !ignored_item_attribute(attr))
             || !matches!(variant.fields, Fields::Unit)
             || variant.discriminant.is_some()
         {
@@ -2248,7 +2274,11 @@ fn lower_signature(
     domains: &[(String, i128, i128)],
 ) -> Result<(Signature, Vec<Vec<i128>>), FrontendError> {
     check_function_declaration(function)?;
-    if !function.attrs.is_empty() {
+    if function
+        .attrs
+        .iter()
+        .any(|attr| !ignored_item_attribute(attr))
+    {
         return Err(unsupported(
             "attributes on Boolean functions are unsupported",
         ));

@@ -558,8 +558,8 @@ fn a_slice_suggestion_stays_a_slice_literal() {
 fn out_of_scope_vec_forms_are_rejected_with_a_reason() {
     let cases = [
         (
-            "fn f(x: bool) -> Vec<i32> { let _ = x; Vec::new() }",
-            "Vec return types are unsupported",
+            "fn f(x: bool) -> Vec<String> { let _ = x; Vec::new() }",
+            "Vec element of `return` must be an integer or bool",
         ),
         (
             "fn f(x: bool) -> &Vec<i32> { let _ = x; unimplemented!() }",

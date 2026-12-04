@@ -6,6 +6,14 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- `Vec` returns of integers or `bool` are now diagnosed: the body is
+  read when it builds the vector as a `vec!` literal, returns a
+  parameter of the same type, or branches over those with `if` /
+  `match`; other bodies stay extraction limits, with test consistency
+  still checked. Comparison literals inside tuple, struct, array, and
+  `vec!` literals now seed inferred domains, so a point predicate in
+  an element position parses like the same predicate elsewhere.
+
 ## 0.31.0 — 2026-12-03
 
 - Bodies now read pure scalar method calls on integer parameters:

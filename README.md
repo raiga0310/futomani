@@ -297,7 +297,8 @@ name every value.
 | `f32`, `f64` | Limited | A finite literal, or the float argument of the same width |
 | Named-field struct | ✓ | Every field one of the value types above |
 | Tuple of two to four scalars | ✓ | Elements are an integer, `bool`, `char`, or `&str` |
-| A slice, a `Vec`, an array, or another reference | ✗ | |
+| `Vec` of integers or `bool` | Limited | The body must build it as a `vec!` literal, a parameter of the same type, or an `if` / `match` of those; loop and iterator bodies stay unread |
+| A slice, an array, or another reference | ✗ | |
 
 ### Bodies and tests
 

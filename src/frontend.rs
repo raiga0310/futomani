@@ -271,6 +271,19 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
             collect_body_constants(else_branch, values);
         }
         ValueExpr::Arith(arith) => collect_arith_constants(arith, values),
+        ValueExpr::Seq(elements) => {
+            if let Some(value) = constant_seq(expr) {
+                values.push(value);
+            }
+            for element in elements {
+                if matches!(
+                    element,
+                    ValueExpr::If(..) | ValueExpr::Record { .. } | ValueExpr::Seq(_)
+                ) {
+                    collect_body_constants(element, values);
+                }
+            }
+        }
         ValueExpr::Record { fields, .. } => {
             if let Some(value) = constant_record(expr) {
                 values.push(value);
@@ -282,6 +295,21 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
             }
         }
     }
+}
+
+/// The sequence, when every element is a constant.
+fn constant_seq(expr: &ValueExpr) -> Option<Value> {
+    let ValueExpr::Seq(elements) = expr else {
+        return None;
+    };
+    let mut values = Vec::with_capacity(elements.len());
+    for element in elements {
+        let ValueExpr::Const(value) = element else {
+            return None;
+        };
+        values.push(value.clone());
+    }
+    Some(Value::Slice(values))
 }
 
 /// The record, when every field is a constant.
@@ -2374,6 +2402,12 @@ fn parse_typed_value(
     signature: &Signature,
     expected: &Ty,
 ) -> Result<ValueExpr, FrontendError> {
+    if let Ty::Slice {
+        form: SeqForm::Vec, ..
+    } = expected
+    {
+        return parse_vec_value(expr, signature, expected);
+    }
     if rust_mentions_slice(expr, signature) {
         return Err(unsupported(
             "a slice in a non-Boolean body is not read as a projection",
@@ -2452,6 +2486,122 @@ fn parse_typed_value(
             ))
         }
     }
+}
+
+/// Lowers a `Vec` value: a `vec!` literal, a parameter of the same type, or an `if` / `match` of those.
+fn parse_vec_value(
+    expr: &RustExpr,
+    signature: &Signature,
+    expected: &Ty,
+) -> Result<ValueExpr, FrontendError> {
+    let Ty::Slice { elem, .. } = expected else {
+        return Err(unsupported("expected a Vec value"));
+    };
+    match expr {
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => {
+            parse_vec_value(&paren.expr, signature, expected)
+        }
+        RustExpr::Group(group) if group.attrs.is_empty() => {
+            parse_vec_value(&group.expr, signature, expected)
+        }
+        RustExpr::Block(block) if block.attrs.is_empty() && block.label.is_none() => {
+            parse_vec_value(block_tail(&block.block)?, signature, expected)
+        }
+        RustExpr::If(if_expr) if if_expr.attrs.is_empty() => {
+            let condition = parse_expr(&if_expr.cond, signature)?;
+            let then_branch =
+                parse_vec_value(block_tail(&if_expr.then_branch)?, signature, expected)?;
+            let Some((_, else_branch)) = &if_expr.else_branch else {
+                return Err(unsupported("expected an else branch in the function body"));
+            };
+            let else_branch = parse_vec_value(else_branch, signature, expected)?;
+            Ok(ValueExpr::If(
+                Box::new(condition),
+                Box::new(then_branch),
+                Box::new(else_branch),
+            ))
+        }
+        RustExpr::Match(match_expr) if expected.same_type(signature.return_ty()) => {
+            lower_match_value(match_expr, signature)
+        }
+        RustExpr::Macro(mac) if mac.attrs.is_empty() && mac.mac.path.is_ident("vec") => {
+            parse_vec_literal(mac, signature, elem)
+        }
+        RustExpr::Path(_) | RustExpr::Field(_) => {
+            let Some(name) = axis_name(expr) else {
+                return Err(vec_value_error());
+            };
+            let Some(index) = signature
+                .params()
+                .iter()
+                .position(|param| same_name(param, &name))
+            else {
+                return Err(vec_value_error());
+            };
+            let same = signature
+                .param_types()
+                .get(index)
+                .is_some_and(|ty| ty.same_type(expected));
+            if same {
+                Ok(ValueExpr::Param(index))
+            } else {
+                Err(vec_value_error())
+            }
+        }
+        _ => Err(vec_value_error()),
+    }
+}
+
+fn vec_value_error() -> FrontendError {
+    unsupported(
+        "expected a vec! literal, a Vec parameter, an if expression, or a match expression in the function body",
+    )
+}
+
+/// Lowers a `vec!` literal; the repeat form needs a literal count.
+fn parse_vec_literal(
+    mac: &syn::ExprMacro,
+    signature: &Signature,
+    elem: &Ty,
+) -> Result<ValueExpr, FrontendError> {
+    use syn::parse::Parser as _;
+    if let Some((element, count)) = vec_repeat_parts(&mac.mac.tokens) {
+        let element = parse_typed_value(&element, signature, elem)?;
+        let Some(count) = usize::try_from(count).ok().filter(|count| *count <= 64) else {
+            return Err(unsupported("a `vec!` repeat count above 64 is not read"));
+        };
+        return Ok(ValueExpr::Seq(vec![element; count]));
+    }
+    let parsed = Punctuated::<RustExpr, Token![,]>::parse_terminated
+        .parse2(mac.mac.tokens.clone())
+        .map_err(|_| vec_value_error())?;
+    if parsed.len() > 64 {
+        return Err(unsupported(
+            "a `vec!` literal above 64 elements is not read",
+        ));
+    }
+    let mut elements = Vec::with_capacity(parsed.len());
+    for element in &parsed {
+        elements.push(parse_typed_value(element, signature, elem)?);
+    }
+    Ok(ValueExpr::Seq(elements))
+}
+
+/// Splits `vec![element; count]` tokens into the element expression and a literal count.
+fn vec_repeat_parts(tokens: &proc_macro2::TokenStream) -> Option<(RustExpr, i128)> {
+    use proc_macro2::TokenTree;
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let split = trees
+        .iter()
+        .position(|tree| matches!(tree, TokenTree::Punct(punct) if punct.as_char() == ';'))?;
+    let mut iter = trees.into_iter();
+    let element: proc_macro2::TokenStream = iter.by_ref().take(split).collect();
+    iter.next();
+    let count: proc_macro2::TokenStream = iter.collect();
+    let element = syn::parse2::<RustExpr>(element).ok()?;
+    let count = syn::parse2::<RustExpr>(count).ok()?;
+    let count = const_int(&count)?;
+    Some((element, count))
 }
 
 /// A returned struct literal.
@@ -3861,8 +4011,12 @@ fn parse_scalar_return(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
     // A `Vec` return is named on its own. `&Vec` never reaches here:
     // a reference return is rejected before the referent is read.
-    if vec_type_argument(ty)?.is_some() {
-        return Err(unsupported("Vec return types are unsupported"));
+    if let Some(element) = vec_type_argument(ty)? {
+        let elem = slice_element_type(element, "return", enums, "Vec")?;
+        return Ok(Ty::Slice {
+            elem: Box::new(elem),
+            form: SeqForm::Vec,
+        });
     }
     if is_bool(ty) {
         return Ok(Ty::Bool);
@@ -6591,7 +6745,15 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
             RecordForm::Struct => record_expected(expr, name, fields),
             RecordForm::Tuple => tuple_expected(expr, fields),
         },
-        Ty::Slice { .. } | Ty::Option(_) | Ty::Result { .. } | Ty::Unit => Err(unsupported(
+        Ty::Slice { elem, form } => match form {
+            SeqForm::Vec => read_owned_vec(expr, elem)
+                .map(Value::Slice)
+                .map_err(|_| unsupported("expected a `vec!` literal as the expected value")),
+            SeqForm::Slice | SeqForm::RefVec => Err(unsupported(
+                "this return type has no literal expected value",
+            )),
+        },
+        Ty::Option(_) | Ty::Result { .. } | Ty::Unit => Err(unsupported(
             "this return type has no literal expected value",
         )),
     }
@@ -7266,6 +7428,41 @@ fn collect_expr_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i128>)
                     collect_expr_literals(guard, param, literals);
                 }
                 collect_expr_literals(&arm.body, param, literals);
+            }
+        }
+        _ => collect_composite_literals(expr, param, literals),
+    }
+}
+
+/// Comparison literals inside composite literals: tuple and struct
+/// elements, array elements, and `vec!` elements seed the domain too.
+fn collect_composite_literals(expr: &RustExpr, param: &str, literals: &mut Vec<i128>) {
+    match expr {
+        RustExpr::Tuple(tuple) => {
+            for element in &tuple.elems {
+                collect_expr_literals(element, param, literals);
+            }
+        }
+        RustExpr::Struct(strukt) => {
+            for field in &strukt.fields {
+                collect_expr_literals(&field.expr, param, literals);
+            }
+        }
+        RustExpr::Array(array) => {
+            for element in &array.elems {
+                collect_expr_literals(element, param, literals);
+            }
+        }
+        RustExpr::Macro(mac) if mac.mac.path.is_ident("vec") => {
+            use syn::parse::Parser as _;
+            if let Some((element, _)) = vec_repeat_parts(&mac.mac.tokens) {
+                collect_expr_literals(&element, param, literals);
+            } else if let Ok(parsed) =
+                Punctuated::<RustExpr, Token![,]>::parse_terminated.parse2(mac.mac.tokens.clone())
+            {
+                for element in &parsed {
+                    collect_expr_literals(element, param, literals);
+                }
             }
         }
         _ => {}

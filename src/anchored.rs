@@ -512,6 +512,11 @@ fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
             collect_value(then_branch, collected);
             collect_value(else_branch, collected);
         }
+        ValueExpr::Seq(elements) => {
+            for element in elements {
+                collect_value(element, collected);
+            }
+        }
         ValueExpr::Record { fields, .. } => {
             for (_, field) in fields {
                 collect_value(field, collected);
@@ -2534,9 +2539,34 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
                 value_behavior(else_branch, inputs, params)
             }
         }
+        ValueExpr::Seq(elements) => seq_behavior(elements, inputs, params),
         ValueExpr::Record { name, fields, form } => {
             record_behavior(name, fields, *form, inputs, params)
         }
+    }
+}
+
+/// One sequence literal. Every element constant means the cell holds that sequence.
+fn seq_behavior(elements: &[ValueExpr], inputs: &[Value], params: &[String]) -> Behavior {
+    let mut rendered = Vec::with_capacity(elements.len());
+    let mut values = Vec::with_capacity(elements.len());
+    let mut constant = true;
+    for element in elements {
+        match value_behavior(element, inputs, params) {
+            Behavior::Constant(value) => {
+                rendered.push(value.render());
+                values.push(value);
+            }
+            Behavior::Varying(text) => {
+                constant = false;
+                rendered.push(text);
+            }
+        }
+    }
+    if constant {
+        Behavior::Constant(Value::Slice(values))
+    } else {
+        Behavior::Varying(format!("vec![{}]", rendered.join(", ")))
     }
 }
 

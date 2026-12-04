@@ -420,6 +420,13 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
             }
         }
         ValueExpr::Arith(arith) => eval_arith(arith, inputs).map(Value::Int),
+        ValueExpr::Seq(elements) => {
+            let mut values = Vec::with_capacity(elements.len());
+            for element in elements {
+                values.push(try_eval_value(element, inputs)?);
+            }
+            Ok(Value::Slice(values))
+        }
         ValueExpr::Record { name, fields, form } => {
             let mut values = Vec::with_capacity(fields.len());
             for (field, expr) in fields {

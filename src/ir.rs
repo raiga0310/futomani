@@ -1971,6 +1971,8 @@ pub enum ValueExpr {
     If(Box<Expr>, Box<ValueExpr>, Box<ValueExpr>),
     /// Integer arithmetic. Candidates never contain it.
     Arith(Arith),
+    /// A sequence literal, elements in source order.
+    Seq(Vec<ValueExpr>),
     /// A struct or tuple literal. Parts are in source order.
     Record {
         /// The struct's name. Empty for a tuple.
@@ -2001,6 +2003,9 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
             .saturating_add(value_node_count(else_branch))
             .saturating_add(1),
         ValueExpr::Arith(arith) => arith_node_count(arith),
+        ValueExpr::Seq(elements) => elements.iter().fold(1, |count, element| {
+            count.saturating_add(value_node_count(element))
+        }),
         ValueExpr::Record { fields, .. } => fields.iter().fold(1, |count, (_, field)| {
             count.saturating_add(value_node_count(field))
         }),
@@ -2042,6 +2047,13 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
             render_value_expr(else_branch, params)
         ),
         ValueExpr::Arith(arith) => render_arith(arith, params),
+        ValueExpr::Seq(elements) => {
+            let rendered: Vec<String> = elements
+                .iter()
+                .map(|element| render_value_expr(element, params))
+                .collect();
+            format!("vec![{}]", rendered.join(", "))
+        }
         ValueExpr::Record { name, fields, form } => render_record_expr(name, fields, *form, params),
     }
 }

@@ -153,6 +153,11 @@ fn walk_value(expr: &ValueExpr, env: &BTreeMap<usize, i128>, reads: &mut Vec<Ind
             let else_env = merge_max(env.clone(), negated_lower(condition));
             walk_value(else_branch, &else_env, reads);
         }
+        ValueExpr::Seq(elements) => {
+            for element in elements {
+                walk_value(element, env, reads);
+            }
+        }
         ValueExpr::Record { fields, .. } => {
             for (_, field) in fields {
                 walk_value(field, env, reads);

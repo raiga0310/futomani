@@ -167,8 +167,7 @@ impl B {
 }
 ";
     let error = parse_state_implementation(source, None, "insert")
-        .err()
-        .expect("discovery should be ambiguous");
+        .expect_err("discovery should be ambiguous");
     assert!(
         error.to_string().contains("--type"),
         "the error should point at --type: {error}"

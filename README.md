@@ -55,6 +55,17 @@ cell unwitnessed, so B1 (or partition determination) is **Violated**.
 
 ## Usage
 
+With no file options, the tool scans the whole Cargo project (via
+`cargo metadata`): the target function or state type and its tests
+are resolved across the project's sources, including unit tests in
+`#[cfg(test)]` modules and integration tests under `tests/`.
+Installed under the name `cargo-futomani`, it runs as a cargo
+subcommand:
+
+```sh
+cargo futomani analyze --function insert
+```
+
 The exit status is 0 whenever a report is produced — even when a
 check is **Violated** — and 2 only when the run itself fails
 (unreadable input, an unsupported signature, and the like), so the

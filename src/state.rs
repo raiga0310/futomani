@@ -1264,23 +1264,39 @@ pub fn parse_state_traces(
 ) -> Result<TraceSet, FrontendError> {
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
     let mut set = TraceSet::default();
-    for item in &file.items {
-        let Item::Fn(function) = item else { continue };
-        if !is_test_fn(function) {
-            continue;
-        }
-        match read_trace(function, imp, target) {
-            Ok((samples, failures)) => {
-                set.samples.extend(samples);
-                set.setup_failures.extend(failures);
-                set.traces = set.traces.saturating_add(1);
+    collect_traces(&file.items, imp, target, &mut set);
+    Ok(set)
+}
+
+/// Collects traces from test functions at one item level, descending
+/// into modules: unit tests conventionally live in a `#[cfg(test)]`
+/// module inside the implementation file itself.
+fn collect_traces(items: &[Item], imp: &StateImpl, target: usize, set: &mut TraceSet) {
+    for item in items {
+        match item {
+            Item::Fn(function) => {
+                if !is_test_fn(function) {
+                    continue;
+                }
+                match read_trace(function, imp, target) {
+                    Ok((samples, failures)) => {
+                        set.samples.extend(samples);
+                        set.setup_failures.extend(failures);
+                        set.traces = set.traces.saturating_add(1);
+                    }
+                    Err(reason) => set
+                        .skipped
+                        .push(format!("{}: {reason}", function.sig.ident)),
+                }
             }
-            Err(reason) => set
-                .skipped
-                .push(format!("{}: {reason}", function.sig.ident)),
+            Item::Mod(module) => {
+                if let Some((_, inner)) = &module.content {
+                    collect_traces(inner, imp, target, set);
+                }
+            }
+            _ => {}
         }
     }
-    Ok(set)
 }
 
 fn read_trace(

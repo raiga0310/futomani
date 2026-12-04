@@ -6,6 +6,14 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Project mode: with no `--implementation` / `--tests`, the whole
+  Cargo project is scanned (`cargo metadata`), and the target and
+  its tests are resolved across all sources — unit tests inside
+  `#[cfg(test)]` modules and integration tests included. The binary
+  also answers to the cargo-subcommand form (`cargo futomani ...`)
+  when installed as `cargo-futomani`. `--execute` is not available
+  in project mode yet. State traces are now also read from tests
+  nested in modules.
 - Method diagnosis no longer needs `--type` in the common case: when
   no free function has the target name, the state type is discovered
   from the implementation file, and `--type` remains only as the

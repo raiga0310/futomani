@@ -38,6 +38,7 @@ mod depend;
 pub mod execute;
 pub mod frontend;
 pub mod ir;
+pub mod project;
 pub mod report;
 pub mod semantics;
 mod slice;

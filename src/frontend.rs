@@ -7665,6 +7665,25 @@ pub fn parse_embedded_tests(
     })
 }
 
+/// Read the tests embedded in modules of an implementation source,
+/// skipping its top-level test functions.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_embedded_module_tests(
+    source: &str,
+    target: &Signature,
+) -> Result<ParsedTests, FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = TestReader::new(target);
+    reader.read_embedded_modules(&file.items);
+    Ok(ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    })
+}
+
 /// The names visible in one module of a tests source, resolved against the target: `use` aliases, single-assertion helpers that can be inlined, and functions that involve the target in a shape that cannot (whose call sites are reported as skipped).
 #[derive(Default)]
 struct Scope {
@@ -7699,7 +7718,7 @@ struct Env {
 
 #[derive(Clone)]
 enum Bound {
-    Expr(RustExpr),
+    Expr(Box<RustExpr>),
     Rows(Vec<RustExpr>),
 }
 
@@ -7721,7 +7740,7 @@ impl Env {
         self.bindings
             .iter()
             .filter_map(|(name, bound)| match bound {
-                Bound::Expr(expr) => Some((name.clone(), expr.clone())),
+                Bound::Expr(expr) => Some((name.clone(), (**expr).clone())),
                 Bound::Rows(_) => None,
             })
             .collect()
@@ -7790,6 +7809,23 @@ impl<'a> TestReader<'a> {
     }
 
     /// Reads the embedded tests of an implementation file: stray top-level `#[test]` functions, and `#[cfg(test)]` modules (which are full test contexts) wherever they appear.
+    /// Reads only the tests inside modules, skipping top-level test
+    /// functions: for whole-project collection, where the top level
+    /// of every file is also read as a plain test source.
+    fn read_embedded_modules(&mut self, items: &[Item]) {
+        for item in items {
+            if let Item::Mod(module) = item
+                && let Some((_, inner)) = &module.content
+            {
+                if is_test_module(module) {
+                    self.read_context(inner);
+                } else {
+                    self.read_embedded(inner);
+                }
+            }
+        }
+    }
+
     fn read_embedded(&mut self, items: &[Item]) {
         let mut scope = Scope::default();
         for item in items {
@@ -8139,7 +8175,7 @@ impl<'a> TestReader<'a> {
         // literal. `for` still expands the comma form: the closed
         // expression is the macro, and [`table_rows`] reads it.
         if is_spliced_sequence(closed) {
-            env.insert(owned, Bound::Expr(closed.clone()));
+            env.insert(owned, Bound::Expr(Box::new(closed.clone())));
             return;
         }
         if let Some(rows) = owned_literal_rows(closed) {
@@ -8152,7 +8188,7 @@ impl<'a> TestReader<'a> {
             env.insert(owned, Bound::Rows(rows));
             return;
         }
-        env.insert(owned, Bound::Expr(closed.clone()));
+        env.insert(owned, Bound::Expr(Box::new(closed.clone())));
     }
 
     /// Binds `(a, b) = (lit, lit)`.
@@ -8184,7 +8220,7 @@ impl<'a> TestReader<'a> {
             bound.push((name.to_string(), strip(element).clone()));
         }
         for (name, element) in bound {
-            env.insert(name, Bound::Expr(element));
+            env.insert(name, Bound::Expr(Box::new(element)));
         }
         true
     }
@@ -8224,7 +8260,7 @@ impl<'a> TestReader<'a> {
             if !is_value_literal(row) {
                 return false;
             }
-            env.insert(name.to_string(), Bound::Expr(row.clone()));
+            env.insert(name.to_string(), Bound::Expr(Box::new(row.clone())));
             return true;
         }
         if matches!(pat, Pat::Wild(_)) {
@@ -8254,7 +8290,7 @@ impl<'a> TestReader<'a> {
             bound.push((name.to_string(), strip(element).clone()));
         }
         for (name, element) in bound {
-            env.insert(name, Bound::Expr(element));
+            env.insert(name, Bound::Expr(Box::new(element)));
         }
         true
     }
@@ -8316,7 +8352,7 @@ fn bind_pattern_to_expr(pat: &Pat, expr: &RustExpr, env: &mut Env) {
     let mut names = Vec::new();
     binding_names(pat, &mut names);
     for name in names {
-        env.insert(name, Bound::Expr(expr.clone()));
+        env.insert(name, Bound::Expr(Box::new(expr.clone())));
     }
 }
 

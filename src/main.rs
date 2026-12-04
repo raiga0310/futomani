@@ -13,10 +13,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use futomani::{
     analyzer::{Analysis, analyze, analyze_primary, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
-    contract::{SkippedTest, TestCase},
+    contract::{ParsedTests, SkippedTest, TestCase},
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{
-        FrontendError, parse_embedded_tests, parse_instantiated, parse_tests, return_constants,
+        FrontendError, parse_embedded_module_tests, parse_embedded_tests, parse_instantiated,
+        parse_tests, return_constants,
     },
     ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
@@ -36,11 +37,13 @@ enum Command {
 
 #[derive(clap::Args)]
 struct AnalyzeArgs {
+    /// Implementation source file (with --tests; omit both to scan
+    /// the whole Cargo project).
     #[arg(long)]
-    implementation: PathBuf,
-    /// File with #[test] functions.
+    implementation: Option<PathBuf>,
+    /// File with #[test] functions (with --implementation).
     #[arg(long)]
-    tests: PathBuf,
+    tests: Option<PathBuf>,
     #[arg(long)]
     function: String,
     /// Diagnose a method of this type (a stateful store holding one map) instead of a free function.
@@ -59,7 +62,7 @@ struct AnalyzeArgs {
     #[arg(long)]
     execute: bool,
     /// Path to the target crate's Cargo.toml.
-    #[arg(long, requires = "execute")]
+    #[arg(long)]
     manifest_path: Option<PathBuf>,
     /// With --execute, also run untested points of stated domains and report their measured outputs as samples.
     #[arg(long, requires = "execute")]
@@ -98,7 +101,11 @@ impl Color {
 }
 
 fn main() -> ExitCode {
-    let Command::Analyze(args) = Cli::parse().command;
+    let mut os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if os_args.get(1).is_some_and(|arg| arg == "futomani") {
+        os_args.remove(1);
+    }
+    let Command::Analyze(args) = Cli::parse_from(os_args).command;
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -114,6 +121,7 @@ fn attach_execution(
     signature: &futomani::ir::Signature,
     body: Option<&Body>,
     implementation_source: &str,
+    implementation_path: &std::path::Path,
     tests: &[TestCase],
     analysis: &mut Analysis,
 ) {
@@ -131,7 +139,7 @@ fn attach_execution(
     analysis.execution = Some(execute::run(
         signature,
         implementation_source,
-        &args.implementation,
+        implementation_path,
         &inside,
         candidate.as_ref(),
         &options,
@@ -190,15 +198,91 @@ fn diagnose(
 }
 
 fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
+    let (implementation_path, tests_path) = match (&args.implementation, &args.tests) {
+        (Some(implementation), Some(tests)) => (implementation, tests),
+        (None, None) => return run_project(args),
+        _ => {
+            return Err(
+                "--implementation and --tests must be given together, or neither (project mode)"
+                    .into(),
+            );
+        }
+    };
     let read = |path: &PathBuf| {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
     };
-    let implementation_source = read(&args.implementation)?;
-    let tests_source = read(&args.tests)?;
+    let implementation_source = read(implementation_path)?;
+    let tests_source = read(tests_path)?;
     if let Some(result) = route_state(args, &implementation_source, &tests_source) {
         return result;
     }
-    let mut parsed = parse_instantiated(&implementation_source, &tests_source, &args.function);
+    diagnose_files(
+        args,
+        &SourceSet {
+            embedded_module_only: false,
+            implementation_path: Some(implementation_path.clone()),
+            implementation_label: implementation_path.display().to_string(),
+            tests_label: tests_path.display().to_string(),
+            implementation: implementation_source.clone(),
+            test_texts: vec![tests_source],
+            embedded_sources: vec![implementation_source],
+        },
+        true,
+    )
+}
+
+/// The sources one diagnosis runs over: a single implementation text
+/// plus every text tests are read from.
+struct SourceSet {
+    embedded_module_only: bool,
+    implementation_path: Option<PathBuf>,
+    implementation_label: String,
+    tests_label: String,
+    implementation: String,
+    test_texts: Vec<String>,
+    embedded_sources: Vec<String>,
+}
+
+/// Reads the test cases from every source in the set: plain test
+/// files first, then tests embedded in implementation sources.
+fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, FrontendError> {
+    let mut total: Option<ParsedTests> = None;
+    for text in &set.test_texts {
+        let parsed = parse_tests(text, signature)?;
+        match &mut total {
+            Some(total) => {
+                total.cases.extend(parsed.cases);
+                total.skipped.extend(parsed.skipped);
+            }
+            None => total = Some(parsed),
+        }
+    }
+    let mut total = total.unwrap_or(ParsedTests {
+        cases: Vec::new(),
+        skipped: Vec::new(),
+    });
+    for text in &set.embedded_sources {
+        let embedded = if set.embedded_module_only {
+            parse_embedded_module_tests(text, signature)
+        } else {
+            parse_embedded_tests(text, signature)
+        };
+        if let Ok(embedded) = embedded {
+            total.cases.extend(embedded.cases);
+            total.skipped.extend(embedded.skipped);
+        }
+    }
+    Ok(total)
+}
+
+/// The free-function diagnosis over one source set.
+fn diagnose_files(
+    args: &AnalyzeArgs,
+    set: &SourceSet,
+    allow_execute: bool,
+) -> Result<(), Box<dyn Error>> {
+    let tests_joined = set.test_texts.join("\n");
+    let mut parsed = parse_instantiated(&set.implementation, &tests_joined, &args.function);
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
 
@@ -206,19 +290,8 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         Ok(instantiated) => {
             let instantiation = instantiated.instantiation.clone();
             let implementation = &mut instantiated.implementation;
-            match parse_tests(&tests_source, &implementation.signature) {
-                Ok(mut parsed_tests) => {
-                    // The implementation file's own #[cfg(test)]
-                    // tests join the --tests file's: union of both
-                    // sources, the file's cases first. The source
-                    // already parsed as an implementation, so reading
-                    // its embedded tests cannot fail.
-                    if let Ok(embedded) =
-                        parse_embedded_tests(&implementation_source, &implementation.signature)
-                    {
-                        parsed_tests.cases.extend(embedded.cases);
-                        parsed_tests.skipped.extend(embedded.skipped);
-                    }
+            match collect_tests(set, &implementation.signature) {
+                Ok(parsed_tests) => {
                     let tests = parsed_tests.cases;
                     let skipped = parsed_tests.skipped;
                     // Test literals complete any inferred domains
@@ -241,15 +314,21 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                                 analysis.metadata.concrete_signature =
                                     Some(instantiation.concrete_signature);
                             }
-                            if args.execute {
+                            if args.execute && allow_execute {
+                                let Some(implementation_path) = &set.implementation_path else {
+                                    return Err("--execute needs an implementation file".into());
+                                };
                                 attach_execution(
                                     args,
                                     signature,
                                     implementation.body.as_ref().ok(),
-                                    &implementation_source,
+                                    &set.implementation,
+                                    implementation_path,
                                     &tests,
                                     &mut analysis,
                                 );
+                            } else if args.execute {
+                                eprintln!("note: --execute is not available in project mode yet");
                             }
                             match args.format {
                                 Format::Text => {
@@ -261,19 +340,19 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                         }
                         Err(error) => (
                             Some(&implementation.signature),
-                            format!("{}: {error}", args.tests.display()),
+                            format!("{}: {error}", set.tests_label),
                         ),
                     }
                 }
                 Err(error) => (
                     Some(&implementation.signature),
-                    format!("{}: {error}", args.tests.display()),
+                    format!("{}: {error}", set.tests_label),
                 ),
             }
         }
-        Err(error) => (None, format!("{}: {error}", args.implementation.display())),
+        Err(error) => (None, format!("{}: {error}", set.implementation_label)),
     };
-    if args.execute {
+    if args.execute && allow_execute {
         eprintln!("note: --execute: nothing was executed because the analysis did not run");
     }
     let report = UnsupportedReport::new(
@@ -299,7 +378,6 @@ fn run_state(
     if args.execute || args.class_sufficiency {
         eprintln!("note: --execute and --class-sufficiency are not available for method diagnosis");
     }
-    let mut out = io::stdout().lock();
     let parsed = futomani::state::parse_state_implementation(
         implementation_source,
         type_name,
@@ -311,43 +389,65 @@ fn run_state(
     };
     match parsed {
         Ok((imp, target)) => {
-            let mut set = futomani::state::parse_state_traces(tests_source, &imp, target)?;
-            if let Ok(embedded) =
-                futomani::state::parse_state_traces(implementation_source, &imp, target)
-            {
-                set.extend(embedded);
-            }
-            let Some(method) = imp.methods.get(target) else {
-                return Err("the target method index is out of range".into());
-            };
-            let analysis = futomani::state::analyze_state(&imp, method, &set);
-            match args.format {
-                Format::Text => write!(out, "{}", futomani::state::render_state_text(&analysis))?,
-                Format::Json => {
-                    writeln!(out, "{}", serde_json::to_string_pretty(&analysis)?)?;
-                }
-            }
-            Ok(())
+            report_state(args, &imp, target, tests_source, &[implementation_source])
         }
-        Err(error) => {
-            match args.format {
-                Format::Text => writeln!(
-                    out,
-                    "Target: {target_label}\nSignature: unavailable\n{error}"
-                )?,
-                Format::Json => writeln!(
-                    out,
-                    "{}",
-                    serde_json::json!({
-                        "target": target_label,
-                        "signature": "unavailable",
-                        "reason": error.to_string(),
-                    })
-                )?,
-            }
-            Ok(())
+        Err(error) => report_state_unavailable(args, &target_label, &error.to_string()),
+    }
+}
+
+/// Runs the state checks for one parsed target and prints the report.
+/// Traces come from the primary source (whose read errors surface)
+/// plus every extra source that reads cleanly.
+fn report_state(
+    args: &AnalyzeArgs,
+    imp: &futomani::state::StateImpl,
+    target: usize,
+    primary_source: &str,
+    extra_sources: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let mut set = futomani::state::parse_state_traces(primary_source, imp, target)?;
+    for source in extra_sources {
+        if let Ok(more) = futomani::state::parse_state_traces(source, imp, target) {
+            set.extend(more);
         }
     }
+    let Some(method) = imp.methods.get(target) else {
+        return Err("the target method index is out of range".into());
+    };
+    let analysis = futomani::state::analyze_state(imp, method, &set);
+    let mut out = io::stdout().lock();
+    match args.format {
+        Format::Text => write!(out, "{}", futomani::state::render_state_text(&analysis))?,
+        Format::Json => {
+            writeln!(out, "{}", serde_json::to_string_pretty(&analysis)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Prints the method-diagnosis unavailable report.
+fn report_state_unavailable(
+    args: &AnalyzeArgs,
+    target_label: &str,
+    reason: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut out = io::stdout().lock();
+    match args.format {
+        Format::Text => writeln!(
+            out,
+            "Target: {target_label}\nSignature: unavailable\n{reason}"
+        )?,
+        Format::Json => writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "target": target_label,
+                "signature": "unavailable",
+                "reason": reason,
+            })
+        )?,
+    }
+    Ok(())
 }
 
 /// Routes to method diagnosis when `--type` is given, or when the
@@ -370,4 +470,175 @@ fn route_state(
         && futomani::state::parse_state_implementation(implementation_source, None, &args.function)
             .is_ok();
     discoverable.then(|| run_state(args, None, implementation_source, tests_source))
+}
+
+/// Routes method diagnosis across a whole project: with `--type`,
+/// the files defining that type with a readable target method; without,
+/// state discovery in every file, unless a free function claims the
+/// name first.
+fn route_state_project(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+) -> Option<Result<(), Box<dyn Error>>> {
+    let all_sources: Vec<&str> = project
+        .files
+        .iter()
+        .map(|file| file.source.as_str())
+        .collect();
+    if let Some(type_name) = &args.type_name {
+        note_state_flags(args);
+        let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
+        let mut struct_error: Option<String> = None;
+        for file in &project.files {
+            match futomani::state::parse_state_implementation(
+                &file.source,
+                Some(type_name),
+                &args.function,
+            ) {
+                Ok(parsed) => candidates.push(parsed),
+                Err(error) => {
+                    if file.source.contains(&format!("struct {type_name}")) {
+                        struct_error = Some(error.to_string());
+                    }
+                }
+            }
+        }
+        return Some(match candidates.as_slice() {
+            [(imp, target)] => report_state(args, imp, *target, "", &all_sources),
+            [] => report_state_unavailable(
+                args,
+                &format!("{type_name}::{}", args.function),
+                &struct_error.unwrap_or_else(|| {
+                    format!(
+                        "no file defines state type `{type_name}` with a readable method `{}`",
+                        args.function
+                    )
+                }),
+            ),
+            _ => Err(format!(
+                "state type `{type_name}` with method `{}` is defined in several files; use file mode to pick one",
+                args.function
+            )
+            .into()),
+        });
+    }
+    if project
+        .files
+        .iter()
+        .any(|file| futomani::state::has_free_function(&file.source, &args.function))
+    {
+        return None;
+    }
+    let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
+    for file in &project.files {
+        if let Ok((imp, target)) =
+            futomani::state::parse_state_implementation(&file.source, None, &args.function)
+        {
+            if candidates
+                .iter()
+                .any(|(existing, _)| existing.type_name == imp.type_name)
+            {
+                return Some(Err(format!(
+                    "state type `{}` is defined in several files; use file mode to pick one",
+                    imp.type_name
+                )
+                .into()));
+            }
+            candidates.push((imp, target));
+        }
+    }
+    match candidates.as_slice() {
+        [(imp, target)] => {
+            note_state_flags(args);
+            Some(report_state(args, imp, *target, "", &all_sources))
+        }
+        [] => None,
+        several => Some(Err(format!(
+            "method `{}` is readable on several state types ({}); pass --type to choose",
+            args.function,
+            several
+                .iter()
+                .map(|(imp, _)| imp.type_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into())),
+    }
+}
+
+/// Prints the flags note shared by every method-diagnosis route.
+fn note_state_flags(args: &AnalyzeArgs) {
+    if args.execute || args.class_sufficiency {
+        eprintln!("note: --execute and --class-sufficiency are not available for method diagnosis");
+    }
+}
+
+/// Project mode: no files named, so the target and its tests are
+/// resolved across the whole Cargo project.
+fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
+    let project = futomani::project::load_project(args.manifest_path.as_deref())?;
+    eprintln!(
+        "note: project mode: scanned {} files under {}",
+        project.files.len(),
+        project.root.display()
+    );
+    if let Some(result) = route_state_project(args, &project) {
+        return result;
+    }
+    let defining: Vec<&futomani::project::ProjectFile> = project
+        .files
+        .iter()
+        .filter(|file| futomani::state::has_free_function(&file.source, &args.function))
+        .collect();
+    match defining.as_slice() {
+        [only] => {
+            let all: Vec<String> = project
+                .files
+                .iter()
+                .map(|file| file.source.clone())
+                .collect();
+            diagnose_files(
+                args,
+                &SourceSet {
+                    embedded_module_only: true,
+                    implementation_path: None,
+                    implementation_label: only.path.display().to_string(),
+                    tests_label: "the project".to_string(),
+                    implementation: futomani::project::function_view(&only.source),
+                    test_texts: all.clone(),
+                    embedded_sources: all,
+                },
+                false,
+            )
+        }
+        [] => {
+            let report = UnsupportedReport::new(
+                &args.function,
+                None,
+                args.max_nodes,
+                args.max_candidates,
+                format!(
+                    "no function or state method named `{}` in the project",
+                    args.function
+                ),
+            );
+            let mut out = io::stdout().lock();
+            let style = args.color.text_style(&out);
+            match args.format {
+                Format::Text => report.write_styled_text(&mut out, style)?,
+                Format::Json => report::write_json(&mut out, &report)?,
+            }
+            Ok(())
+        }
+        several => Err(format!(
+            "the function `{}` is defined in several files ({}); use file mode to pick one",
+            args.function,
+            several
+                .iter()
+                .map(|file| file.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into()),
+    }
 }

@@ -37,7 +37,8 @@ pub struct Project {
 /// Returns a message when `cargo metadata` fails or no source files
 /// are found.
 pub fn load_project(manifest_path: Option<&Path>) -> Result<Project, String> {
-    let mut command = Command::new("cargo");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
     command.args([
         "metadata",
         "--format-version",

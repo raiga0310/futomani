@@ -6,6 +6,10 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Method diagnosis no longer needs `--type` in the common case: when
+  no free function has the target name, the state type is discovered
+  from the implementation file, and `--type` remains only as the
+  disambiguator when several state types offer the method.
 - Method diagnosis for a stateful store (`--type`): a struct with a
   single `HashMap` / `BTreeMap` field (integer keys and values) can be
   diagnosed one method at a time. Tests are read as straight-line

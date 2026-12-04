@@ -195,8 +195,8 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     };
     let implementation_source = read(&args.implementation)?;
     let tests_source = read(&args.tests)?;
-    if let Some(type_name) = &args.type_name {
-        return run_state(args, type_name, &implementation_source, &tests_source);
+    if let Some(result) = route_state(args, &implementation_source, &tests_source) {
+        return result;
     }
     let mut parsed = parse_instantiated(&implementation_source, &tests_source, &args.function);
     let mut out = io::stdout().lock();
@@ -292,7 +292,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
 
 fn run_state(
     args: &AnalyzeArgs,
-    type_name: &str,
+    type_name: Option<&str>,
     implementation_source: &str,
     tests_source: &str,
 ) -> Result<(), Box<dyn Error>> {
@@ -305,6 +305,10 @@ fn run_state(
         type_name,
         &args.function,
     );
+    let target_label = match type_name {
+        Some(type_name) => format!("{type_name}::{}", args.function),
+        None => args.function.clone(),
+    };
     match parsed {
         Ok((imp, target)) => {
             let mut set = futomani::state::parse_state_traces(tests_source, &imp, target)?;
@@ -329,14 +333,13 @@ fn run_state(
             match args.format {
                 Format::Text => writeln!(
                     out,
-                    "Target: {type_name}::{}\nSignature: unavailable\n{error}",
-                    args.function
+                    "Target: {target_label}\nSignature: unavailable\n{error}"
                 )?,
                 Format::Json => writeln!(
                     out,
                     "{}",
                     serde_json::json!({
-                        "target": format!("{type_name}::{}", args.function),
+                        "target": target_label,
                         "signature": "unavailable",
                         "reason": error.to_string(),
                     })
@@ -345,4 +348,26 @@ fn run_state(
             Ok(())
         }
     }
+}
+
+/// Routes to method diagnosis when `--type` is given, or when the
+/// target name belongs to no free function and exactly one state type
+/// in the file offers it as a readable method.
+fn route_state(
+    args: &AnalyzeArgs,
+    implementation_source: &str,
+    tests_source: &str,
+) -> Option<Result<(), Box<dyn Error>>> {
+    if args.type_name.is_some() {
+        return Some(run_state(
+            args,
+            args.type_name.as_deref(),
+            implementation_source,
+            tests_source,
+        ));
+    }
+    let discoverable = !futomani::state::has_free_function(implementation_source, &args.function)
+        && futomani::state::parse_state_implementation(implementation_source, None, &args.function)
+            .is_ok();
+    discoverable.then(|| run_state(args, None, implementation_source, tests_source))
 }

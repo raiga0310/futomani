@@ -143,15 +143,18 @@ proceed on the in-domain tests.
 
 ### Method diagnosis for a stateful store (opt-in)
 
-With `--type`, the target is a method of a stateful type instead of a
-free function: a struct with a single `HashMap` or `BTreeMap` field
+The target can also be a method of a stateful type instead of a free
+function: a struct with a single `HashMap` or `BTreeMap` field
 (integer keys and values) and methods over it — an in-memory store.
+When no free function has the target name, the type is discovered from
+the implementation file; `--type` is needed only when several state
+types in the file have a readable method of that name.
 
 ```sh
 cargo run -- analyze \
   --implementation examples/kv/implementation.rs \
   --tests examples/kv/tests.rs \
-  --type Db --function insert
+  --function insert
 ```
 
 Tests are read as straight-line traces from the constructor. Every

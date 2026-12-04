@@ -328,11 +328,7 @@ fn unsupported(message: impl Into<String>) -> FrontendError {
 /// Returns an error when the type is not a single-map struct, a method
 /// uses types outside the state vocabulary, or the named method is not
 /// a readable method of the type.
-pub fn parse_state_implementation(
-    source: &str,
-    type_name: &str,
-    method_name: &str,
-) -> Result<(StateImpl, usize), FrontendError> {
+fn parse_state_type(source: &str, type_name: &str) -> Result<StateImpl, FrontendError> {
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
     let mut map_field: Option<(String, Ty, Ty)> = None;
     for item in &file.items {
@@ -399,22 +395,112 @@ pub fn parse_state_implementation(
             "state type `{type_name}` has no constructor building an empty map"
         )));
     }
-    let Some(target) = methods.iter().position(|m| m.name == method_name) else {
-        return Err(unsupported(format!(
-            "state type `{type_name}` has no readable method `{method_name}`"
-        )));
+    Ok(StateImpl {
+        type_name: type_name.to_owned(),
+        field,
+        key_ty,
+        value_ty,
+        constructors,
+        methods,
+    })
+}
+
+/// Parses the target type and the named method from an implementation source.
+///
+/// With no type name, the type is discovered: every struct in the file
+/// is tried, and the method must be readable on exactly one state type.
+///
+/// # Errors
+///
+/// Returns an error when no state type in the file qualifies, the type
+/// is ambiguous, a method uses types outside the state vocabulary, or
+/// the named method is not a readable method of the type.
+pub fn parse_state_implementation(
+    source: &str,
+    type_name: Option<&str>,
+    method_name: &str,
+) -> Result<(StateImpl, usize), FrontendError> {
+    if let Some(type_name) = type_name {
+        let imp = parse_state_type(source, type_name)?;
+        let target = imp
+            .methods
+            .iter()
+            .position(|m| m.name == method_name)
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "state type `{type_name}` has no readable method `{method_name}`"
+                ))
+            })?;
+        return Ok((imp, target));
+    }
+    let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
+    let mut parsed: Vec<StateImpl> = Vec::new();
+    for item in &file.items {
+        let Item::Struct(strukt) = item else { continue };
+        let name = strukt.ident.to_string();
+        if parsed.iter().any(|imp| imp.type_name == name) {
+            continue;
+        }
+        if let Ok(imp) = parse_state_type(source, &name) {
+            parsed.push(imp);
+        }
+    }
+    let candidates: Vec<&StateImpl> = parsed
+        .iter()
+        .filter(|imp| imp.method(method_name).is_some())
+        .collect();
+    match candidates.as_slice() {
+        [imp] => {
+            let target = imp
+                .methods
+                .iter()
+                .position(|m| m.name == method_name)
+                .unwrap_or(0);
+            Ok(((*imp).clone(), target))
+        }
+        [] => {
+            if let [only] = parsed.as_slice() {
+                return Err(unsupported(format!(
+                    "state type `{}` has no readable method `{method_name}`",
+                    only.type_name
+                )));
+            }
+            if parsed.is_empty() {
+                return Err(unsupported(
+                    "no struct with a single HashMap or BTreeMap field and an empty-map constructor",
+                ));
+            }
+            let names = parsed
+                .iter()
+                .map(|imp| imp.type_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(unsupported(format!(
+                "no state type in the file has a readable method `{method_name}` (found: {names})"
+            )))
+        }
+        several => {
+            let names = several
+                .iter()
+                .map(|imp| imp.type_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(unsupported(format!(
+                "method `{method_name}` is readable on several state types ({names}); pass --type to choose"
+            )))
+        }
+    }
+}
+
+/// Whether the source defines a free function with this name at the top level.
+#[must_use]
+pub fn has_free_function(source: &str, name: &str) -> bool {
+    let Ok(file) = syn::parse_file(source) else {
+        return false;
     };
-    Ok((
-        StateImpl {
-            type_name: type_name.to_owned(),
-            field,
-            key_ty,
-            value_ty,
-            constructors,
-            methods,
-        },
-        target,
-    ))
+    file.items
+        .iter()
+        .any(|item| matches!(item, Item::Fn(function) if function.sig.ident == name))
 }
 
 fn is_self_type(ty: &Type, type_name: &str) -> bool {

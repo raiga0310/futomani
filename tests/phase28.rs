@@ -18,7 +18,7 @@ fn diagnose(name: &str, method: &str) -> StateAnalysis {
     let dir = case(name);
     let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
     let tests = fs::read_to_string(dir.join("tests.rs")).unwrap();
-    let (imp, target) = parse_state_implementation(&implementation, "Db", method)
+    let (imp, target) = parse_state_implementation(&implementation, Some("Db"), method)
         .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
     let set = parse_state_traces(&tests, &imp, target).unwrap();
     analyze_state(&imp, &imp.methods[target], &set)
@@ -123,7 +123,7 @@ fn out_of_scope_types_are_rejected_with_a_reason() {
     ] {
         let dir = case(name);
         let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
-        let error = parse_state_implementation(&implementation, "Db", "insert")
+        let error = parse_state_implementation(&implementation, Some("Db"), "insert")
             .err()
             .unwrap_or_else(|| panic!("{name}: signature unexpectedly accepted"));
         assert!(
@@ -131,4 +131,48 @@ fn out_of_scope_types_are_rejected_with_a_reason() {
             "{name}: {error} should mention {needle}"
         );
     }
+}
+
+#[test]
+fn the_type_is_discovered_when_not_named() {
+    let dir = case("kv-insert-full");
+    let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
+    let tests = fs::read_to_string(dir.join("tests.rs")).unwrap();
+    let (imp, target) = parse_state_implementation(&implementation, None, "insert")
+        .expect("the type should be discovered");
+    assert_eq!(imp.type_name, "Db");
+    let set = parse_state_traces(&tests, &imp, target).unwrap();
+    let analysis = analyze_state(&imp, &imp.methods[target], &set);
+    assert_eq!(
+        analysis.partition_determination.status,
+        DiagnosticStatus::Satisfied
+    );
+}
+
+#[test]
+fn an_ambiguous_method_asks_for_a_type() {
+    let source = "
+use std::collections::HashMap;
+
+pub struct A { map: HashMap<i64, i64> }
+impl A {
+    pub fn new() -> Self { A { map: HashMap::new() } }
+    pub fn insert(&mut self, key: i64, value: i64) -> Option<i64> { self.map.insert(key, value) }
+}
+
+pub struct B { map: HashMap<i64, i64> }
+impl B {
+    pub fn new() -> Self { B { map: HashMap::new() } }
+    pub fn insert(&mut self, key: i64, value: i64) -> Option<i64> { self.map.insert(key, value) }
+}
+";
+    let error = parse_state_implementation(source, None, "insert")
+        .err()
+        .expect("discovery should be ambiguous");
+    assert!(
+        error.to_string().contains("--type"),
+        "the error should point at --type: {error}"
+    );
+    let (imp, _) = parse_state_implementation(source, Some("B"), "insert").unwrap();
+    assert_eq!(imp.type_name, "B");
 }

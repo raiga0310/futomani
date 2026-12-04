@@ -141,6 +141,32 @@ type and coordinate determination are **Satisfied**. A test naming a value
 outside the domain is a consistency violation, and the remaining checks
 proceed on the in-domain tests.
 
+### Method diagnosis for a stateful store (opt-in)
+
+With `--type`, the target is a method of a stateful type instead of a
+free function: a struct with a single `HashMap` or `BTreeMap` field
+(integer keys and values) and methods over it — an in-memory store.
+
+```sh
+cargo run -- analyze \
+  --implementation examples/kv/implementation.rs \
+  --tests examples/kv/tests.rs \
+  --type Db --function insert
+```
+
+Tests are read as straight-line traces from the constructor. Every
+call to the target method is a sample carrying the concrete pre-state
+its setup built, its arguments, and its asserted return and
+post-state observations. Exhaustiveness is judged over the features
+the implementation distinguishes — for a key argument, whether the
+key is present and, when the stored value can flow into the outcome,
+whether it equals the value argument — with one representative trace
+per cell, never an enumeration of the state space. Method bodies are
+read in a small vocabulary of map operations (`insert`, `get`,
+`remove`, `contains_key`, `len`, `is_empty`, `clear`) and branches
+over their observations. `--execute` and `--class-sufficiency` do not
+apply to method diagnosis.
+
 ### Class sufficiency (opt-in)
 
 `--class-sufficiency` adds a separate section, クラス十分性. The heading

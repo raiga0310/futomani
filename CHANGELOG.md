@@ -6,6 +6,14 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Method diagnosis for a stateful store (`--type`): a struct with a
+  single `HashMap` / `BTreeMap` field (integer keys and values) can be
+  diagnosed one method at a time. Tests are read as straight-line
+  traces from the constructor; exhaustiveness is judged over state
+  features (key presence, and the stored value's relation to the value
+  argument when it can flow into the outcome) with representative
+  traces, and the body is simulated over the concrete pre-states the
+  setups build.
 - `Vec` returns of integers or `bool` are now diagnosed: the body is
   read when it builds the vector as a `vec!` literal, returns a
   parameter of the same type, or branches over those with `if` /

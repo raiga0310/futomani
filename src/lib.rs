@@ -41,3 +41,4 @@ pub mod ir;
 pub mod report;
 pub mod semantics;
 mod slice;
+pub mod state;

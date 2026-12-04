@@ -4,7 +4,7 @@ use std::{
     env,
     error::Error,
     fs,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write as _},
     path::PathBuf,
     process::ExitCode,
 };
@@ -43,6 +43,9 @@ struct AnalyzeArgs {
     tests: PathBuf,
     #[arg(long)]
     function: String,
+    /// Diagnose a method of this type (a stateful store holding one map) instead of a free function.
+    #[arg(long = "type")]
+    type_name: Option<String>,
     #[arg(long, default_value_t = 7)]
     max_nodes: usize,
     #[arg(long, default_value_t = 100_000)]
@@ -192,6 +195,9 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     };
     let implementation_source = read(&args.implementation)?;
     let tests_source = read(&args.tests)?;
+    if let Some(type_name) = &args.type_name {
+        return run_state(args, type_name, &implementation_source, &tests_source);
+    }
     let mut parsed = parse_instantiated(&implementation_source, &tests_source, &args.function);
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
@@ -282,4 +288,61 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         Format::Json => report::write_json(&mut out, &report)?,
     }
     Ok(())
+}
+
+fn run_state(
+    args: &AnalyzeArgs,
+    type_name: &str,
+    implementation_source: &str,
+    tests_source: &str,
+) -> Result<(), Box<dyn Error>> {
+    if args.execute || args.class_sufficiency {
+        eprintln!("note: --execute and --class-sufficiency are not available for method diagnosis");
+    }
+    let mut out = io::stdout().lock();
+    let parsed = futomani::state::parse_state_implementation(
+        implementation_source,
+        type_name,
+        &args.function,
+    );
+    match parsed {
+        Ok((imp, target)) => {
+            let mut set = futomani::state::parse_state_traces(tests_source, &imp, target)?;
+            if let Ok(embedded) =
+                futomani::state::parse_state_traces(implementation_source, &imp, target)
+            {
+                set.extend(embedded);
+            }
+            let Some(method) = imp.methods.get(target) else {
+                return Err("the target method index is out of range".into());
+            };
+            let analysis = futomani::state::analyze_state(&imp, method, &set);
+            match args.format {
+                Format::Text => write!(out, "{}", futomani::state::render_state_text(&analysis))?,
+                Format::Json => {
+                    writeln!(out, "{}", serde_json::to_string_pretty(&analysis)?)?;
+                }
+            }
+            Ok(())
+        }
+        Err(error) => {
+            match args.format {
+                Format::Text => writeln!(
+                    out,
+                    "Target: {type_name}::{}\nSignature: unavailable\n{error}",
+                    args.function
+                )?,
+                Format::Json => writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({
+                        "target": format!("{type_name}::{}", args.function),
+                        "signature": "unavailable",
+                        "reason": error.to_string(),
+                    })
+                )?,
+            }
+            Ok(())
+        }
+    }
 }

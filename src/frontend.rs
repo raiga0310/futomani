@@ -4124,7 +4124,7 @@ fn float_type_width(ty: &Type) -> Option<FloatWidth> {
 }
 
 /// Maps a source type to its descriptor, for the types the allowlist accepts today: `bool`, `Option<bool>`, `Option` of an integer, `Option<Option<integer>>`, a finite `Option` nest, `Result<T, E>` whose payloads are `bool`, an integer, `Option<bool>`, a same-file enum, or `()`, `&str`, `String`, `char`, an enum declared in the same file, and an integer type whose domain a precondition guard in the function body determines for this parameter.
-fn parse_type(
+pub(crate) fn parse_type(
     ty: &Type,
     param: &str,
     enums: &[Ty],
@@ -6897,7 +6897,7 @@ fn string_literal(expr: &RustExpr) -> Option<String> {
 }
 
 /// Reads an integer constant of the parameter's type.
-fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i128> {
+pub(crate) fn int_literal(expr: &RustExpr, ty: &Ty) -> Option<i128> {
     let Ty::Int { name, .. } = ty else {
         return None;
     };
@@ -6924,7 +6924,7 @@ fn accept_carrier(value: i128, limits: crate::ir::IntLimits) -> Option<i128> {
 }
 
 /// Evaluates a constant integer expression in the `i128` carrier.
-fn const_int(expr: &RustExpr) -> Option<i128> {
+pub(crate) fn const_int(expr: &RustExpr) -> Option<i128> {
     match strip(expr) {
         RustExpr::Lit(lit) if lit.attrs.is_empty() => literal_int(&lit.lit),
         RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Neg(_)) => {
@@ -7618,7 +7618,7 @@ fn option_literal(expr: &RustExpr) -> Option<Value> {
     }
 }
 
-fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
+pub(crate) fn bool_literal(expr: &RustExpr) -> Result<bool, FrontendError> {
     if let RustExpr::Lit(expr) = expr
         && expr.attrs.is_empty()
         && let Lit::Bool(value) = &expr.lit
@@ -8577,7 +8577,7 @@ fn has_attr(function: &ItemFn, name: &str) -> bool {
 }
 
 /// Whether a function is a test: any attribute path ending in `test`, which covers `#[test]` and framework spellings such as `#[tokio::test]`.
-fn is_test_fn(function: &ItemFn) -> bool {
+pub(crate) fn is_test_fn(function: &ItemFn) -> bool {
     has_attr(function, "test")
 }
 

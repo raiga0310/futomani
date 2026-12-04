@@ -6,6 +6,12 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- A benchmark gate in the harness: `scripts/check.sh` now runs
+  `benches/perf.rs` and fails when a scenario's best time regresses
+  past the recorded baseline (`benches/baseline.json`, +30% + 1 ms),
+  so a version cut cannot silently get slower. The stage is skipped
+  in CI (timings are machine-specific); regenerate the baseline
+  after a deliberate improvement with `FUTOMANI_BENCH_UPDATE=1`.
 - Performance: project mode now parses only the files that mention
   the target name (a file that never mentions it can neither define
   it nor test it). On TheAlgorithms/Rust (421 files) a diagnosis

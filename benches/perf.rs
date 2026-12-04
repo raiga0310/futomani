@@ -5,6 +5,13 @@
 //! `cargo bench`. The scenarios are: file mode on a small example,
 //! project mode on the small Phase 30 fixture, and project mode on
 //! a generated 400-file project (the scan-scaling case).
+//!
+//! Regression gate: the results are compared against
+//! `benches/baseline.json` (best-of-N per scenario, with tolerance).
+//! A slower run fails the bench, so a version cut cannot silently
+//! get slower. Timings are machine-specific: regenerate the
+//! baseline on the machine that cuts versions with
+//! `FUTOMANI_BENCH_UPDATE=1 cargo bench`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +29,25 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn time_runs(label: &str, runs: usize, mut command: impl FnMut() -> Command) {
+/// One scenario's best and median wall times, in milliseconds.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Timing {
+    min_ms: f64,
+    median_ms: f64,
+}
+
+/// The gate: the current best time may exceed the baseline best by
+/// at most 30% plus a millisecond of noise.
+fn regressed(baseline: Timing, current: Timing) -> bool {
+    current.min_ms > baseline.min_ms * 1.3 + 1.0
+}
+
+fn time_runs(
+    label: &str,
+    runs: usize,
+    results: &mut Vec<(String, Timing)>,
+    mut command: impl FnMut() -> Command,
+) {
     let mut times: Vec<Duration> = Vec::new();
     for _ in 0..runs {
         let start = Instant::now();
@@ -38,6 +63,13 @@ fn time_runs(label: &str, runs: usize, mut command: impl FnMut() -> Command) {
     let median = times.get(times.len() / 2).copied().unwrap_or_default();
     let min = times.first().copied().unwrap_or_default();
     println!("{label}: median {median:?} (min {min:?}, {runs} runs)");
+    results.push((
+        label.to_string(),
+        Timing {
+            min_ms: min.as_secs_f64() * 1000.0,
+            median_ms: median.as_secs_f64() * 1000.0,
+        },
+    ));
 }
 
 /// Generates a project of `files` modules, each with one documented
@@ -80,7 +112,8 @@ fn run_in(dir: &Path, function: &str) -> Command {
 
 fn main() {
     let root = manifest_dir();
-    time_runs("file mode, eligible example", 15, || {
+    let mut results: Vec<(String, Timing)> = Vec::new();
+    time_runs("file mode, eligible example", 15, &mut results, || {
         let mut command = Command::new(binary());
         command.args([
             "analyze",
@@ -95,18 +128,82 @@ fn main() {
         command
     });
     let fixture = root.join("tests/fixtures/phase30-project");
-    time_runs("project mode, phase30 fixture (insert)", 15, || {
-        run_in(&fixture, "insert")
-    });
+    time_runs(
+        "project mode, phase30 fixture (insert)",
+        15,
+        &mut results,
+        || run_in(&fixture, "insert"),
+    );
     let large = generate_large_project(400);
     time_runs(
         "project mode, generated 400-file project (wanted)",
         5,
+        &mut results,
         || run_in(&large, "wanted"),
     );
     time_runs(
         "project mode, generated 400-file project (absent name)",
         5,
+        &mut results,
         || run_in(&large, "zzz_absent"),
     );
+    gate(&root, &results);
+}
+
+/// Compares the results with `benches/baseline.json`, or rewrites
+/// it when `FUTOMANI_BENCH_UPDATE` is set. Exits nonzero on a
+/// regression so the harness stage fails.
+fn gate(root: &Path, results: &[(String, Timing)]) {
+    let path = root.join("benches/baseline.json");
+    let current: serde_json::Map<String, serde_json::Value> = results
+        .iter()
+        .map(|(label, timing)| {
+            (
+                label.clone(),
+                serde_json::to_value(timing).unwrap_or_default(),
+            )
+        })
+        .collect();
+    if std::env::var_os("FUTOMANI_BENCH_UPDATE").is_some() {
+        let text = serde_json::to_string_pretty(&current).unwrap_or_default();
+        if fs::write(&path, format!("{text}\n")).is_ok() {
+            println!("baseline updated: {}", path.display());
+        }
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        println!(
+            "no baseline at {}; run with FUTOMANI_BENCH_UPDATE=1 to create one",
+            path.display()
+        );
+        return;
+    };
+    let baseline: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).unwrap_or_default();
+    let mut failures: u32 = 0;
+    for (label, timing) in results {
+        let Some(base) = baseline
+            .get(label)
+            .and_then(|value| serde_json::from_value::<Timing>(value.clone()).ok())
+        else {
+            println!("{label}: no baseline entry (not gated)");
+            continue;
+        };
+        if regressed(base, *timing) {
+            println!(
+                "{label}: REGRESSED (best {:.2} ms vs baseline {:.2} ms)",
+                timing.min_ms, base.min_ms
+            );
+            failures = failures.saturating_add(1);
+        } else {
+            println!(
+                "{label}: ok (best {:.2} ms vs baseline {:.2} ms)",
+                timing.min_ms, base.min_ms
+            );
+        }
+    }
+    if failures > 0 {
+        eprintln!("benchmark gate: {failures} scenario(s) regressed");
+        std::process::exit(1);
+    }
 }

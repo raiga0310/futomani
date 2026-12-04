@@ -1,0 +1,18 @@
+{
+  "file mode, eligible example": {
+    "median_ms": 1.8293190000000001,
+    "min_ms": 1.77017
+  },
+  "project mode, generated 400-file project (absent name)": {
+    "median_ms": 18.707852,
+    "min_ms": 18.511898
+  },
+  "project mode, generated 400-file project (wanted)": {
+    "median_ms": 20.080084000000003,
+    "min_ms": 19.223126
+  },
+  "project mode, phase30 fixture (insert)": {
+    "median_ms": 16.635558000000003,
+    "min_ms": 16.298231
+  }
+}

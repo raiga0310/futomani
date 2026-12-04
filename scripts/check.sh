@@ -59,7 +59,20 @@ run_optional "unused dependencies (cargo-machete)" cargo-machete cargo machete
 # working tree is checked against the last commit). CI passes the PR base
 # as SEMVER_BASELINE. Skipped when the tool or a git history is absent.
 if command -v cargo-semver-checks >/dev/null 2>&1 && git rev-parse HEAD >/dev/null 2>&1; then
-    run "public API semver (cargo-semver-checks)" cargo semver-checks check-release --baseline-rev "${SEMVER_BASELINE:-HEAD}"
+    # Benchmark gate: a version cut must not get slower. Timings are
+# machine-specific (the baseline was recorded on the development
+# machine), so the gate is skipped in CI, where the runner's speed
+# says nothing about the code. Regenerate the baseline after a
+# deliberate improvement with:
+#   FUTOMANI_BENCH_UPDATE=1 cargo bench --bench perf
+if [ -n "${CI:-}" ]; then
+    stage "benchmark gate (no regressions vs benches/baseline.json)"
+    echo "skipped: benchmark timings are machine-specific"
+else
+    run "benchmark gate (no regressions vs benches/baseline.json)" cargo bench $OFFLINE_FLAG --bench perf
+fi
+
+run "public API semver (cargo-semver-checks)" cargo semver-checks check-release --baseline-rev "${SEMVER_BASELINE:-HEAD}"
 else
     stage "public API semver (cargo-semver-checks)"
     echo "skipped: cargo-semver-checks not installed or no git HEAD"

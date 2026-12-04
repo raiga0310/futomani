@@ -61,13 +61,14 @@ run_optional "unused dependencies (cargo-machete)" cargo-machete cargo machete
 if command -v cargo-semver-checks >/dev/null 2>&1 && git rev-parse HEAD >/dev/null 2>&1; then
     # Benchmark gate: a version cut must not get slower. Timings are
 # machine-specific (the baseline was recorded on the development
-# machine), so the gate is skipped in CI, where the runner's speed
-# says nothing about the code. Regenerate the baseline after a
-# deliberate improvement with:
+# machine), so this stage is skipped in CI; there the workflow's
+# bench job gates instead, benchmarking the base commit and this
+# commit back to back on the same runner. Regenerate the baseline
+# after a deliberate improvement with:
 #   FUTOMANI_BENCH_UPDATE=1 cargo bench --bench perf
 if [ -n "${CI:-}" ]; then
     stage "benchmark gate (no regressions vs benches/baseline.json)"
-    echo "skipped: benchmark timings are machine-specific"
+    echo "skipped: the CI bench job gates on a same-runner comparison"
 else
     run "benchmark gate (no regressions vs benches/baseline.json)" cargo bench $OFFLINE_FLAG --bench perf
 fi

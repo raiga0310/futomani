@@ -6,6 +6,11 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- The benchmark gate now also runs in CI: a dedicated workflow job
+  benchmarks the base commit and the current commit back to back on
+  the same runner and fails on a regression (best-of-N, +30% + 1 ms),
+  since the committed baseline's absolute timings only hold on the
+  machine that recorded them.
 - Project mode is much faster. A standard single-package layout is
   now read directly, without spawning `cargo metadata` (any other
   shape — workspaces, custom target paths, disabled autodiscovery —

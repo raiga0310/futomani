@@ -21,3 +21,41 @@ jobs:
           # on pushes the semver stage compares HEAD with itself (vacuous).
           SEMVER_BASELINE: ${{ github.event.pull_request.base.sha || 'HEAD' }}
         run: scripts/check.sh
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      # Absolute timings differ between machines, so the committed
+      # baseline (recorded on the development machine) cannot gate
+      # CI. Instead the base commit and this commit are benchmarked
+      # back to back on the same runner and compared with the same
+      # rule the local gate uses (best-of-N, +30% + 1 ms).
+      - name: Benchmark the base commit
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            base="HEAD~1"
+          fi
+          echo "benchmark base: $base"
+          git checkout -q "$base"
+          FUTOMANI_BENCH_UPDATE=1 cargo bench --bench perf
+          if [ -f benches/baseline.json ]; then
+            cp benches/baseline.json /tmp/base-baseline.json
+            # Restore the rewritten baseline so the next checkout
+            # is not blocked by the local modification.
+            git checkout -- benches/baseline.json
+            echo "has_base=true" >> "$GITHUB_ENV"
+          else
+            echo "the base commit has no benchmark gate; nothing to compare"
+            echo "has_base=false" >> "$GITHUB_ENV"
+          fi
+      - name: Benchmark this commit against the base
+        if: env.has_base == 'true'
+        run: |
+          git checkout -q "${{ github.sha }}"
+          cp /tmp/base-baseline.json benches/baseline.json
+          cargo bench --bench perf

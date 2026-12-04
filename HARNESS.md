@@ -25,7 +25,7 @@ OFFLINE=1 scripts/check.sh  # 依存がローカルキャッシュにある環�
 | 整形のドリフト | rustfmt | `cargo fmt --check` |
 | ツールチェーンのドリフト | rust-toolchain.toml + `rust-version` | stable 固定＋コンポーネント明示。MSRV は edition 2024 の下限 1.85 を `Cargo.toml` に宣言 |
 | テストの腐敗 | cargo test | 全テストを毎回回す（静的ではないが、ハーネスの段として含める） |
-| 性能の退行（バージョンを切るたびに遅くなる） | ベンチゲート | `benches/perf.rs` の4シナリオの最速値を `benches/baseline.json` と比較し、+30%＋1ms を超えたら落とす。タイミングはマシン依存なので CI ではスキップし、バージョンを切るこのマシンでのみ効く。意図的な改善のあとは `FUTOMANI_BENCH_UPDATE=1 cargo bench` でベースラインを更新する |
+| 性能の退行（バージョンを切るたびに遅くなる） | ベンチゲート | `benches/perf.rs` の4シナリオの最速値を `benches/baseline.json` と比較し、+30%＋1ms を超えたら落とす。タイミングはマシン依存なので、ローカル段は CI ではスキップし、代わりに CI の bench ジョブが同一ランナー上で base コミットと当該コミットを続けて測って同じ規則で比較する。意図的な改善のあとは `FUTOMANI_BENCH_UPDATE=1 cargo bench` でベースラインを更新する |
 | 公開 API の意図せぬ破壊的変更 | cargo-semver-checks | git ベースライン（既定 HEAD）と比較。202 チェックを実行 |
 | 出力バイト列のドリフト（文言・JSON キーと順序・代表式・訪問カウンタ） | cargo test（スナップショット） | `tests/snapshots.rs` が18シナリオ（基本形・矛盾・重複・実現不可能・不足・打ち切り・本体のみ Unsupported・全体 Unsupported・空テスト・Option 2件・enum 2件・範囲つき整数 2件・推定ドメイン・値戻り値 2件）について `--color never` のテキストと JSON を `tests/golden/` とバイト比較する。意図した変更は `UPDATE_GOLDEN=1` で再生成し、diff をレビューして取り込む |
 | 候補探索の既定完走と規模のドリフト | cargo test | `tests/candidate_space.rs` が既定（k=7、cap=100,000）での arity 1〜4 の訪問数・相異なる真理値表の数・`truncated = false` を固定する。文法・葉集合・列挙順を変えたら、ここが落ちるのが正しい。型つき生成器についても `Option<bool>` 1引数と3バリアント enum 1引数の訪問数 2,839・候補8件（全振る舞い）、範囲つき整数（0..=3）1引数の訪問数 3,034・候補16件（全振る舞い）を固定している |

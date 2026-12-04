@@ -6,6 +6,18 @@ the CLI, and the repository are now `futomani`.
 
 ## Unreleased
 
+- Remainder-class suggestions are anchored at zero and state the
+  family: the suggested member of an unwitnessed remainder cell is
+  now the member closest to zero, and the line adds the class's
+  arithmetic progression (`is_leap_year(0) (year = 400k for any
+  integer k)`), with the range of `k` when a truncating class
+  holds on one sign only (`4k + 1 (k >= 0)`). This also fixes two
+  soundness bugs in class representatives: a truncating class
+  could be suggested a member of the wrong sign class (the
+  suggested input did not fall in its own cell), and a class with
+  no member inside a cut interval built an empty cell whose
+  suggestion pointed into a different cell; such cells are no
+  longer built.
 - The benchmark gate now also runs in CI: a dedicated workflow job
   benchmarks the base commit and the current commit back to back on
   the same runner and fails on a regression (best-of-N, +30% + 1 ms),

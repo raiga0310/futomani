@@ -357,6 +357,10 @@ enum AxisKind {
         interval: Interval,
         order_index: usize,
         rem_vector: Option<Vec<bool>>,
+        /// Arithmetic-progression form of the cell's remainder
+        /// class (`400k`, `4k + 1 (k >= 0)`), when the class sits on
+        /// a full-span interval and the form is worth stating.
+        family: Option<String>,
     },
     /// Matches every value with this tag, whatever the payload is.
     Tag {
@@ -777,6 +781,7 @@ fn build_char_axis(index: usize, name: &str, collected: &Collected) -> Result<Ax
                 interval,
                 order_index,
                 rem_vector: None,
+                family: None,
             },
         });
     }
@@ -1110,7 +1115,7 @@ fn int_cells(
             .iter()
             .enumerate()
             .filter_map(|(order_index, interval)| {
-                integer_cell(name, span, *interval, order_index, None, None, None)
+                integer_cell(name, span, *interval, order_index, None)
             })
             .collect());
     }
@@ -1119,18 +1124,27 @@ fn int_cells(
     for (order_index, interval) in intervals.iter().enumerate() {
         for class in classes {
             let Some(representative) =
-                representative_in_class(*interval, span, &class.residues, period)
+                representative_in_class(*interval, span, class, atoms, period)
             else {
                 continue;
             };
+            // The progression form is stated only when the interval
+            // is the whole span; inside a cut interval the class
+            // members outside it would overpromise.
+            let family = covers_span(*interval, span)
+                .then(|| rem_family(class, atoms, period))
+                .flatten();
             let Some(cell) = integer_cell(
                 name,
                 span,
                 *interval,
                 order_index,
-                Some(class.vector.clone()),
-                Some(atoms),
-                Some(representative),
+                Some(RemCell {
+                    vector: class.vector.clone(),
+                    atoms,
+                    representative,
+                    family,
+                }),
             ) else {
                 continue;
             };
@@ -1140,25 +1154,47 @@ fn int_cells(
     Ok(cells)
 }
 
+/// Whether an interval reaches both ends of the span.
+fn covers_span(interval: Interval, span: crate::ir::IntSpan) -> bool {
+    let lo_full = interval.lo.is_none_or(|lo| lo <= span.min);
+    let hi_full = match (interval.hi, span.max) {
+        (None, _) => true,
+        (Some(hi), Some(max)) => hi >= max,
+        (Some(_), None) => false,
+    };
+    lo_full && hi_full
+}
+
+/// The remainder-class half of an integer cell: the class's truth
+/// vector over the axis's atoms, a verified representative, and the
+/// progression form stated in suggestions.
+struct RemCell<'a> {
+    vector: Vec<bool>,
+    atoms: &'a [RemAtom],
+    representative: i128,
+    family: Option<String>,
+}
+
 fn integer_cell(
     name: &str,
     span: crate::ir::IntSpan,
     interval: Interval,
     order_index: usize,
-    rem_vector: Option<Vec<bool>>,
-    atoms: Option<&[RemAtom]>,
-    forced: Option<i128>,
+    rem: Option<RemCell<'_>>,
 ) -> Option<AxisCell> {
-    let representative = forced.or_else(|| representative_int(interval, span))?;
     let mut label = render_interval(name, interval);
-    if let (Some(vector), Some(atoms)) = (rem_vector.as_ref(), atoms) {
-        let rem = render_rem(name, atoms, vector);
-        if label.ends_with("(any)") {
-            label = rem;
-        } else {
-            label = format!("{label}, {rem}");
+    let (representative, rem_vector, family) = match rem {
+        Some(rem) => {
+            let rendered = render_rem(name, rem.atoms, &rem.vector);
+            if label.ends_with("(any)") {
+                label = rendered;
+            } else {
+                label = format!("{label}, {rendered}");
+            }
+            (rem.representative, Some(rem.vector), rem.family)
         }
-    }
+        None => (representative_int(interval, span)?, None, None),
+    };
     Some(AxisCell {
         label,
         representative: Value::Int(representative),
@@ -1166,6 +1202,7 @@ fn integer_cell(
             interval,
             order_index,
             rem_vector,
+            family,
         },
     })
 }
@@ -1217,10 +1254,22 @@ fn representative_int(interval: Interval, span: crate::ir::IntSpan) -> Option<i1
     Some(preferred.clamp(lo, hi))
 }
 
+/// A representative of one remainder class inside an interval, or
+/// `None` when the class has no member there.
+///
+/// A residue alone does not pin the class down for truncating
+/// remainders: `x % m` on a negative `x` answers with the negative
+/// residue, so one residue names two sign classes. Candidates are
+/// therefore taken per sign — the member nearest zero on each side —
+/// and verified against the atoms before one is believed. The
+/// winner is the verified member closest to zero, so a class
+/// representative is anchored at the zero element, like the
+/// interval representatives, not at the domain's edge.
 fn representative_in_class(
     interval: Interval,
     span: crate::ir::IntSpan,
-    residues: &[i64],
+    class: &RemClass,
+    atoms: &[RemAtom],
     period: i64,
 ) -> Option<i128> {
     let min = span.min;
@@ -1235,14 +1284,30 @@ fn representative_in_class(
         }
     };
     let mut best: Option<i128> = None;
-    for residue in residues {
-        let Some(candidate) = first_congruent(lo, hi, *residue, period) else {
-            continue;
-        };
-        best = Some(match best {
-            Some(previous) if previous.abs() <= candidate.abs() => previous,
-            _ => candidate,
-        });
+    let consider = |candidate: i128, best: &mut Option<i128>| {
+        if atoms
+            .iter()
+            .zip(&class.vector)
+            .all(|(atom, expected)| holds(candidate, atom) == *expected)
+        {
+            *best = Some(match *best {
+                Some(previous)
+                    if previous.abs() < candidate.abs()
+                        || (previous.abs() == candidate.abs() && previous > candidate) =>
+                {
+                    previous
+                }
+                _ => candidate,
+            });
+        }
+    };
+    for residue in &class.residues {
+        if let Some(candidate) = first_congruent(lo.max(0), hi, *residue, period) {
+            consider(candidate, &mut best);
+        }
+        if let Some(candidate) = last_congruent(lo, hi.min(-1), *residue, period) {
+            consider(candidate, &mut best);
+        }
     }
     best
 }
@@ -1259,6 +1324,61 @@ fn first_congruent(lo: i128, hi: i128, residue: i64, modulus: i64) -> Option<i12
     let delta = residue.checked_sub(lo)?.rem_euclid(modulus);
     let start = lo.checked_add(delta)?;
     (start <= hi).then_some(start)
+}
+
+/// The largest member of a residue class inside `[lo, hi]`.
+fn last_congruent(lo: i128, hi: i128, residue: i64, modulus: i64) -> Option<i128> {
+    let first = first_congruent(lo, hi, residue, modulus)?;
+    let modulus = i128::from(modulus);
+    let steps = hi.checked_sub(first)?.checked_div(modulus)?;
+    first.checked_add(steps.checked_mul(modulus)?)
+}
+
+/// The arithmetic-progression form of a remainder class, when it
+/// says more than "some integer": one `{period}k` term per residue.
+/// For truncating remainders a residue can hold on one sign only;
+/// the term then carries its range of `k`. A class covering every
+/// residue on both signs, or too many residues to list, has no
+/// useful form.
+fn rem_family(class: &RemClass, atoms: &[RemAtom], period: i64) -> Option<String> {
+    if period <= 1 || class.residues.len() > 4 {
+        return None;
+    }
+    let side_holds = |value: i128| {
+        atoms
+            .iter()
+            .zip(&class.vector)
+            .all(|(atom, expected)| holds(value, atom) == *expected)
+    };
+    let mut terms = Vec::new();
+    let mut all_unrestricted = true;
+    for residue in &class.residues {
+        let positive = side_holds(i128::from(*residue));
+        let negative = i128::from(*residue)
+            .checked_sub(i128::from(period))
+            .is_some_and(&side_holds);
+        let term = if *residue == 0 {
+            format!("{period}k")
+        } else {
+            format!("{period}k + {residue}")
+        };
+        match (positive, negative) {
+            (true, true) => terms.push(term),
+            (true, false) => {
+                all_unrestricted = false;
+                terms.push(format!("{term} (k >= 0)"));
+            }
+            (false, true) => {
+                all_unrestricted = false;
+                terms.push(format!("{term} (k <= -1)"));
+            }
+            (false, false) => return None,
+        }
+    }
+    if all_unrestricted && terms.len() == usize::try_from(period).unwrap_or(usize::MAX) {
+        return None;
+    }
+    Some(terms.join(" or "))
 }
 
 fn rem_classes(atoms: &[RemAtom]) -> Result<Vec<RemClass>, Limit> {
@@ -2797,7 +2917,7 @@ fn decomposition_cells(
             segments: cell.axis_index.clone(),
             witnessed: *seen,
             label: Some(behavior_label(&cell.behavior)),
-            suggestion: cell_suggestion(signature, cell, *seen, suggestions),
+            suggestion: cell_suggestion(model, signature, cell, *seen, suggestions),
         })
         .collect()
 }
@@ -2810,13 +2930,41 @@ fn behavior_label(behavior: &Behavior) -> String {
 }
 
 fn cell_suggestion(
+    model: &Model,
     signature: &Signature,
     cell: &ProductCell,
     witnessed: bool,
     suggestions: Suggestions,
 ) -> Option<String> {
     match suggestions {
-        Suggestions::Unwitnessed if !witnessed => Some(call_text(signature, &cell.representative)),
+        Suggestions::Unwitnessed if !witnessed => {
+            use std::fmt::Write as _;
+            let mut text = call_text(signature, &cell.representative);
+            // A remainder class on an axis is a family, not a point:
+            // state its progression next to the suggested member,
+            // so the reader can pick a member of their own.
+            for (position, chosen) in cell.axis_index.iter().enumerate() {
+                let Some(axis) = model.axes.get(position) else {
+                    continue;
+                };
+                let Some(axis_cell) = axis.cells.get(*chosen) else {
+                    continue;
+                };
+                let AxisKind::Integer {
+                    family: Some(family),
+                    ..
+                } = &axis_cell.kind
+                else {
+                    continue;
+                };
+                if family.contains("(k ") {
+                    let _ = write!(text, " ({} = {family})", axis.name);
+                } else {
+                    let _ = write!(text, " ({} = {family} for any integer k)", axis.name);
+                }
+            }
+            Some(text)
+        }
         Suggestions::Omit | Suggestions::Unwitnessed => None,
     }
 }

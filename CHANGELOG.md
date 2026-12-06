@@ -4,6 +4,34 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.47.0 — 2026-12-07
+
+- An `&self` method on a same-file struct or enum that is not a state
+  type is a diagnosis target. `self` is the leading argument. A struct
+  expands into field axes. An enum is a variant axis. Discovery order
+  is a free function, a readable state method, an associated function,
+  then the `&self` method. `--type` chooses the type, in file mode and
+  in project mode.
+- `Point::is_origin` is the 9 cells of `self.x == 0 && self.y == 0`.
+  The tests witness `(0, 0)`, `(1, 0)`, and `(0, 1)`. Six cells are
+  unwitnessed: five that involve a negative field, and
+  `(self.x >= 1, self.y >= 1)`. B1 is Violated. B2 is Satisfied.
+  The same six cells are unwitnessed for
+  `fn is_origin(x: i32, y: i32) -> bool { x == 0 && y == 0 }`.
+- `Range::contains` reads a constructor receiver (`Range::new(0, 10)`)
+  and the argument `v`. The body compares `v` with `self.lo` and
+  `self.hi`. That comparison is an extraction limit
+  (`expected an integer parameter compared against an integer literal`).
+  The same limit is reported for
+  `fn contains(lo: i32, hi: i32, v: i32) -> bool { v >= lo && v <= hi }`.
+- `Shape::is_dot` is two variant cells. Every check is Satisfied.
+  `Counter::add` (`self.base + x`) is one cell. Every check is Satisfied.
+- A struct with a `HashMap` or `BTreeMap` field stays on the state
+  route. `Db::get` is still reported as `Target: Db::get (method)`.
+- `&mut self` and `self` by value stay outside this diagnosis, and the
+  unavailable reason names that boundary. A receiver this reader cannot
+  rebuild is a skipped test.
+
 ## 0.46.0 — 2026-12-07
 
 - A tuple field may be a declared enum or a declared struct one level

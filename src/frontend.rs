@@ -619,6 +619,146 @@ pub fn associated_types(source: &str, target: &str) -> Vec<String> {
     names
 }
 
+/// Lower `target` as an `&self` method, with `self` as the leading argument.
+///
+/// The impl is not a trait impl and declares no generics of its own. The self
+/// type is a struct or enum declared in the same file, and it is not a state
+/// type (a struct with a `HashMap` or `BTreeMap` field stays on the state
+/// route). `self` keeps that name, so `self.field` and `match self` are read
+/// as uses of the new argument. `type_filter` chooses the self type when
+/// several types define `target`.
+///
+/// # Errors
+///
+/// Returns the same failures as [`parse_instantiated`] for the lowered
+/// function. Also fails when no such method matches, or when several types
+/// match and `type_filter` does not choose one.
+pub fn parse_instantiated_method(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Result<Instantiated, FrontendError> {
+    let file = parse_file(implementation)?;
+    let mut decls = DeclEnv::from_file(&file);
+    let function = select_method(&file, target, type_filter)?;
+    let lowered = match lower_function_with(&function, &mut decls) {
+        Ok(parsed) => {
+            decls.demand_tests(tests, implementation)?;
+            return Ok(Instantiated {
+                implementation: parsed,
+                instantiation: None,
+            });
+        }
+        Err(error) => error,
+    };
+    if decls.demand_function(&function).is_err() {
+        return Err(lowered);
+    }
+    decls.demand_tests(tests, implementation)?;
+    match classify_generics(&function.sig) {
+        GenericsClass::Plain => Err(lowered),
+        GenericsClass::Rejected(error) => Err(error),
+        GenericsClass::WhereOnly => {
+            let mut function = function;
+            function.sig.generics = syn::Generics::default();
+            Ok(Instantiated {
+                implementation: lower_function_with(&function, &mut decls)?,
+                instantiation: None,
+            })
+        }
+        GenericsClass::Params(names) => {
+            instantiate(&function, tests, implementation, &names, &mut decls)
+        }
+    }
+}
+
+/// Self-type names, in source order, of inherent `&self` methods named `target`.
+///
+/// A map-field struct is omitted so the state route keeps it. Trait impls,
+/// generic impls, and impls whose self type is not a struct or enum in the
+/// same file are omitted. A source that does not parse yields an empty list.
+#[must_use]
+pub fn method_types(source: &str, target: &str) -> Vec<String> {
+    let Ok(file) = parse_file(source) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (type_name, _) in method_refs(&file, target) {
+        let name = type_name.to_string();
+        if !names.iter().any(|seen: &String| same_name(seen, &name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Why `target` is a receiver method this diagnosis does not read.
+///
+/// `Some` when an inherent impl on a same-file struct or enum defines
+/// `target` with `&mut self` or `self` by value, and no eligible `&self`
+/// method of that name is selected by `type_filter`. Map-field structs are
+/// omitted. `None` when the source does not parse or no such method exists.
+#[must_use]
+pub fn receiver_out_of_scope(
+    source: &str,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Option<String> {
+    let file = parse_file(source).ok()?;
+    if method_refs(&file, target)
+        .into_iter()
+        .any(|(type_name, _)| {
+            type_filter.is_none_or(|wanted| same_name(&type_name.to_string(), wanted))
+        })
+    {
+        return None;
+    }
+    let mut mutable = Vec::new();
+    let mut by_value = Vec::new();
+    for (type_name, form) in out_of_scope_receivers(&file, target, type_filter) {
+        let names = match form {
+            ReceiverForm::Mut => &mut mutable,
+            ReceiverForm::Value => &mut by_value,
+            ReceiverForm::Shared | ReceiverForm::None => continue,
+        };
+        let name = type_name.to_string();
+        if !names.iter().any(|seen: &String| same_name(seen, &name)) {
+            names.push(name);
+        }
+    }
+    let mut parts = Vec::new();
+    if !mutable.is_empty() {
+        parts.push(boundary_reason("&mut self", "&mut self", target, &mutable));
+    }
+    if !by_value.is_empty() {
+        parts.push(boundary_reason(
+            "by-value self",
+            "self by value",
+            target,
+            &by_value,
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn boundary_reason(kind: &str, takes: &str, target: &str, types: &[String]) -> String {
+    let who = match types {
+        [only] => format!("{only}::{target}"),
+        _ => target.to_owned(),
+    };
+    let on = if types.len() > 1 {
+        format!(" on {}", types.join(", "))
+    } else {
+        String::new()
+    };
+    format!("`{kind}` methods are outside this diagnosis; `{who}` takes `{takes}`{on}")
+}
+
 fn find_target<'a>(file: &'a syn::File, target: &str) -> Result<&'a ItemFn, FrontendError> {
     let functions = file_functions(file)?;
     let mut matches = functions
@@ -2262,6 +2402,209 @@ fn has_receiver(signature: &syn::Signature) -> bool {
         .any(|input| matches!(input, FnArg::Receiver(_)))
 }
 
+/// How the first parameter takes the method's receiver, if it is one.
+enum ReceiverForm {
+    /// `&self`.
+    Shared,
+    /// `&mut self`.
+    Mut,
+    /// `self` or `mut self`.
+    Value,
+    /// No receiver parameter.
+    None,
+}
+
+fn receiver_form(signature: &syn::Signature) -> ReceiverForm {
+    let Some(FnArg::Receiver(receiver)) = signature.inputs.first() else {
+        return ReceiverForm::None;
+    };
+    if receiver.reference.is_none() {
+        return ReceiverForm::Value;
+    }
+    if receiver.mutability.is_some() {
+        ReceiverForm::Mut
+    } else {
+        ReceiverForm::Shared
+    }
+}
+
+fn select_method(
+    file: &syn::File,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Result<ItemFn, FrontendError> {
+    let matches: Vec<(&syn::Ident, &syn::ImplItemFn)> = method_refs(file, target)
+        .into_iter()
+        .filter(|(type_name, _)| {
+            type_filter.is_none_or(|wanted| same_name(&type_name.to_string(), wanted))
+        })
+        .collect();
+    match matches.as_slice() {
+        [(type_name, function)] => Ok(prepare_method(type_name, function)),
+        [] => Err(unsupported(format!(
+            "expected exactly one definition of `{target}`"
+        ))),
+        several => {
+            let mut names = Vec::new();
+            for (type_name, _) in several {
+                let name = type_name.to_string();
+                if !names.iter().any(|seen: &String| same_name(seen, &name)) {
+                    names.push(name);
+                }
+            }
+            if names.len() > 1 {
+                Err(unsupported(format!(
+                    "method `{target}` is defined on several types ({}); pass --type to choose",
+                    names.join(", ")
+                )))
+            } else {
+                Err(unsupported(format!(
+                    "expected exactly one definition of `{target}`"
+                )))
+            }
+        }
+    }
+}
+
+fn method_refs<'a>(
+    file: &'a syn::File,
+    target: &str,
+) -> Vec<(&'a syn::Ident, &'a syn::ImplItemFn)> {
+    let mut found = Vec::new();
+    for item in &file.items {
+        let Item::Impl(imp) = item else {
+            continue;
+        };
+        let Some(type_name) = inherent_self_ident(imp) else {
+            continue;
+        };
+        if !file_declares_type(file, type_name) || is_map_state_struct(file, type_name) {
+            continue;
+        }
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(function) = impl_item else {
+                continue;
+            };
+            if !same_name(&function.sig.ident.to_string(), target) {
+                continue;
+            }
+            if !matches!(receiver_form(&function.sig), ReceiverForm::Shared) {
+                continue;
+            }
+            found.push((type_name, function));
+        }
+    }
+    found
+}
+
+fn out_of_scope_receivers<'a>(
+    file: &'a syn::File,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Vec<(&'a syn::Ident, ReceiverForm)> {
+    let mut found = Vec::new();
+    for item in &file.items {
+        let Item::Impl(imp) = item else {
+            continue;
+        };
+        let Some(type_name) = inherent_self_ident(imp) else {
+            continue;
+        };
+        if !file_declares_type(file, type_name) || is_map_state_struct(file, type_name) {
+            continue;
+        }
+        if type_filter.is_some_and(|wanted| !same_name(&type_name.to_string(), wanted)) {
+            continue;
+        }
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(function) = impl_item else {
+                continue;
+            };
+            if !same_name(&function.sig.ident.to_string(), target) {
+                continue;
+            }
+            let form = receiver_form(&function.sig);
+            if matches!(form, ReceiverForm::Mut | ReceiverForm::Value) {
+                found.push((type_name, form));
+            }
+        }
+    }
+    found
+}
+
+/// A struct with a `HashMap` or `BTreeMap` field stays on the state route.
+fn is_map_state_struct(file: &syn::File, name: &syn::Ident) -> bool {
+    file.items.iter().any(|item| {
+        let Item::Struct(declaration) = item else {
+            return false;
+        };
+        if declaration.ident != *name {
+            return false;
+        }
+        let Fields::Named(fields) = &declaration.fields else {
+            return false;
+        };
+        fields.named.iter().any(|field| type_is_map(&field.ty))
+    })
+}
+
+fn type_is_map(ty: &Type) -> bool {
+    let Type::Path(path) = peel_type(ty) else {
+        return false;
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return false;
+    };
+    let name = segment.ident.to_string();
+    name == "HashMap" || name == "BTreeMap"
+}
+
+fn prepare_method(type_name: &syn::Ident, function: &syn::ImplItemFn) -> ItemFn {
+    let mut function = method_item_to_fn(type_name, function);
+    RewriteSelf { type_name }.visit_item_fn_mut(&mut function);
+    function
+}
+
+/// Drops the receiver and prepends an owned `self: Type` parameter.
+///
+/// `self` stays the parameter name, so `self.field` and `match self`
+/// are uses of that argument. The parameter is built as a typed
+/// pattern: parsing `self: Type` from source yields a receiver.
+fn method_item_to_fn(type_name: &syn::Ident, function: &syn::ImplItemFn) -> ItemFn {
+    let mut item = assoc_item_to_fn(function);
+    let mut inputs = Punctuated::new();
+    inputs.push(owned_self_parameter(type_name));
+    for arg in item
+        .sig
+        .inputs
+        .iter()
+        .filter(|arg| !matches!(arg, FnArg::Receiver(_)))
+    {
+        inputs.push(arg.clone());
+    }
+    item.sig.inputs = inputs;
+    item
+}
+
+fn owned_self_parameter(type_name: &syn::Ident) -> FnArg {
+    let span = type_name.span();
+    FnArg::Typed(syn::PatType {
+        attrs: Vec::new(),
+        pat: Box::new(Pat::Ident(syn::PatIdent {
+            attrs: Vec::new(),
+            by_ref: None,
+            mutability: None,
+            ident: syn::Ident::new("self", span),
+            subpat: None,
+        })),
+        colon_token: <Token![:]>::default(),
+        ty: Box::new(Type::Path(syn::TypePath {
+            qself: None,
+            path: syn::Path::from(type_name.clone()),
+        })),
+    })
+}
+
 fn file_declares_type(file: &syn::File, name: &syn::Ident) -> bool {
     file.items.iter().any(|item| match item {
         Item::Struct(declaration) => declaration.ident == *name,
@@ -2358,7 +2701,8 @@ fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
             // declares neither a function nor a type, and the names it
             // introduces are not resolved. An impl block is likewise
             // not a free function: associated functions are read by
-            // `parse_instantiated_assoc`, and skipping the block here
+            // `parse_instantiated_assoc`, `&self` methods by
+            // `parse_instantiated_method`, and skipping the block here
             // keeps a free function diagnosable in a file that also
             // has impls.
             Item::Enum(_) | Item::Struct(_) | Item::Use(_) | Item::Impl(_) => None,
@@ -9555,6 +9899,220 @@ pub fn parse_tests_and_embedded_modules(
     Ok((plain, embedded))
 }
 
+/// Read tests that call `target` as an `&self` method.
+///
+/// `implementation` supplies constructors of `type_name` whose body is
+/// one struct literal. A call is a sample when the receiver is a struct
+/// literal, one of those constructors, or an enum variant. A receiver
+/// this reader cannot rebuild is skipped, not dropped.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_tests_for_method(
+    source: &str,
+    target: &Signature,
+    implementation: &str,
+    type_name: &str,
+) -> Result<ParsedTests, FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = method_reader(target, implementation, type_name);
+    reader.read_context(&file.items);
+    Ok(ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    })
+}
+
+/// Read embedded tests that call `target` as an `&self` method.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_embedded_tests_for_method(
+    source: &str,
+    target: &Signature,
+    implementation: &str,
+    type_name: &str,
+) -> Result<ParsedTests, FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = method_reader(target, implementation, type_name);
+    reader.read_embedded(&file.items);
+    Ok(ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    })
+}
+
+/// Read module-embedded tests that call `target` as an `&self` method.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_embedded_module_tests_for_method(
+    source: &str,
+    target: &Signature,
+    implementation: &str,
+    type_name: &str,
+) -> Result<ParsedTests, FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = method_reader(target, implementation, type_name);
+    reader.read_embedded_modules(&file.items);
+    Ok(ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    })
+}
+
+/// Read a source's tests and its module-embedded tests as `&self` calls.
+///
+/// # Errors
+///
+/// Returns the same source-level failures as [`parse_tests`].
+pub fn parse_tests_and_embedded_modules_for_method(
+    source: &str,
+    target: &Signature,
+    implementation: &str,
+    type_name: &str,
+) -> Result<(ParsedTests, ParsedTests), FrontendError> {
+    let file = parse_file(source)?;
+    let mut reader = method_reader(target, implementation, type_name);
+    reader.read_context(&file.items);
+    let plain = ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    };
+    let mut reader = method_reader(target, implementation, type_name);
+    reader.read_embedded_modules(&file.items);
+    let embedded = ParsedTests {
+        cases: reader.cases,
+        skipped: reader.skipped,
+    };
+    Ok((plain, embedded))
+}
+
+fn method_reader<'a>(
+    target: &'a Signature,
+    implementation: &str,
+    type_name: &str,
+) -> TestReader<'a> {
+    TestReader::for_method(
+        target,
+        ReceiverTables {
+            type_name: type_name.to_owned(),
+            constructors: ctor_templates(implementation, type_name),
+        },
+    )
+}
+
+/// Constructors the method-call reader may inline, for one self type.
+struct ReceiverTables {
+    type_name: String,
+    constructors: Vec<CtorTemplate>,
+}
+
+/// An associated function whose body is a single struct literal.
+struct CtorTemplate {
+    name: String,
+    params: Vec<String>,
+    body: RustExpr,
+}
+
+fn ctor_templates(source: &str, type_name: &str) -> Vec<CtorTemplate> {
+    let Ok(file) = parse_file(source) else {
+        return Vec::new();
+    };
+    let mut templates = Vec::new();
+    for item in &file.items {
+        let Item::Impl(imp) = item else {
+            continue;
+        };
+        let Some(self_ty) = inherent_self_ident(imp) else {
+            continue;
+        };
+        if !same_name(&self_ty.to_string(), type_name) {
+            continue;
+        }
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(function) = impl_item else {
+                continue;
+            };
+            if has_receiver(&function.sig) || !signature_is_plain(&function.sig) {
+                continue;
+            }
+            let Some(params) = plain_param_names(&function.sig) else {
+                continue;
+            };
+            let Some(literal) = tail_struct_literal(&function.block) else {
+                continue;
+            };
+            if !path_is_type_or_self(&literal.path, type_name) {
+                continue;
+            }
+            let mut body = RustExpr::Struct(literal);
+            RewriteSelf { type_name: self_ty }.visit_expr_mut(&mut body);
+            templates.push(CtorTemplate {
+                name: function.sig.ident.to_string(),
+                params,
+                body,
+            });
+        }
+    }
+    templates
+}
+
+fn signature_is_plain(signature: &syn::Signature) -> bool {
+    signature.generics.params.is_empty() && signature.generics.where_clause.is_none()
+}
+
+fn plain_param_names(signature: &syn::Signature) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for arg in &signature.inputs {
+        let FnArg::Typed(arg) = arg else {
+            return None;
+        };
+        let Pat::Ident(pattern) = peel_pat(&arg.pat) else {
+            return None;
+        };
+        if !pattern.attrs.is_empty()
+            || pattern.by_ref.is_some()
+            || pattern.mutability.is_some()
+            || pattern.subpat.is_some()
+        {
+            return None;
+        }
+        names.push(pattern.ident.to_string());
+    }
+    Some(names)
+}
+
+fn tail_struct_literal(block: &syn::Block) -> Option<syn::ExprStruct> {
+    let [statement] = block.stmts.as_slice() else {
+        return None;
+    };
+    let Stmt::Expr(expr, _) = statement else {
+        return None;
+    };
+    let mut expr = strip(expr);
+    if let RustExpr::Return(ret) = expr {
+        expr = strip(ret.expr.as_deref()?);
+    }
+    let RustExpr::Struct(literal) = expr else {
+        return None;
+    };
+    if literal.dot2_token.is_some() || literal.rest.is_some() || !literal.attrs.is_empty() {
+        return None;
+    }
+    Some(literal.clone())
+}
+
+fn path_is_type_or_self(path: &syn::Path, type_name: &str) -> bool {
+    let Some(ident) = path.get_ident() else {
+        return false;
+    };
+    ident == "Self" || same_name(&ident.to_string(), type_name)
+}
+
 /// The names visible in one module of a tests source, resolved against the target: `use` aliases, single-assertion helpers that can be inlined, and functions that involve the target in a shape that cannot (whose call sites are reported as skipped).
 #[derive(Default)]
 struct Scope {
@@ -9579,6 +10137,8 @@ struct TestReader<'a> {
     target: &'a Signature,
     cases: Vec<TestCase>,
     skipped: Vec<SkippedTest>,
+    /// Set when calls are `receiver.method(...)`. `None` keeps the free-function reader.
+    receivers: Option<ReceiverTables>,
 }
 
 /// Names bound by `let` and by `for` patterns in one test function.
@@ -9633,6 +10193,16 @@ impl<'a> TestReader<'a> {
             target,
             cases: Vec::new(),
             skipped: Vec::new(),
+            receivers: None,
+        }
+    }
+
+    fn for_method(target: &'a Signature, tables: ReceiverTables) -> Self {
+        Self {
+            target,
+            cases: Vec::new(),
+            skipped: Vec::new(),
+            receivers: Some(tables),
         }
     }
 
@@ -9652,7 +10222,12 @@ impl<'a> TestReader<'a> {
             if let Item::Fn(function) = item
                 && !is_test_like(function)
             {
-                register_helper(function, &mut scope, self.target.name());
+                register_helper(
+                    function,
+                    &mut scope,
+                    self.target.name(),
+                    self.receivers.is_some(),
+                );
             }
         }
         for item in items {
@@ -9784,6 +10359,9 @@ impl<'a> TestReader<'a> {
                 self.read_assertion(&expression.mac, scope, test, None, env);
             }
             RustExpr::Call(call) => self.read_helper_call(call, scope, test, env),
+            RustExpr::Assign(assign) if self.receivers.is_some() => {
+                Self::bind_assign(assign, env);
+            }
             RustExpr::ForLoop(for_loop) => self.read_for_loop(for_loop, scope, test, env),
             RustExpr::While(while_loop) => {
                 self.skip_unreadable_body(&while_loop.body, scope, env, test);
@@ -9887,8 +10465,14 @@ impl<'a> TestReader<'a> {
             self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
             return;
         };
-        let left_call = as_target_call(left, scope, self.target);
-        let right_call = as_target_call(right, scope, self.target);
+        let left_owned = self.method_as_call(left);
+        let right_owned = self.method_as_call(right);
+        let left_call = left_owned
+            .as_ref()
+            .or_else(|| as_target_call(left, scope, self.target));
+        let right_call = right_owned
+            .as_ref()
+            .or_else(|| as_target_call(right, scope, self.target));
         match (left_call, right_call) {
             (Some(call), None) => {
                 if self.mentions_expr(right, scope) {
@@ -9924,24 +10508,24 @@ impl<'a> TestReader<'a> {
             self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
             return;
         };
-        let (call, expected) = match strip(condition) {
+        let (expr, expected) = match strip(condition) {
             RustExpr::Unary(unary) if matches!(unary.op, UnOp::Not(_)) => {
-                if let Some(call) = as_target_call(&unary.expr, scope, self.target) {
-                    (call, false)
-                } else {
-                    self.skip_unreadable_assert(condition, scope, test);
-                    return;
-                }
+                (unary.expr.as_ref(), false)
             }
-            _ => {
-                if let Some(call) = as_target_call(condition, scope, self.target) {
-                    (call, true)
-                } else {
-                    self.skip_unreadable_assert(condition, scope, test);
-                    return;
-                }
-            }
+            _ => (condition, true),
         };
+        if let Some(call) = self.method_as_call(expr) {
+            self.record_bool_call(&call, expected, test);
+            return;
+        }
+        if let Some(call) = as_target_call(expr, scope, self.target) {
+            self.record_bool_call(call, expected, test);
+            return;
+        }
+        self.skip_unreadable_assert(condition, scope, test);
+    }
+
+    fn record_bool_call(&mut self, call: &ExprCall, expected: bool, test: &str) {
         if !self.target.return_ty().is_bool() {
             self.skip(SkippedReason::UnsupportedAssertion, Some(test.to_owned()));
             return;
@@ -9954,6 +10538,26 @@ impl<'a> TestReader<'a> {
             }),
             Err(reason) => self.skip(reason, Some(test.to_owned())),
         }
+    }
+
+    /// `receiver.name(...)` as a call whose first argument is the receiver.
+    ///
+    /// A constructor that returns a struct literal is inlined first.
+    /// Anything else is left in place so the ordinary reader can accept
+    /// an enum variant or reject an unreadable value.
+    fn method_as_call(&self, expr: &RustExpr) -> Option<ExprCall> {
+        let tables = self.receivers.as_ref()?;
+        let RustExpr::MethodCall(call) = strip(expr) else {
+            return None;
+        };
+        if !call.attrs.is_empty() || call.turbofish.is_some() {
+            return None;
+        }
+        if !same_name(&call.method.to_string(), self.target.name()) {
+            return None;
+        }
+        let receiver = inline_receiver(strip(&call.receiver), tables);
+        Some(call_with_receiver(&call.method, receiver, &call.args))
     }
 
     /// Records a plain `assert!` whose condition involves the target (or a helper involving it) in a shape other than a direct, possibly negated call.
@@ -10029,7 +10633,7 @@ impl<'a> TestReader<'a> {
             return;
         }
         if let Some(name) = plain_ident(&local.pat) {
-            Self::bind_name(name, &closed, env);
+            Self::bind_named(&name.to_string(), &closed, env);
             return;
         }
         if Self::bind_literal_tuple(&local.pat, &closed, env) {
@@ -10038,8 +10642,19 @@ impl<'a> TestReader<'a> {
         bind_pattern_to_expr(&local.pat, &closed, env);
     }
 
-    fn bind_name(name: &syn::Ident, closed: &RustExpr, env: &mut Env) {
-        let owned = name.to_string();
+    fn bind_assign(assign: &syn::ExprAssign, env: &mut Env) {
+        if !assign.attrs.is_empty() {
+            return;
+        }
+        let Some(name) = simple_ident(&assign.left) else {
+            return;
+        };
+        let closed = close_expr(&assign.right, env);
+        Self::bind_named(&name, &closed, env);
+    }
+
+    fn bind_named(name: &str, closed: &RustExpr, env: &mut Env) {
+        let owned = name.to_owned();
         // `vec![1, 2]` parses as a table of rows, and rows are not
         // spliced into a later call. A sequence value has to stay an
         // expression so `let xs = vec![1, 2]; f(xs)` is read as the
@@ -10179,23 +10794,24 @@ impl<'a> TestReader<'a> {
     }
 
     fn mentions_target(&self, block: &syn::Block, scope: &Scope) -> bool {
-        let mut visitor = TargetMention {
-            scope,
-            target: self.target.name(),
-            found: false,
-        };
+        let mut visitor = self.mention(scope);
         visitor.visit_block(block);
         visitor.found
     }
 
     fn mentions_expr(&self, expr: &RustExpr, scope: &Scope) -> bool {
-        let mut visitor = TargetMention {
+        let mut visitor = self.mention(scope);
+        visitor.visit_expr(expr);
+        visitor.found
+    }
+
+    fn mention<'b>(&'b self, scope: &'b Scope) -> TargetMention<'b> {
+        TargetMention {
             scope,
             target: self.target.name(),
             found: false,
-        };
-        visitor.visit_expr(expr);
-        visitor.found
+            method_calls: self.receivers.is_some(),
+        }
     }
 }
 
@@ -10388,6 +11004,7 @@ fn expr_mentions(expr: &RustExpr, scope: &Scope, target: &str) -> bool {
         scope,
         target,
         found: false,
+        method_calls: false,
     };
     visitor.visit_expr(expr);
     visitor.found
@@ -10522,7 +11139,7 @@ fn collect_aliases(tree: &syn::UseTree, aliases: &mut HashMap<String, String>) {
 }
 
 /// Registers a non-test function in the scope: as an inlinable helper when its body is a single assertion involving the target, or as tainted when its body involves the target in any other shape (calls to it from tests are then reported as skipped).
-fn register_helper(function: &ItemFn, scope: &mut Scope, target: &str) {
+fn register_helper(function: &ItemFn, scope: &mut Scope, target: &str, method_calls: bool) {
     let name = function.sig.ident.to_string();
     if let Some(helper) = single_assertion_helper(function, scope, target) {
         scope.helpers.insert(name, helper);
@@ -10532,6 +11149,7 @@ fn register_helper(function: &ItemFn, scope: &mut Scope, target: &str) {
         scope,
         target,
         found: false,
+        method_calls,
     };
     visitor.visit_block(&function.block);
     if visitor.found {
@@ -10657,11 +11275,16 @@ fn tokens_mention_target(tokens: &proc_macro2::TokenStream, scope: &Scope, targe
     })
 }
 
-/// Finds calls to the target (and macros whose tokens mention it)
+/// Finds calls to the target (and macros whose tokens mention it).
+///
+/// `method_calls` also treats `receiver.target(...)` as a mention.
+/// Free-function reading leaves it false, so a method of the same
+/// name is not a call of the free function.
 struct TargetMention<'a> {
     scope: &'a Scope,
     target: &'a str,
     found: bool,
+    method_calls: bool,
 }
 
 impl<'ast> Visit<'ast> for TargetMention<'_> {
@@ -10672,6 +11295,13 @@ impl<'ast> Visit<'ast> for TargetMention<'_> {
             self.found = true;
         }
         syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if self.method_calls && same_name(&node.method.to_string(), self.target) {
+            self.found = true;
+        }
+        syn::visit::visit_expr_method_call(self, node);
     }
 
     fn visit_macro(&mut self, node: &'ast Macro) {
@@ -10703,6 +11333,95 @@ impl VisitMut for Substitution<'_> {
 
 fn substitute(expr: &mut RustExpr, values: &HashMap<String, RustExpr>) {
     Substitution { values }.visit_expr_mut(expr);
+}
+
+fn bare_segment_name(segment: &syn::PathSegment) -> Option<String> {
+    if matches!(segment.arguments, PathArguments::None) {
+        Some(segment.ident.to_string())
+    } else {
+        None
+    }
+}
+
+/// `Type::name` or `name`, with no turbofish.
+fn constructor_name(func: &RustExpr, type_name: &str) -> Option<String> {
+    let RustExpr::Path(path) = func else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    let mut segments = path.path.segments.iter();
+    let first = bare_segment_name(segments.next()?)?;
+    match segments.next() {
+        None => Some(first),
+        Some(second) if segments.next().is_none() && same_name(&first, type_name) => {
+            bare_segment_name(second)
+        }
+        Some(_) => None,
+    }
+}
+
+/// Replaces `Type::ctor(...)` with the struct literal that `ctor` returns.
+///
+/// A call that is not such a constructor is returned unchanged.
+fn inline_receiver(expr: &RustExpr, tables: &ReceiverTables) -> RustExpr {
+    let expr = strip(expr);
+    let RustExpr::Call(call) = expr else {
+        return expr.clone();
+    };
+    if !call.attrs.is_empty() {
+        return expr.clone();
+    }
+    let Some(name) = constructor_name(&call.func, &tables.type_name) else {
+        return expr.clone();
+    };
+    let mut matched = None;
+    for template in &tables.constructors {
+        if !same_name(&template.name, &name) || template.params.len() != call.args.len() {
+            continue;
+        }
+        if matched.is_some() {
+            return expr.clone();
+        }
+        matched = Some(template);
+    }
+    let Some(template) = matched else {
+        return expr.clone();
+    };
+    let substitution: HashMap<String, RustExpr> = template
+        .params
+        .iter()
+        .cloned()
+        .zip(call.args.iter().cloned())
+        .collect();
+    let mut body = template.body.clone();
+    if !substitution.is_empty() {
+        substitute(&mut body, &substitution);
+    }
+    body
+}
+
+fn call_with_receiver(
+    name: &syn::Ident,
+    receiver: RustExpr,
+    args: &Punctuated<RustExpr, Token![,]>,
+) -> ExprCall {
+    let mut call_args = Punctuated::new();
+    call_args.push(receiver);
+    for arg in args {
+        call_args.push(arg.clone());
+    }
+    ExprCall {
+        attrs: Vec::new(),
+        func: Box::new(RustExpr::Path(syn::ExprPath {
+            attrs: Vec::new(),
+            qself: None,
+            path: syn::Path::from(name.clone()),
+        })),
+        paren_token: syn::token::Paren::default(),
+        args: call_args,
+    }
 }
 
 /// Reads one declared argument according to its shape, consuming the analysis types that shape owns.

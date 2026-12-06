@@ -199,14 +199,43 @@ function, then a readable state method, then the associated function.
 when that type is a struct or enum declared in the same file. A
 signature that mentions `Self` while the type is declared elsewhere
 is unsupported; a signature that does not mention `Self` is still
-diagnosed. Trait impls, generic impl blocks, and methods that take
-`self` are not read this way. When several types define the name,
-pass `--type` to choose. `--type` also selects an associated function
-when the name is not a state method of that type.
+diagnosed. Trait impls and generic impl blocks are not read this way.
+A method that takes `&self` is a separate target, described below.
+A method that takes `&mut self` or `self` by value is not. When
+several types define the name, pass `--type` to choose. `--type` also
+selects an associated function when the name is not a state method of
+that type.
 
 A test call counts when it is a path call whose last segment is the
 function name (`Type::name(...)` or `name(...)`). A method call
 (`value.name(...)`) does not.
+
+### Methods that take `&self`
+
+An `&self` method on a struct or enum that is not a state type is
+diagnosed on the same pipeline as a free function, in file mode and
+in project mode. `self` is the leading argument. A struct expands
+into its fields, so `self.x` is the field axis `self.x`. An enum is
+a variant axis, so `match self` is read like a match on any other
+argument. Discovery order is a free function, then a readable state
+method, then an associated function, then the `&self` method. When
+several types define the name, pass `--type` to choose.
+
+A test call counts when it is `receiver.name(...)` and the receiver
+is a struct literal, a call of an associated function whose body is
+that struct literal, or an enum variant. Several calls on one
+receiver are separate samples, because `&self` does not change it.
+Assigning a new value to the receiver variable starts a new sample.
+A receiver this reader cannot rebuild, such as another function's
+return, is reported as a skipped test. A condition that mentions the
+call but is not the call itself, such as `r.contains(0) && r.contains(1)`,
+is an unsupported assertion. `&mut self` and `self` taken by value
+stay outside this diagnosis, and the unavailable reason names that
+boundary. A struct with a `HashMap` or `BTreeMap` field stays on the
+state route. A comparison between two parameters, including a field
+of `self` and another argument, is still an extraction limit: the
+comparison vocabulary only relates an integer parameter to an integer
+literal.
 
 ### Class sufficiency (opt-in)
 
@@ -384,11 +413,14 @@ name every value.
 | Macro-generated tests, `while` loops, iterator adapters | Skipped | Reported as skipped with a reason, never as a failure |
 
 
-The frontend accepts a plain function, or an associated function
-with no receiver in a non-generic inherent impl, with zero to four
-named parameters. A function with no parameters is a one-point domain.
-`Self` in an associated function is read as the self type
-before the signature and the body are lowered. A struct parameter expands into one analysis axis per
+The frontend accepts a plain function, an associated function with no
+receiver in a non-generic inherent impl, or an `&self` method on a
+same-file struct or enum that is not a state type, with zero to four
+named parameters besides the receiver. `self` is lowered as an owned
+leading parameter of that type. A function with no parameters is a
+one-point domain. `Self` in an associated function or an `&self`
+method is read as the self type before the signature and the body are
+lowered. A struct parameter expands into one analysis axis per
 field path (`p.x`, and `p.inner.x` when a field is itself a struct);
 those axes may number more than four — the declared argument count
 is what the zero-to-four limit counts — and the signature line stays

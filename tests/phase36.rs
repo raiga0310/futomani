@@ -2,6 +2,8 @@
 //!
 //! `Self` is read as the impl's self type. Path calls (`Type::name(...)`,
 //! `name(...)`) count; method calls do not. `--type` chooses among types.
+//! An `&self` method is diagnosed on its own route: `Counter::get` is that
+//! route, not an unavailable associated function.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,16 +145,28 @@ fn type_flag_selects_beta() {
 }
 
 #[test]
-fn a_receiver_method_stays_unavailable() {
+fn a_shared_receiver_method_is_diagnosed() {
     let text = assert_success("self-only", "get", &[]);
-    assert!(text.contains("Signature: unavailable"), "{text}");
     assert!(
-        text.contains("expected exactly one definition of `get`"),
-        "a method with a receiver is not an associated function:\n{text}"
+        text.contains("Signature: fn get(self: Counter) -> i32"),
+        "{text}"
     );
     assert!(
-        !text.contains("Counter::get"),
-        "the state route should not claim the method:\n{text}"
+        text.contains("Decomposition: 1 cells (extraction complete)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Partition determination: Satisfied"),
+        "{text}"
+    );
+    assert!(text.contains("A1. Test Consistency: Satisfied"), "{text}");
+    assert!(
+        text.contains("C. Implementation–Test Conformance: Satisfied"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Violated") && !text.contains("Unknown"),
+        "passing the field through should satisfy every check:\n{text}"
     );
 }
 

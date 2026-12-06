@@ -16,9 +16,12 @@ use futomani::{
     contract::{ParsedTests, SkippedTest, TestCase},
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{
-        FrontendError, associated_types, parse_embedded_module_tests, parse_embedded_tests,
-        parse_instantiated, parse_instantiated_assoc, parse_tests,
-        parse_tests_and_embedded_modules, return_constants,
+        FrontendError, associated_types, method_types, parse_embedded_module_tests,
+        parse_embedded_module_tests_for_method, parse_embedded_tests,
+        parse_embedded_tests_for_method, parse_instantiated, parse_instantiated_assoc,
+        parse_instantiated_method, parse_tests, parse_tests_and_embedded_modules,
+        parse_tests_and_embedded_modules_for_method, parse_tests_for_method, receiver_out_of_scope,
+        return_constants,
     },
     ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
@@ -47,11 +50,12 @@ struct AnalyzeArgs {
     tests: Option<PathBuf>,
     #[arg(long)]
     function: String,
-    /// Choose the type for a state method or an associated function.
+    /// Choose the type for a state method, an associated function, or an `&self` method.
     ///
     /// A readable state method of this type takes priority. When the
     /// name is not a state method, an associated function of this type
-    /// is diagnosed instead.
+    /// is diagnosed. When that is absent too, an `&self` method of this
+    /// type is diagnosed.
     #[arg(long = "type")]
     type_name: Option<String>,
     #[arg(long, default_value_t = 7)]
@@ -218,8 +222,8 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     };
     let implementation_source = read(implementation_path)?;
     let tests_source = read(tests_path)?;
-    // `--type` tries a state method first and falls back to an
-    // associated function when the named type is not a state type.
+    // `--type` tries a state method, then an associated function, then
+    // an `&self` method, when the named type is not a state type.
     if let Some(type_name) = &args.type_name {
         return route_typed_file(
             args,
@@ -231,7 +235,7 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         );
     }
     // Without `--type`: a free function, then one readable state
-    // method, then one associated function.
+    // method, then one associated function, then one `&self` method.
     if futomani::state::has_free_function(&implementation_source, &args.function) {
         return diagnose_files(
             args,
@@ -251,32 +255,57 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         return run_state(args, None, &implementation_source, &tests_source);
     }
     match associated_types(&implementation_source, &args.function).as_slice() {
-        [] => diagnose_files(
-            args,
-            &file_set(
-                implementation_path,
-                tests_path,
-                &implementation_source,
-                &tests_source,
-                DiagnosisEntry::FreeFunction,
-            ),
-            true,
-        ),
-        [only] => diagnose_files(
-            args,
-            &file_set(
-                implementation_path,
-                tests_path,
-                &implementation_source,
-                &tests_source,
-                DiagnosisEntry::Associated {
-                    type_name: Some(only.clone()),
-                },
-            ),
-            true,
-        ),
-        several => Err(ambiguous_associated(&args.function, several).into()),
+        [] => {}
+        [only] => {
+            return diagnose_files(
+                args,
+                &file_set(
+                    implementation_path,
+                    tests_path,
+                    &implementation_source,
+                    &tests_source,
+                    DiagnosisEntry::Associated {
+                        type_name: Some(only.clone()),
+                    },
+                ),
+                true,
+            );
+        }
+        several => return Err(ambiguous_associated(&args.function, several).into()),
     }
+    match method_types(&implementation_source, &args.function).as_slice() {
+        [] => {}
+        [only] => {
+            return diagnose_files(
+                args,
+                &file_set(
+                    implementation_path,
+                    tests_path,
+                    &implementation_source,
+                    &tests_source,
+                    DiagnosisEntry::Method {
+                        type_name: only.clone(),
+                    },
+                ),
+                true,
+            );
+        }
+        several => return Err(ambiguous_method(&args.function, several).into()),
+    }
+    if let Some(reason) = receiver_out_of_scope(&implementation_source, &args.function, None) {
+        return report_boundary(args, &reason);
+    }
+    diagnose_files(
+        args,
+        &file_set(
+            implementation_path,
+            tests_path,
+            &implementation_source,
+            &tests_source,
+            DiagnosisEntry::FreeFunction,
+        ),
+        true,
+    )
 }
 
 /// Which pipeline reads the implementation text.
@@ -285,6 +314,8 @@ enum DiagnosisEntry {
     FreeFunction,
     /// An associated function. `type_name` chooses the impl when the caller already resolved it.
     Associated { type_name: Option<String> },
+    /// An `&self` method. `type_name` is the self type the discovery already chose.
+    Method { type_name: String },
 }
 
 /// The sources one diagnosis runs over: a single implementation text
@@ -306,13 +337,32 @@ struct SourceSet {
 /// Reads the test cases from every source in the set: plain test
 /// files first, then tests embedded in implementation sources.
 fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, FrontendError> {
+    let method = match &set.entry {
+        DiagnosisEntry::Method { type_name } => Some(type_name.as_str()),
+        DiagnosisEntry::FreeFunction | DiagnosisEntry::Associated { .. } => None,
+    };
     let mut total: Option<ParsedTests> = None;
     let mut embedded_total = ParsedTests {
         cases: Vec::new(),
         skipped: Vec::new(),
     };
     for text in &set.test_texts {
-        let (parsed, embedded) = if set.combined_module_tests {
+        let (parsed, embedded) = if let Some(type_name) = method {
+            if set.combined_module_tests {
+                let (parsed, embedded) = parse_tests_and_embedded_modules_for_method(
+                    text,
+                    signature,
+                    &set.implementation,
+                    type_name,
+                )?;
+                (parsed, Some(embedded))
+            } else {
+                (
+                    parse_tests_for_method(text, signature, &set.implementation, type_name)?,
+                    None,
+                )
+            }
+        } else if set.combined_module_tests {
             let (parsed, embedded) = parse_tests_and_embedded_modules(text, signature)?;
             (parsed, Some(embedded))
         } else {
@@ -339,7 +389,18 @@ fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, 
     total.cases.extend(embedded_total.cases);
     total.skipped.extend(embedded_total.skipped);
     for text in &set.embedded_sources {
-        let embedded = if set.embedded_module_only {
+        let embedded = if let Some(type_name) = method {
+            if set.embedded_module_only {
+                parse_embedded_module_tests_for_method(
+                    text,
+                    signature,
+                    &set.implementation,
+                    type_name,
+                )
+            } else {
+                parse_embedded_tests_for_method(text, signature, &set.implementation, type_name)
+            }
+        } else if set.embedded_module_only {
             parse_embedded_module_tests(text, signature)
         } else {
             parse_embedded_tests(text, signature)
@@ -368,6 +429,12 @@ fn diagnose_files(
             &tests_joined,
             &args.function,
             type_name.as_deref(),
+        ),
+        DiagnosisEntry::Method { type_name } => parse_instantiated_method(
+            &set.implementation,
+            &tests_joined,
+            &args.function,
+            Some(type_name),
         ),
     };
     let mut out = io::stdout().lock();
@@ -537,9 +604,10 @@ fn report_state_unavailable(
     Ok(())
 }
 
-/// File mode with `--type`: a readable state method of that type, or
-/// the associated function of that type when the type is not a state
-/// type. Anything else keeps the state route's unavailable report.
+/// File mode with `--type`: a readable state method of that type, then
+/// an associated function, then an `&self` method. Anything else keeps
+/// the state route's unavailable report, unless the name is only an
+/// `&mut self` or by-value method, which names that boundary.
 fn route_typed_file(
     args: &AnalyzeArgs,
     type_name: &str,
@@ -575,7 +643,48 @@ fn route_typed_file(
             true,
         );
     }
+    if method_types(implementation_source, &args.function)
+        .iter()
+        .any(|name| name == type_name)
+    {
+        return diagnose_files(
+            args,
+            &file_set(
+                implementation_path,
+                tests_path,
+                implementation_source,
+                tests_source,
+                DiagnosisEntry::Method {
+                    type_name: type_name.to_owned(),
+                },
+            ),
+            true,
+        );
+    }
+    if let Some(reason) =
+        receiver_out_of_scope(implementation_source, &args.function, Some(type_name))
+    {
+        return report_boundary(args, &reason);
+    }
     run_state(args, Some(type_name), implementation_source, tests_source)
+}
+
+/// Prints an unavailable report whose reason is the receiver boundary.
+fn report_boundary(args: &AnalyzeArgs, reason: &str) -> Result<(), Box<dyn Error>> {
+    let report = UnsupportedReport::new(
+        &args.function,
+        None,
+        args.max_nodes,
+        args.max_candidates,
+        reason.to_owned(),
+    );
+    let mut out = io::stdout().lock();
+    let style = args.color.text_style(&out);
+    match args.format {
+        Format::Text => report.write_styled_text(&mut out, style)?,
+        Format::Json => report::write_json(&mut out, &report)?,
+    }
+    Ok(())
 }
 
 fn file_set(
@@ -665,7 +774,7 @@ fn route_state_project(
 }
 
 /// Project mode with `--type`: a readable state method of that type,
-/// or the associated function when the type is not a state type.
+/// then an associated function, then an `&self` method.
 fn route_typed_project(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
@@ -702,6 +811,10 @@ fn route_typed_project(
         [] => {
             if let Some(result) = project_associated_result(args, project, Some(type_name)) {
                 result
+            } else if let Some(result) = project_method_result(args, project, Some(type_name)) {
+                result
+            } else if let Some(reason) = project_receiver_boundary(args, project, Some(type_name)) {
+                report_boundary(args, &reason)
             } else {
                 note_state_flags(args);
                 let reason = struct_error.unwrap_or_else(|| {
@@ -792,6 +905,12 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
             if let Some(result) = project_associated_result(args, &project, None) {
                 return result;
             }
+            if let Some(result) = project_method_result(args, &project, None) {
+                return result;
+            }
+            if let Some(reason) = project_receiver_boundary(args, &project, None) {
+                return report_boundary(args, &reason);
+            }
             let report = UnsupportedReport::new(
                 &args.function,
                 None,
@@ -826,6 +945,13 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
 fn ambiguous_associated(function: &str, types: &[String]) -> String {
     format!(
         "associated function `{function}` is defined on several types ({}); pass --type to choose",
+        types.join(", ")
+    )
+}
+
+fn ambiguous_method(function: &str, types: &[String]) -> String {
+    format!(
+        "method `{function}` is defined on several types ({}); pass --type to choose",
         types.join(", ")
     )
 }
@@ -924,4 +1050,124 @@ fn associated_site_ambiguity(function: &str, sites: &[AssocSite<'_>]) -> String 
         "associated function `{function}` of type `{type_name}` is defined in several files ({}); use file mode to pick one",
         files.join(", ")
     )
+}
+
+struct MethodSite<'a> {
+    file: &'a futomani::project::ProjectFile,
+    type_name: String,
+}
+
+fn project_methods<'a>(
+    args: &AnalyzeArgs,
+    project: &'a futomani::project::Project,
+    type_filter: Option<&str>,
+) -> Vec<MethodSite<'a>> {
+    let mut sites = Vec::new();
+    for file in &project.files {
+        if !file.source.contains(&args.function) {
+            continue;
+        }
+        for type_name in method_types(&file.source, &args.function) {
+            if type_filter.is_some_and(|wanted| wanted != type_name) {
+                continue;
+            }
+            sites.push(MethodSite { file, type_name });
+        }
+    }
+    sites
+}
+
+/// One `&self` method diagnosis, or an ambiguity error.
+/// `None` when no file defines a matching method.
+fn project_method_result(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    type_filter: Option<&str>,
+) -> Option<Result<(), Box<dyn Error>>> {
+    let sites = project_methods(args, project, type_filter);
+    if sites.is_empty() {
+        return None;
+    }
+    Some(diagnose_method_sites(args, project, &sites))
+}
+
+fn diagnose_method_sites(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    sites: &[MethodSite<'_>],
+) -> Result<(), Box<dyn Error>> {
+    let [site] = sites else {
+        return Err(method_site_ambiguity(&args.function, sites).into());
+    };
+    let mentioning: Vec<String> = project
+        .files
+        .iter()
+        .filter(|file| file.source.contains(&args.function))
+        .map(|file| file.source.clone())
+        .collect();
+    diagnose_files(
+        args,
+        &SourceSet {
+            entry: DiagnosisEntry::Method {
+                type_name: site.type_name.clone(),
+            },
+            embedded_module_only: true,
+            combined_module_tests: true,
+            implementation_path: None,
+            implementation_label: site.file.path.display().to_string(),
+            tests_label: "the project".to_string(),
+            implementation: futomani::project::function_view(&site.file.source),
+            test_texts: mentioning,
+            embedded_sources: Vec::new(),
+        },
+        false,
+    )
+}
+
+fn method_site_ambiguity(function: &str, sites: &[MethodSite<'_>]) -> String {
+    let mut types = Vec::new();
+    for site in sites {
+        if !types.iter().any(|seen: &String| seen == &site.type_name) {
+            types.push(site.type_name.clone());
+        }
+    }
+    if types.len() > 1 {
+        return ambiguous_method(function, &types);
+    }
+    let type_name = types.first().map_or(function, String::as_str);
+    let mut files = Vec::new();
+    for site in sites {
+        let path = site.file.path.display().to_string();
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    format!(
+        "method `{function}` of type `{type_name}` is defined in several files ({}); use file mode to pick one",
+        files.join(", ")
+    )
+}
+
+fn project_receiver_boundary(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    type_filter: Option<&str>,
+) -> Option<String> {
+    let mut reasons = Vec::new();
+    for file in &project.files {
+        if !file.source.contains(&args.function) {
+            continue;
+        }
+        let Some(reason) = receiver_out_of_scope(&file.source, &args.function, type_filter) else {
+            continue;
+        };
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join(" "))
+    }
 }

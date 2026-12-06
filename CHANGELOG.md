@@ -4,6 +4,32 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.43.0 — 2026-12-06
+
+- Method diagnosis accepts string keys and string values on the one
+  `HashMap` or `BTreeMap`. Keys are integers, `String`, or `&str`.
+  Values are integers or `String`. Present-same and present-different
+  compare the stored value with the value argument. The key domain is
+  the literals the traces pass.
+- A state struct may also carry scalar fields (integer, `bool`,
+  `char`, or string). A field the body does not read is not a cell.
+  A field the body reads is a feature: the cells are the cuts that
+  field's predicates draw, factored per field, so a scalar guard that
+  does not consult the map does not multiply the key cells on that
+  side. `capacity == 0` on an unsigned field is one cell; the key
+  axis lives only on `capacity > 0`.
+- Constructors may take arguments. `Db::with_capacity(2)` supplies
+  the initial scalar values when the trace passes concrete arguments.
+  Direct assignment of a scalar is simulated when the right-hand side
+  is a literal, a parameter, the field's current value, or integer
+  arithmetic over those, including `+=` and `-=`. Assigning a map
+  observation (`self.capacity = self.map.len()`) is rejected. Loops,
+  the entry API, and two or more map fields stay out of scope.
+- A trace may call `len` or `is_empty` when the implementation does
+  not declare them; those calls observe the map. A declared method is
+  simulated instead. A scalar predicate nested inside a map condition
+  is not its own axis yet.
+
 ## 0.42.0 — 2026-12-06
 
 - An enum declared in the same file may have one to 64 variants. A unit

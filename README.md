@@ -157,11 +157,17 @@ proceed on the in-domain tests.
 ### Method diagnosis for a stateful store (opt-in)
 
 The target can also be a method of a stateful type instead of a free
-function: a struct with a single `HashMap` or `BTreeMap` field
-(integer keys and values) and methods over it — an in-memory store.
-When no free function has the target name, the type is discovered from
-the implementation file; `--type` is needed only when several state
-types in the file have a readable method of that name.
+function: a struct with one `HashMap` or `BTreeMap` field and methods
+over it — an in-memory store. Keys are integers, `String`, or `&str`.
+Values are integers or `String`. Scalar fields (an integer, `bool`,
+`char`, or string) may sit beside the map. A field the body does not
+read is ignored. A field the body reads becomes a feature: the cells
+are the cuts that field's predicates draw, and a scalar guard that
+does not consult the map does not multiply the key cells on that side.
+Two or more map fields stay outside the vocabulary. When no free
+function has the target name, the type is discovered from the
+implementation file; `--type` is needed only when several state types
+in the file have a readable method of that name.
 
 ```sh
 cargo run -- analyze \

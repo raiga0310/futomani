@@ -1,6 +1,6 @@
 [package]
 name = "futomani"
-version = "0.42.0"
+version = "0.43.0"
 edition = "2024"
 description = "Diagnoses tests against a Rust function by the cell decomposition its implementation already draws"
 license = "MIT"

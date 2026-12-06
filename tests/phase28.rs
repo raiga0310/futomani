@@ -116,20 +116,15 @@ fn wrong_assertions_violate_conformance() {
 }
 
 #[test]
-fn out_of_scope_types_are_rejected_with_a_reason() {
-    for (name, needle) in [
-        ("kv-twofields", "exactly one field"),
-        ("kv-stringkey", "integer types"),
-    ] {
+fn string_keys_and_unread_scalars_are_accepted() {
+    // Phase 40 reverses the earlier pin on purpose. A String key is a map
+    // key, and a scalar field the body does not read does not reject the
+    // type or split cells.
+    for name in ["kv-stringkey", "kv-twofields"] {
         let dir = case(name);
         let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
-        let error = parse_state_implementation(&implementation, Some("Db"), "insert")
-            .err()
-            .unwrap_or_else(|| panic!("{name}: signature unexpectedly accepted"));
-        assert!(
-            error.to_string().contains(needle),
-            "{name}: {error} should mention {needle}"
-        );
+        parse_state_implementation(&implementation, Some("Db"), "insert")
+            .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
     }
 }
 

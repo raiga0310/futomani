@@ -8088,7 +8088,7 @@ fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value>
 }
 
 /// Reads a string literal, including raw strings.
-fn string_literal(expr: &RustExpr) -> Option<String> {
+pub(crate) fn string_literal(expr: &RustExpr) -> Option<String> {
     match expr {
         RustExpr::Lit(lit) if lit.attrs.is_empty() => match &lit.lit {
             Lit::Str(value) => Some(value.value()),
@@ -10708,7 +10708,7 @@ fn slice_element_type(
     }
 }
 
-fn char_literal(expr: &RustExpr) -> Option<char> {
+pub(crate) fn char_literal(expr: &RustExpr) -> Option<char> {
     let RustExpr::Lit(literal) = strip_expr(expr) else {
         return None;
     };
@@ -10721,7 +10721,7 @@ fn char_literal(expr: &RustExpr) -> Option<char> {
     Some(value.value())
 }
 
-fn owned_string_literal(expr: &RustExpr) -> Option<Value> {
+pub(crate) fn owned_string_literal(expr: &RustExpr) -> Option<Value> {
     match strip_expr(expr) {
         RustExpr::Call(call)
             if call.attrs.is_empty()

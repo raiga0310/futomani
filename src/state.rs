@@ -1,8 +1,10 @@
-//! Diagnosis of unit tests for a stateful type holding one map.
+//! Diagnosis of unit tests for a stateful type.
 //!
-//! The target is an in-memory store: a struct with one `HashMap` or
-//! `BTreeMap` field, optional scalar fields beside it, and methods
-//! over that state. Map keys and values are integers or strings.
+//! The target is a struct with at most one `HashMap` or `BTreeMap`
+//! field, at least one field in all, and methods over that state.
+//! Scalar fields (an integer, `bool`, `char`, or string) may stand
+//! alone or sit beside the map. A struct with no fields is not a
+//! state type. Map keys and values are integers or strings.
 //! A test is a straight-line trace from a constructor; every call to
 //! the target method is a sample carrying the concrete pre-state the
 //! setup built, the arguments, and the asserted return and
@@ -98,6 +100,8 @@ pub enum ScalarExpr {
     Calc(ArithOp, Box<ScalarExpr>, Box<ScalarExpr>),
     /// Negation of an integer scalar expression.
     Neg(Box<ScalarExpr>),
+    /// Boolean negation of a scalar expression.
+    Not(Box<ScalarExpr>),
 }
 
 /// The return shape of a state method.
@@ -150,16 +154,19 @@ pub struct StateMethod {
     pub body: StateBody,
 }
 
-/// The target type: one map field, optional scalar fields, and its methods.
+/// The target type: at most one map field, its scalar fields, and its methods.
 #[derive(Debug, Clone)]
 pub struct StateImpl {
     /// The type name.
     pub type_name: String,
     /// The map field name.
+    ///
+    /// Empty when the type has no map. A scalar-only struct is still a
+    /// state type when it has at least one scalar field.
     pub field: String,
-    /// Key type. An integer or a string.
+    /// Key type. An integer or a string, or [`Ty::Unit`] when there is no map.
     pub key_ty: Ty,
-    /// Stored value type. An integer or a string.
+    /// Stored value type. An integer or a string, or [`Ty::Unit`] when there is no map.
     pub value_ty: Ty,
     /// Scalar fields beside the map, in source order.
     ///
@@ -194,6 +201,10 @@ impl StateImpl {
             .iter()
             .find(|field| field.name == name)
             .map(|field| &field.ty)
+    }
+
+    fn has_map(&self) -> bool {
+        !self.field.is_empty()
     }
 }
 
@@ -262,12 +273,16 @@ pub enum FieldOp {
     Ge,
 }
 
-/// One literal cut on a scalar field.
+/// One cut on a scalar field: against a literal, or against a parameter.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FieldAtom {
     field: String,
     op: FieldOp,
     literal: Value,
+    /// Parameter name when the cut compares the field with an argument.
+    ///
+    /// `literal` is unused in that case.
+    param: Option<String>,
 }
 
 /// A condition over the pre-state and the method's parameters.
@@ -287,6 +302,17 @@ pub enum StateCond {
         op: FieldOp,
         /// The literal.
         literal: Value,
+    },
+    /// A scalar field compared with a parameter of the same kind.
+    FieldParam {
+        /// The field name.
+        name: String,
+        /// The comparison.
+        op: FieldOp,
+        /// Index of the parameter.
+        param: usize,
+        /// The parameter's name, kept for the cell label.
+        param_name: String,
     },
     /// A Boolean parameter.
     Param(usize),
@@ -315,6 +341,8 @@ pub enum StateResult {
     SomeArith(Arith),
     /// An observation's value.
     Observation(MapObs),
+    /// The current value of a scalar field.
+    Field(String),
 }
 
 /// A lowered method body.
@@ -451,6 +479,10 @@ fn eval_scalar(expr: &ScalarExpr, store: &Store, args: &[Value]) -> Result<Value
                 .map(Value::Int)
                 .ok_or_else(|| format!("arithmetic overflow evaluating the negation of {value}"))
         }
+        ScalarExpr::Not(inner) => match eval_scalar(inner, store, args)? {
+            Value::Bool(value) => Ok(Value::Bool(!value)),
+            other => Err(format!("expected a bool, not {}", other.render())),
+        },
         ScalarExpr::Calc(op, left, right) => {
             let left = expect_int(eval_scalar(left, store, args)?)?;
             let right = expect_int(eval_scalar(right, store, args)?)?;
@@ -511,6 +543,11 @@ fn eval_result(
             eval_arith(arith, args).map(|value| state.optional(Some(Value::Int(value))))
         }
         StateResult::Observation(obs) => eval_obs(obs, state, args),
+        StateResult::Field(name) => state
+            .scalars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("scalar field `{name}` has no value")),
     }
 }
 
@@ -544,6 +581,17 @@ fn eval_cond(cond: &StateCond, state: &Store, args: &[Value]) -> bool {
             .scalars
             .get(name)
             .is_some_and(|actual| field_holds(*op, actual, literal)),
+        StateCond::FieldParam {
+            name, op, param, ..
+        } => {
+            let Some(actual) = state.scalars.get(name) else {
+                return false;
+            };
+            let Some(argument) = args.get(*param) else {
+                return false;
+            };
+            field_holds(*op, actual, argument)
+        }
         StateCond::Param(index) => {
             matches!(args.get(*index), Some(Value::Bool(true)))
         }
@@ -629,17 +677,11 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
                 "generic state type `{type_name}` is unsupported"
             )));
         }
-        let syn::Fields::Named(named) = &strukt.fields else {
-            return Err(unsupported(format!(
-                "state type `{type_name}` must have named fields"
-            )));
-        };
+        let named = named_state_fields(&strukt.fields, type_name)?;
         found = Some(split_state_fields(&named.named, type_name)?);
     }
     let Some((field, key_ty, value_ty, scalars)) = found else {
-        return Err(unsupported(format!(
-            "no struct `{type_name}` with one HashMap or BTreeMap field"
-        )));
+        return Err(unsupported(format!("no struct `{type_name}`")));
     };
     let mut methods = Vec::new();
     let mut constructors = Vec::new();
@@ -667,9 +709,12 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
         }
     }
     if constructors.is_empty() {
-        return Err(unsupported(format!(
-            "state type `{type_name}` has no constructor building an empty map"
-        )));
+        let reason = if field.is_empty() {
+            format!("state type `{type_name}` has no constructor")
+        } else {
+            format!("state type `{type_name}` has no constructor building an empty map")
+        };
+        return Err(unsupported(reason));
     }
     Ok(StateImpl {
         type_name: type_name.to_owned(),
@@ -745,7 +790,7 @@ pub fn parse_state_implementation(
             }
             if parsed.is_empty() {
                 return Err(unsupported(
-                    "no struct with one HashMap or BTreeMap field and an empty-map constructor",
+                    "no struct with at most one HashMap or BTreeMap field, at least one field, and a constructor",
                 ));
             }
             let names = parsed
@@ -837,7 +882,35 @@ fn is_self_type(ty: &Type, type_name: &str) -> bool {
         .is_some_and(|segment| segment.ident == type_name || segment.ident == "Self")
 }
 
-/// Splits the struct into the one map field and the scalar fields beside it.
+/// Named fields of a state struct.
+///
+/// A unit struct, an empty struct, and an empty tuple struct are not
+/// state types. A tuple struct that does have fields stays out for the
+/// older reason: state fields are named.
+fn named_state_fields<'a>(
+    fields: &'a syn::Fields,
+    type_name: &str,
+) -> Result<&'a syn::FieldsNamed, FrontendError> {
+    match fields {
+        syn::Fields::Named(named) if !named.named.is_empty() => Ok(named),
+        syn::Fields::Unit | syn::Fields::Named(_) => Err(unsupported(no_fields_reason(type_name))),
+        syn::Fields::Unnamed(unnamed) if unnamed.unnamed.is_empty() => {
+            Err(unsupported(no_fields_reason(type_name)))
+        }
+        syn::Fields::Unnamed(_) => Err(unsupported(format!(
+            "state type `{type_name}` must have named fields"
+        ))),
+    }
+}
+
+fn no_fields_reason(type_name: &str) -> String {
+    format!("a type with no fields is not a state type; `{type_name}` has no fields")
+}
+
+/// Splits the struct into its map field, if it has one, and its scalar fields.
+///
+/// Zero maps is a state type when at least one scalar field remains.
+/// Two maps stay outside the vocabulary.
 fn split_state_fields(
     fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
     type_name: &str,
@@ -870,9 +943,10 @@ fn split_state_fields(
         )));
     }
     let Some((field_name, field_ty)) = maps.into_iter().next() else {
-        return Err(unsupported(format!(
-            "state type `{type_name}` needs one HashMap or BTreeMap field"
-        )));
+        if scalars.is_empty() {
+            return Err(unsupported(no_fields_reason(type_name)));
+        }
+        return Ok((String::new(), Ty::Unit, Ty::Unit, scalars));
     };
     let (key_ty, value_ty) = map_field_types(field_ty, type_name)?;
     Ok((field_name, key_ty, value_ty, scalars))
@@ -986,6 +1060,7 @@ fn parse_constructor(
             .collect(),
         returns: StateReturn::Unit,
     };
+    let requires_map = !map_field.is_empty();
     let mut saw_map = false;
     let mut inits = Vec::new();
     for assignment in &literal.fields {
@@ -993,7 +1068,7 @@ fn parse_constructor(
             return Err(unsupported("a state constructor initializes named fields"));
         };
         let name = member.to_string();
-        if name == map_field {
+        if requires_map && name == map_field {
             if !is_empty_map_init(&assignment.expr) {
                 return Err(unsupported(format!(
                     "constructor `{}` of `{type_name}` must build an empty map with `new` or `default`",
@@ -1011,7 +1086,7 @@ fn parse_constructor(
         }
         inits.push((name, scalar_expr(&assignment.expr, &ctx)?));
     }
-    if !saw_map {
+    if requires_map && !saw_map {
         return Err(unsupported(format!(
             "constructor `{}` of `{type_name}` must initialize the map field `{map_field}`",
             method.sig.ident
@@ -1357,10 +1432,15 @@ fn parse_state_result(expr: &RustExpr, ctx: &MethodCtx) -> Result<StateResult, F
                 "expected a literal, parameter, or map operation return in a state method body",
             ))
         }
-        _ => match state_arith(expr, ctx) {
-            Ok(arith) => Ok(StateResult::Arith(arith)),
-            Err(error) => Err(error),
-        },
+        _ => {
+            if let Some(name) = self_scalar(expr, ctx) {
+                return Ok(StateResult::Field(name));
+            }
+            match state_arith(expr, ctx) {
+                Ok(arith) => Ok(StateResult::Arith(arith)),
+                Err(error) => Err(error),
+            }
+        }
     }
 }
 
@@ -1515,10 +1595,13 @@ fn scalar_expr(expr: &RustExpr, ctx: &MethodCtx) -> Result<ScalarExpr, FrontendE
             return Ok(ScalarExpr::StrParam(index));
         }
     }
-    if let RustExpr::Unary(unary) = stripped
-        && matches!(unary.op, syn::UnOp::Neg(_))
-    {
-        return Ok(ScalarExpr::Neg(Box::new(scalar_expr(&unary.expr, ctx)?)));
+    if let RustExpr::Unary(unary) = stripped {
+        if matches!(unary.op, syn::UnOp::Not(_)) {
+            return Ok(ScalarExpr::Not(Box::new(scalar_expr(&unary.expr, ctx)?)));
+        }
+        if matches!(unary.op, syn::UnOp::Neg(_)) {
+            return Ok(ScalarExpr::Neg(Box::new(scalar_expr(&unary.expr, ctx)?)));
+        }
     }
     if let RustExpr::Binary(binary) = stripped
         && let Some(op) = arith_op(binary.op)
@@ -1750,14 +1833,44 @@ fn field_equality(
         let Some(name) = self_scalar(field_side, ctx) else {
             continue;
         };
-        let literal = field_literal(value_side, ctx.scalar_ty(&name))?;
-        return Ok(Some(StateCond::Field {
-            name,
-            op: if negate { FieldOp::Ne } else { FieldOp::Eq },
-            literal,
-        }));
+        let op = if negate { FieldOp::Ne } else { FieldOp::Eq };
+        let ty = ctx.scalar_ty(&name);
+        return match field_literal(value_side, ty) {
+            Ok(literal) => Ok(Some(StateCond::Field { name, op, literal })),
+            Err(error) => match field_param(value_side, ty, ctx) {
+                Some((index, param_name)) => Ok(Some(StateCond::FieldParam {
+                    name,
+                    op,
+                    param: index,
+                    param_name,
+                })),
+                None => Err(error),
+            },
+        };
     }
     Ok(None)
+}
+
+/// A parameter of the same kind as the field, named by a plain path.
+fn field_param(expr: &RustExpr, ty: Option<&Ty>, ctx: &MethodCtx) -> Option<(usize, String)> {
+    let ty = ty?;
+    let RustExpr::Path(path) = strip_refs(expr) else {
+        return None;
+    };
+    if path.path.segments.len() != 1 {
+        return None;
+    }
+    let param_name = path.path.segments.last()?.ident.to_string();
+    let index = ctx.param_index(&param_name)?;
+    let param_ty = &ctx.params.get(index)?.1;
+    let compatible = matches!(
+        (ty, param_ty),
+        (Ty::Int { .. }, Ty::Int { .. })
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::Char, Ty::Char)
+            | (Ty::Str | Ty::String, Ty::Str | Ty::String)
+    );
+    compatible.then_some((index, param_name))
 }
 
 fn field_order(
@@ -2070,6 +2183,12 @@ fn read_trace(
     for stmt in stmts {
         match stmt {
             Stmt::Expr(expr, _) => {
+                if is_loop(expr) {
+                    return Err(
+                        "a loop is not read as a trace; the setup has to be a straight line of calls"
+                            .to_string(),
+                    );
+                }
                 if let Some((name, args)) = receiver_call(expr, &receiver) {
                     apply_call(
                         &test,
@@ -2138,6 +2257,13 @@ fn read_trace(
         }
     }
     Ok((samples, failures))
+}
+
+fn is_loop(expr: &RustExpr) -> bool {
+    matches!(
+        strip_refs(expr),
+        RustExpr::ForLoop(_) | RustExpr::While(_) | RustExpr::Loop(_)
+    )
 }
 
 fn constructor_binding(stmt: &Stmt, imp: &StateImpl) -> Option<(String, Store)> {
@@ -2664,7 +2790,7 @@ fn expr_param(expr: &ScalarExpr) -> Option<usize> {
         ScalarExpr::Int(arith) => arith_param(arith),
         ScalarExpr::StrParam(index) => Some(*index),
         ScalarExpr::Calc(_, left, right) => expr_param(left).or_else(|| expr_param(right)),
-        ScalarExpr::Neg(inner) => expr_param(inner),
+        ScalarExpr::Neg(inner) | ScalarExpr::Not(inner) => expr_param(inner),
         ScalarExpr::StrLit(_)
         | ScalarExpr::Bool(_)
         | ScalarExpr::Char(_)
@@ -2697,6 +2823,7 @@ fn key_param(body: &StateBody) -> Option<usize> {
                 from_cond(left).or_else(|| from_cond(right))
             }
             StateCond::Field { .. }
+            | StateCond::FieldParam { .. }
             | StateCond::LenCmp(..)
             | StateCond::Param(_)
             | StateCond::Lit(_) => None,
@@ -2870,10 +2997,10 @@ fn walk_features(
                     walk_features(imp, else_body, sample, next, forced_key)
                 }
             } else {
-                region_feature(body, sample, prefix, forced_key)
+                region_feature(imp, body, sample, prefix, forced_key)
             }
         }
-        StateBody::Block { .. } => region_feature(body, sample, prefix, forced_key),
+        StateBody::Block { .. } => region_feature(imp, body, sample, prefix, forced_key),
     }
 }
 
@@ -2902,10 +3029,10 @@ fn cells_under(
                 cells.extend(cells_under(imp, else_body, else_prefix, forced_key));
                 cells
             } else {
-                region_cells(body, &prefix, forced_key)
+                region_cells(imp, body, &prefix, forced_key)
             }
         }
-        StateBody::Block { .. } => region_cells(body, &prefix, forced_key),
+        StateBody::Block { .. } => region_cells(imp, body, &prefix, forced_key),
     }
 }
 
@@ -2917,15 +3044,22 @@ fn ops_key(ops: &[MapOp]) -> Option<usize> {
 }
 
 fn region_feature(
+    imp: &StateImpl,
     body: &StateBody,
     sample: &Sample,
-    prefix: Vec<FieldAtom>,
+    mut prefix: Vec<FieldAtom>,
     forced_key: Option<usize>,
 ) -> Features {
     let shape = region_shape(body, forced_key);
     let presence = shape
         .key
         .map(|index| presence_of(sample, index, shape.value, shape.split));
+    for name in distinguished_bools(imp, body, &prefix) {
+        let Some(Value::Bool(value)) = sample.pre.scalars.get(&name) else {
+            continue;
+        };
+        prefix.push(literal_atom(name, FieldOp::Eq, Value::Bool(*value)));
+    }
     finish_features(Features {
         scalars: prefix,
         presence,
@@ -2934,6 +3068,7 @@ fn region_feature(
 }
 
 fn region_cells(
+    imp: &StateImpl,
     body: &StateBody,
     prefix: &[FieldAtom],
     forced_key: Option<usize>,
@@ -2953,17 +3088,137 @@ fn region_cells(
     } else {
         vec![None]
     };
+    let bool_rows = bool_rows(&distinguished_bools(imp, body, prefix));
     let mut cells = BTreeSet::new();
     for presence in presences {
         for len_zero in &lens {
-            cells.insert(finish_features(Features {
-                scalars: prefix.to_vec(),
-                presence,
-                len_zero: *len_zero,
-            }));
+            for extra in &bool_rows {
+                let mut scalars = prefix.to_vec();
+                scalars.extend(extra.iter().cloned());
+                cells.insert(finish_features(Features {
+                    scalars,
+                    presence,
+                    len_zero: *len_zero,
+                }));
+            }
         }
     }
     cells
+}
+
+fn literal_atom(field: String, op: FieldOp, literal: Value) -> FieldAtom {
+    FieldAtom {
+        field,
+        op,
+        literal,
+        param: None,
+    }
+}
+
+/// Bool fields a map-less body reads, and whose pre-state the result still depends on.
+///
+/// A pure scalar `if` already splits those fields, so a field named in
+/// `prefix` is left alone. A map-bearing type keeps the Phase 40 cells:
+/// a bool read that is not a predicate does not add a cell there.
+fn distinguished_bools(imp: &StateImpl, body: &StateBody, prefix: &[FieldAtom]) -> Vec<String> {
+    if imp.has_map() {
+        return Vec::new();
+    }
+    let mut reads = Vec::new();
+    collect_bool_reads(body, imp, &mut reads);
+    reads.sort();
+    reads.dedup();
+    reads.retain(|name| !prefix.iter().any(|atom| &atom.field == name));
+    reads
+}
+
+fn collect_bool_reads(body: &StateBody, imp: &StateImpl, out: &mut Vec<String>) {
+    match body {
+        StateBody::Block { ops, result } => {
+            for op in ops {
+                if let MapOp::SetField { value, .. } = op {
+                    push_bool_fields(value, imp, out);
+                }
+            }
+            if let StateResult::Field(name) = result {
+                let overwritten = ops.iter().any(|op| {
+                    matches!(op, MapOp::SetField { name: written, value }
+                        if written == name && !expr_mentions(value, name))
+                });
+                if !overwritten && is_bool_field(imp, name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        StateBody::Seq { ops, rest } => {
+            for op in ops {
+                if let MapOp::SetField { value, .. } = op {
+                    push_bool_fields(value, imp, out);
+                }
+            }
+            collect_bool_reads(rest, imp, out);
+        }
+        StateBody::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_bool_reads(then_body, imp, out);
+            collect_bool_reads(else_body, imp, out);
+        }
+    }
+}
+
+fn is_bool_field(imp: &StateImpl, name: &str) -> bool {
+    matches!(imp.scalar_ty(name), Some(Ty::Bool))
+}
+
+fn push_bool_fields(expr: &ScalarExpr, imp: &StateImpl, out: &mut Vec<String>) {
+    match expr {
+        ScalarExpr::Field(name) if is_bool_field(imp, name) => out.push(name.clone()),
+        ScalarExpr::Not(inner) | ScalarExpr::Neg(inner) => push_bool_fields(inner, imp, out),
+        ScalarExpr::Calc(_, left, right) => {
+            push_bool_fields(left, imp, out);
+            push_bool_fields(right, imp, out);
+        }
+        ScalarExpr::Int(_)
+        | ScalarExpr::StrLit(_)
+        | ScalarExpr::StrParam(_)
+        | ScalarExpr::Bool(_)
+        | ScalarExpr::Char(_)
+        | ScalarExpr::Field(_) => {}
+    }
+}
+
+fn expr_mentions(expr: &ScalarExpr, name: &str) -> bool {
+    match expr {
+        ScalarExpr::Field(field) => field == name,
+        ScalarExpr::Not(inner) | ScalarExpr::Neg(inner) => expr_mentions(inner, name),
+        ScalarExpr::Calc(_, left, right) => expr_mentions(left, name) || expr_mentions(right, name),
+        ScalarExpr::Int(_)
+        | ScalarExpr::StrLit(_)
+        | ScalarExpr::StrParam(_)
+        | ScalarExpr::Bool(_)
+        | ScalarExpr::Char(_) => false,
+    }
+}
+
+/// One row per combination of the bool fields. No fields yields one empty row,
+/// so the caller still emits the map cells.
+fn bool_rows(names: &[String]) -> Vec<Vec<FieldAtom>> {
+    let mut rows = vec![Vec::new()];
+    for name in names {
+        let mut next = Vec::new();
+        for row in &rows {
+            for value in [false, true] {
+                let mut extended = row.clone();
+                extended.push(literal_atom(name.clone(), FieldOp::Eq, Value::Bool(value)));
+                next.push(extended);
+            }
+        }
+        rows = next;
+    }
+    rows
 }
 
 struct RegionShape {
@@ -3033,17 +3288,30 @@ fn scalar_split(imp: &StateImpl, cond: &StateCond) -> Option<(FieldAtom, FieldAt
                 && *op == FieldOp::Eq;
             let (other_op, other_literal) = complement(*op, literal, unsigned_zero);
             Some((
-                FieldAtom {
-                    field: name.clone(),
-                    op: *op,
-                    literal: literal.clone(),
-                },
-                FieldAtom {
-                    field: name.clone(),
-                    op: other_op,
-                    literal: other_literal,
-                },
+                literal_atom(name.clone(), *op, literal.clone()),
+                literal_atom(name.clone(), other_op, other_literal),
             ))
+        }
+        StateCond::FieldParam {
+            name,
+            op,
+            param_name,
+            ..
+        } => {
+            let (other_op, _) = complement(*op, &Value::Unit, false);
+            let yes = FieldAtom {
+                field: name.clone(),
+                op: *op,
+                literal: Value::Unit,
+                param: Some(param_name.clone()),
+            };
+            let no = FieldAtom {
+                field: name.clone(),
+                op: other_op,
+                literal: Value::Unit,
+                param: Some(param_name.clone()),
+            };
+            Some((yes, no))
         }
         StateCond::Not(inner) => {
             let (yes, no) = scalar_split(imp, inner)?;
@@ -3107,20 +3375,21 @@ fn describe_cell(features: &Features) -> String {
 }
 
 fn describe_atom(atom: &FieldAtom) -> String {
+    let op = match atom.op {
+        FieldOp::Eq => "==",
+        FieldOp::Ne => "!=",
+        FieldOp::Lt => "<",
+        FieldOp::Le => "<=",
+        FieldOp::Gt => ">",
+        FieldOp::Ge => ">=",
+    };
+    if let Some(param) = &atom.param {
+        return format!("{} {op} parameter `{param}`", atom.field);
+    }
     match (&atom.op, &atom.literal) {
         (FieldOp::Eq, Value::Bool(true)) => atom.field.clone(),
         (FieldOp::Eq, Value::Bool(false)) => format!("!{}", atom.field),
-        _ => {
-            let op = match atom.op {
-                FieldOp::Eq => "==",
-                FieldOp::Ne => "!=",
-                FieldOp::Lt => "<",
-                FieldOp::Le => "<=",
-                FieldOp::Gt => ">",
-                FieldOp::Ge => ">=",
-            };
-            format!("{} {op} {}", atom.field, atom.literal.render())
-        }
+        _ => format!("{} {op} {}", atom.field, atom.literal.render()),
     }
 }
 
@@ -3324,12 +3593,18 @@ fn proposal(imp: &StateImpl, method: &StateMethod, cell: &Features, set: &TraceS
     if parts.is_empty() {
         parts.push("use a fresh store".to_string());
     }
-    format!(
-        "{}; then call {}(..) and observe its return value and the store afterwards (get / len on {})",
-        parts.join("; "),
-        method.name,
-        imp.type_name
-    )
+    let observe = if imp.has_map() {
+        format!(
+            "then call {}(..) and observe its return value and the store afterwards (get / len on {})",
+            method.name, imp.type_name
+        )
+    } else {
+        format!(
+            "then call {}(..) and observe its return value and the fields of {} afterwards",
+            method.name, imp.type_name
+        )
+    };
+    format!("{}; {observe}", parts.join("; "))
 }
 
 fn key_setup(cell: &Features, set: &TraceSet) -> Option<String> {
@@ -3406,6 +3681,9 @@ fn constructor_sketch(imp: &StateImpl, atoms: &[FieldAtom]) -> String {
 
 fn sketch_args(spec: &CtorSpec, atoms: &[FieldAtom], args: &mut [Option<Value>]) -> bool {
     for atom in atoms {
+        if atom.param.is_some() {
+            return false;
+        }
         let Some((_, init)) = spec.inits.iter().find(|(name, _)| name == &atom.field) else {
             return false;
         };
@@ -3443,6 +3721,10 @@ fn const_scalar(expr: &ScalarExpr) -> Option<Value> {
         ScalarExpr::StrLit(text) => Some(Value::Str(text.clone())),
         ScalarExpr::Bool(value) => Some(Value::Bool(*value)),
         ScalarExpr::Char(value) => Some(Value::Char(*value)),
+        ScalarExpr::Not(inner) => match const_scalar(inner) {
+            Some(Value::Bool(value)) => Some(Value::Bool(!value)),
+            _ => None,
+        },
         ScalarExpr::Int(_)
         | ScalarExpr::StrParam(_)
         | ScalarExpr::Field(_)

@@ -157,17 +157,20 @@ proceed on the in-domain tests.
 ### Method diagnosis for a stateful store (opt-in)
 
 The target can also be a method of a stateful type instead of a free
-function: a struct with one `HashMap` or `BTreeMap` field and methods
-over it — an in-memory store. Keys are integers, `String`, or `&str`.
-Values are integers or `String`. Scalar fields (an integer, `bool`,
-`char`, or string) may sit beside the map. A field the body does not
-read is ignored. A field the body reads becomes a feature: the cells
-are the cuts that field's predicates draw, and a scalar guard that
-does not consult the map does not multiply the key cells on that side.
-Two or more map fields stay outside the vocabulary. When no free
-function has the target name, the type is discovered from the
-implementation file; `--type` is needed only when several state types
-in the file have a readable method of that name.
+function: a struct with at most one `HashMap` or `BTreeMap` field, at
+least one field, and methods over that state. Keys are integers,
+`String`, or `&str`. Values are integers or `String`. Scalar fields
+(an integer, `bool`, `char`, or string) may stand alone or sit beside
+the map. A field the body does not read is ignored. A field the body
+reads becomes a feature: the cells are the cuts that field's
+predicates draw, and a scalar guard that does not consult the map
+does not multiply the key cells on that side. Map features (whether
+a key is present, and `len`) appear only when the type has a map.
+Two or more map fields stay outside the vocabulary, and so does a
+struct with no fields. When no free function has the target name, the
+type is discovered from the implementation file; `--type` is needed
+only when several state types in the file have a readable method of
+that name.
 
 ```sh
 cargo run -- analyze \
@@ -176,7 +179,9 @@ cargo run -- analyze \
   --function insert
 ```
 
-Tests are read as straight-line traces from the constructor. Every
+Tests are read as straight-line traces from the constructor. A loop
+in that trace is not read; the setup has to be a straight line of
+calls. Every
 call to the target method is a sample carrying the concrete pre-state
 its setup built, its arguments, and its asserted return and
 post-state observations. Exhaustiveness is judged over the features

@@ -4,6 +4,49 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.48.0 — 2026-12-07
+
+- A state type has at most one `HashMap` or `BTreeMap` field and at
+  least one field. Scalar fields (an integer, `bool`, `char`, or
+  string) may stand alone. A struct with no fields is not a state
+  type. A type that still has a map keeps the Phase 40 cells. Key
+  presence and `len` appear only when the type has a map. Discovery
+  order is unchanged: the state route stays ahead of an `&self` method.
+- `Gate::flip` is two cells, `open` and `!open`. The body has no
+  predicate. The return depends on the pre-state of `open`, so the
+  two Boolean values are the cells. This split is only for a type
+  with no map. Three flips from `Gate::closed()` witness both cells.
+  Every check is Satisfied.
+- `Named::set_name` compares `self.name` with the `name` argument.
+  The cells are `name == parameter `name`` and
+  `name != parameter `name``. Three calls witness both.
+  `renames()` observes the post-state `count` as 0 and then 1.
+  `count` is not itself a cell. Every check is Satisfied.
+  Ordering a field against an argument is still not read, so
+  `Range::contains` stays on the `&self` route.
+- `Counter::reset_if_high` cuts `count` at 10: `count < 10` and
+  `count >= 10`. The fixture's `for _ in 0..10` is not a trace.
+  It is skipped as
+  `at_threshold: a loop is not read as a trace; the setup has to be a straight line of calls`.
+  The straight-line test witnesses `count < 10` (pre-state `count == 2`,
+  return `false`) and checks the following `incr() == 3`.
+  `count >= 10` is unwitnessed, so partition determination is Violated.
+  A1, A2, and C are Satisfied. The unwitnessed cell and the proposal
+  are the same as `counter-unwitnessed`. The proposal is
+  `reach a state where count >= 10; then call reset_if_high(..) and observe its return value and the fields of Counter afterwards`.
+  `Counter::new()` sets `count` to 0, so no constructor argument
+  reaches the high cell.
+- The same `Counter` with ten straight-line `incr()` calls witnesses
+  both cells. The high cell's pre-state is `count == 10`, the reset
+  returns `true`, and the following `incr()` returns 1. Every check
+  is Satisfied. Asserting `incr() == 99` there makes A2 Violated and
+  names the actual return 1.
+- `Marker::ping` is unavailable:
+  `a type with no fields is not a state type; `Marker` has no fields`.
+  That sentence replaces the `&mut self` boundary for a fieldless
+  type. Phase 44's `Gate::flip`, which has a field and no constructor,
+  still reports the `&mut self` boundary.
+
 ## 0.47.0 — 2026-12-07
 
 - An `&self` method on a same-file struct or enum that is not a state

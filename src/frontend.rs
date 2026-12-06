@@ -698,7 +698,9 @@ pub fn method_types(source: &str, target: &str) -> Vec<String> {
 /// `Some` when an inherent impl on a same-file struct or enum defines
 /// `target` with `&mut self` or `self` by value, and no eligible `&self`
 /// method of that name is selected by `type_filter`. Map-field structs are
-/// omitted. `None` when the source does not parse or no such method exists.
+/// omitted. A struct with no fields says so: it is not a state type, which
+/// is the route that would have read `&mut self`. `None` when the source
+/// does not parse or no such method exists.
 #[must_use]
 pub fn receiver_out_of_scope(
     source: &str,
@@ -714,20 +716,30 @@ pub fn receiver_out_of_scope(
     {
         return None;
     }
+    let mut fieldless = Vec::new();
     let mut mutable = Vec::new();
     let mut by_value = Vec::new();
     for (type_name, form) in out_of_scope_receivers(&file, target, type_filter) {
+        let name = type_name.to_string();
+        if is_fieldless_struct(&file, type_name) {
+            if !fieldless.iter().any(|seen: &String| same_name(seen, &name)) {
+                fieldless.push(name);
+            }
+            continue;
+        }
         let names = match form {
             ReceiverForm::Mut => &mut mutable,
             ReceiverForm::Value => &mut by_value,
             ReceiverForm::Shared | ReceiverForm::None => continue,
         };
-        let name = type_name.to_string();
         if !names.iter().any(|seen: &String| same_name(seen, &name)) {
             names.push(name);
         }
     }
     let mut parts = Vec::new();
+    if !fieldless.is_empty() {
+        parts.push(fieldless_reason(&fieldless));
+    }
     if !mutable.is_empty() {
         parts.push(boundary_reason("&mut self", "&mut self", target, &mutable));
     }
@@ -744,6 +756,37 @@ pub fn receiver_out_of_scope(
     } else {
         Some(parts.join(" "))
     }
+}
+
+fn fieldless_reason(types: &[String]) -> String {
+    match types {
+        [only] => format!("a type with no fields is not a state type; `{only}` has no fields"),
+        _ => format!(
+            "a type with no fields is not a state type ({})",
+            types
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// A unit struct, an empty struct, or an empty tuple struct.
+fn is_fieldless_struct(file: &syn::File, name: &syn::Ident) -> bool {
+    file.items.iter().any(|item| {
+        let Item::Struct(declaration) = item else {
+            return false;
+        };
+        if declaration.ident != *name {
+            return false;
+        }
+        match &declaration.fields {
+            Fields::Unit => true,
+            Fields::Named(fields) => fields.named.is_empty(),
+            Fields::Unnamed(fields) => fields.unnamed.is_empty(),
+        }
+    })
 }
 
 fn boundary_reason(kind: &str, takes: &str, target: &str, types: &[String]) -> String {

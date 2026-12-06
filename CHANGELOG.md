@@ -4,6 +4,41 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.46.0 — 2026-12-07
+
+- A tuple field may be a declared enum or a declared struct one level
+  down, or `Box` of a field this phase already accepts. `Box` is not
+  stored. The field keeps the inner type, and a body may dereference it.
+  A suggestion therefore has no `Box::new`.
+- A declared enum payload is that enum's variant axis under the outer
+  variant. `is_a` is three cells (`Wrap` of `Kind::A`, `Wrap` of
+  `Kind::B`, `Empty`). `Empty` is unwitnessed, so B1 is Violated.
+  A2, B2, and C are Satisfied.
+- A nested pattern such as `Ev::One(Tok::Num(n))` is readable.
+  `is_positive` is four cells. `Empty` is unwitnessed (B1 Violated).
+  `n > 0` still cuts at 1, and the tests witness `-1` and `1`, so the
+  boundary point `0` is undetermined (B2 Violated). The suggestion is
+  `is_positive(Ev::One(Tok::Num(0)))`. The same point is undetermined
+  for `fn is_positive(n: i32) -> bool { n > 0 }`.
+- A declared struct payload expands to the fields the body reads.
+  `is_origin` reads `p.x == 0 && p.y == 0`. Integer equality is three
+  intervals, so the product is 9 cells plus `Empty`, 10 in all. The
+  tests witness `(0, 0)`, `(1, 0)`, and `(0, 1)`. Seven cells are
+  unwitnessed: five that involve a negative field, `(x >= 1, y >= 1)`,
+  and `Empty`. B1 is Violated. B2 is Satisfied. The same six integer
+  cells are unwitnessed for `fn is_origin(x: i32, y: i32)`.
+- `is_zero` on `Box<i32>` is the three intervals of `n == 0` plus
+  `Empty`. Unwitnessed are `e.Num < 0` (suggestion `is_zero(Ev::Num(-1))`)
+  and `Empty`. The same negative cell is unwitnessed for
+  `fn is_zero(n: i32) -> bool { n == 0 }`.
+- A payload that names a type already being lowered is rejected with
+  `` recursive payload type `Expr` ``. A declared payload nested more
+  than one level is rejected with
+  `` declared payload type `Mid` is nested more than one level ``.
+  Neither reason is the generic tuple-payload sentence. `f64`, five or
+  more fields, struct variants, module paths, and type aliases stay
+  unsupported with their existing reasons.
+
 ## 0.45.0 — 2026-12-07
 
 - A tuple variant may carry one to four fields. Each field is an

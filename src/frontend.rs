@@ -16,10 +16,10 @@ use syn::{
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
     ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, EnumVariant, Expr, FloatPoint, FloatWidth,
-    Function, IntDomain, MAX_ENUM_VARIANTS, MAX_TUPLE_PAYLOAD_FIELDS, PayloadSide, Polarity,
-    QuantKind, RecordForm, RemKind, SeqForm, Signature, SumCtor, TagKind, Ty, Value, ValueExpr,
-    integer_carrier_gap, integer_carrier_reason, integer_type_bounds, option_none, pack_option,
-    unclaimed_bound_reason,
+    Function, IntDomain, MAX_ENUM_VARIANTS, MAX_TUPLE_PAYLOAD_FIELDS, PayloadNest, PayloadSide,
+    Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, SumCtor, TagKind, Ty, Value,
+    ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds, option_none,
+    pack_option, unclaimed_bound_reason,
 };
 use crate::semantics::eval;
 
@@ -2504,6 +2504,20 @@ impl<'a> DeclEnv<'a> {
         if self.has_lowered(name) || self.pending.contains(name) {
             return Ok(());
         }
+        let kind = self.classify(name)?;
+        self.pending.insert(name.to_owned());
+        let result = match kind {
+            DeclKind::Missing => Ok(()),
+            DeclKind::Enum => self.lower_enum_named(name),
+            DeclKind::Struct => self.lower_struct_named(name),
+        };
+        self.pending.remove(name);
+        result
+    }
+
+    /// Duplicate enums, then any other shared type name. The same order
+    /// `demand_name` used when every declaration was lowered up front.
+    fn classify(&self, name: &str) -> Result<DeclKind, FrontendError> {
         let enum_count = self.enums.iter().filter(|item| item.ident == name).count();
         let struct_count = self
             .structs
@@ -2511,7 +2525,7 @@ impl<'a> DeclEnv<'a> {
             .filter(|item| item.ident == name)
             .count();
         if enum_count == 0 && struct_count == 0 {
-            return Ok(());
+            return Ok(DeclKind::Missing);
         }
         if enum_count >= 2 {
             return Err(unsupported(format!("duplicate enum definition `{name}`")));
@@ -2520,12 +2534,61 @@ impl<'a> DeclEnv<'a> {
         if struct_count >= 2 || (enum_count == 1 && struct_count == 1) {
             return Err(unsupported(format!("duplicate type name `{name}`")));
         }
-        self.pending.insert(name.to_owned());
-        let result = if enum_count == 1 {
-            self.lower_enum_named(name)
+        if enum_count == 1 {
+            Ok(DeclKind::Enum)
         } else {
-            self.lower_struct_named(name)
+            Ok(DeclKind::Struct)
+        }
+    }
+
+    fn names_a_decl(&self, name: &str) -> bool {
+        self.enums.iter().any(|item| item.ident == name)
+            || self.structs.iter().any(|item| item.ident == name)
+    }
+
+    fn lowered_enum(&self, name: &str) -> Option<&Ty> {
+        let index = self.enum_names.iter().position(|found| found == name)?;
+        self.lowered_enums.get(index)
+    }
+
+    /// A declared type used as a payload. A name already on `pending` is a
+    /// cycle; that check has to precede [`Self::demand_name`], which
+    /// returns `Ok` for a name it is already lowering.
+    fn declared_payload(&mut self, name: &str) -> Result<Ty, FrontendError> {
+        if self.pending.contains(name) {
+            return Err(unsupported(recursive_payload(name)));
+        }
+        match self.classify(name)? {
+            DeclKind::Missing => Err(unsupported(PAYLOAD_FIELD)),
+            DeclKind::Enum => self.enum_payload(name),
+            DeclKind::Struct => self.struct_payload(name),
+        }
+    }
+
+    fn enum_payload(&mut self, name: &str) -> Result<Ty, FrontendError> {
+        if self.pending.contains(name) {
+            return Err(unsupported(recursive_payload(name)));
+        }
+        self.demand_name(name)?;
+        let Some(ty) = self.lowered_enum(name).cloned() else {
+            return Err(unsupported(PAYLOAD_FIELD));
         };
+        if enum_is_shallow(&ty) {
+            Ok(ty)
+        } else {
+            Err(unsupported(nested_payload(name)))
+        }
+    }
+
+    fn struct_payload(&mut self, name: &str) -> Result<Ty, FrontendError> {
+        if self.pending.contains(name) {
+            return Err(unsupported(recursive_payload(name)));
+        }
+        let Some(declaration) = self.structs.iter().copied().find(|item| item.ident == name) else {
+            return Err(unsupported(PAYLOAD_FIELD));
+        };
+        self.pending.insert(name.to_owned());
+        let result = struct_payload_from(declaration, self);
         self.pending.remove(name);
         result
     }
@@ -2539,7 +2602,7 @@ impl<'a> DeclEnv<'a> {
         let Some(declaration) = self.enums.iter().copied().find(|item| item.ident == name) else {
             return Ok(());
         };
-        let ty = lower_enum(declaration)?;
+        let ty = lower_enum(declaration, self)?;
         self.enum_names.push(declaration.ident.to_string());
         self.lowered_enums.push(ty);
         Ok(())
@@ -2742,7 +2805,7 @@ fn struct_type_params(generics: &syn::Generics) -> Result<Vec<String>, FrontendE
     Ok(names)
 }
 
-fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
+fn lower_enum(declaration: &ItemEnum, env: &mut DeclEnv<'_>) -> Result<Ty, FrontendError> {
     if !declaration.generics.params.is_empty() || declaration.generics.where_clause.is_some() {
         return Err(unsupported("expected an enum declaration without generics"));
     }
@@ -2765,7 +2828,7 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
         {
             return Err(unsupported(format!("duplicate variant name `{name}`")));
         }
-        let payload = enum_variant_payload(variant, &name)?;
+        let payload = enum_variant_payload(variant, &name, env)?;
         variants.push(EnumVariant { name, payload });
     }
     Ok(Ty::Enum {
@@ -2778,7 +2841,11 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
 ///
 /// An integer literal discriminant on a unit variant is accepted and
 /// ignored: the variant stays a symbol. Anything else is a reason.
-fn enum_variant_payload(variant: &syn::Variant, name: &str) -> Result<Vec<Ty>, FrontendError> {
+fn enum_variant_payload(
+    variant: &syn::Variant,
+    name: &str,
+    env: &mut DeclEnv<'_>,
+) -> Result<Vec<Ty>, FrontendError> {
     match &variant.fields {
         Fields::Unit => {
             if let Some((_, expr)) = &variant.discriminant
@@ -2803,7 +2870,7 @@ fn enum_variant_payload(variant: &syn::Variant, name: &str) -> Result<Vec<Ty>, F
                 if field.attrs.iter().any(|attr| !ignored_item_attribute(attr)) {
                     return Err(unsupported("attributes on enum variants are unsupported"));
                 }
-                payload.push(scalar_payload_type(&field.ty, name)?);
+                payload.push(scalar_payload_type(&field.ty, name, env)?);
             }
             Ok(payload)
         }
@@ -2823,56 +2890,218 @@ fn integer_discriminant_expr(expr: &RustExpr) -> bool {
     }
 }
 
-/// An integer, `bool`, `char`, `&str`, or `String` payload field.
+/// An integer, `bool`, `char`, `&str`, `String`, or one level of declared payload.
 ///
-/// Another enum, a `Vec`, `Box`, or any other constructor stays outside
-/// this payload. Those shapes name their own reason.
-fn scalar_payload_type(ty: &Type, variant: &str) -> Result<Ty, FrontendError> {
+/// `Box<T>` is peeled, including repeated boxes, and is not stored.
+/// A declared enum is accepted only when its own fields stay in the
+/// scalar vocabulary above. A declared struct expands to its fields.
+/// A name already being lowered is a cycle and names that type.
+fn scalar_payload_type(
+    ty: &Type,
+    variant: &str,
+    env: &mut DeclEnv<'_>,
+) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
+    if let Some(inner) = box_arg(ty) {
+        return scalar_payload_type(inner, variant, env);
+    }
+    if let Some(lowered) = known_scalar(ty, variant)? {
+        return Ok(lowered);
+    }
+    if let Some(name) = plain_type_ident(ty)
+        && env.names_a_decl(&name)
+    {
+        return env.declared_payload(&name);
+    }
+    Err(unsupported(PAYLOAD_FIELD))
+}
+
+/// `Box<T>` with a single type argument. Lifetimes in the argument list
+/// are ignored. Any other generic shape is not a box.
+fn box_arg(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.first()?;
+    if segment.ident != "Box" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    let mut inner = None;
+    for argument in &args.args {
+        match argument {
+            GenericArgument::Type(ty) => {
+                if inner.is_some() {
+                    return None;
+                }
+                inner = Some(ty);
+            }
+            GenericArgument::Lifetime(_) => {}
+            _ => return None,
+        }
+    }
+    inner
+}
+
+/// A scalar payload, or `None` when `ty` might still be a declared name.
+///
+/// `usize` and `i128` / `u128` keep their own reasons. `f64` and every
+/// other constructor return `None` so the caller can try a declared type
+/// and otherwise keep [`PAYLOAD_FIELD`].
+fn known_scalar(ty: &Type, variant: &str) -> Result<Option<Ty>, FrontendError> {
     if is_bool(ty) {
-        return Ok(Ty::Bool);
+        return Ok(Some(Ty::Bool));
     }
     if is_str_ref(ty) {
-        return Ok(Ty::Str);
+        return Ok(Some(Ty::Str));
     }
     if matches!(
         ty,
         Type::Reference(_) | Type::Slice(_) | Type::Array(_) | Type::Tuple(_)
     ) {
-        return Err(unsupported(PAYLOAD_FIELD));
+        return Ok(None);
     }
     let Type::Path(path) = ty else {
-        return Err(unsupported(PAYLOAD_FIELD));
+        return Ok(None);
     };
     if path.qself.is_some() || path.path.segments.len() != 1 {
-        return Err(unsupported(PAYLOAD_FIELD));
+        return Ok(None);
     }
     let Some(segment) = path.path.segments.last() else {
-        return Err(unsupported(PAYLOAD_FIELD));
+        return Ok(None);
     };
     if !matches!(segment.arguments, PathArguments::None) {
-        return Err(unsupported(PAYLOAD_FIELD));
+        return Ok(None);
     }
     let name = segment.ident.to_string();
     if name == "String" {
-        return Ok(Ty::String);
+        return Ok(Some(Ty::String));
     }
     if name == "char" {
-        return Ok(Ty::Char);
+        return Ok(Some(Ty::Char));
     }
     if let Some(limits) = integer_type_bounds(&name) {
         if limits.max.is_none() {
             return Err(unsupported(unclaimed_bound_reason(variant, &name)));
         }
-        return Ok(Ty::Int {
+        return Ok(Some(Ty::Int {
             name,
             domain: IntDomain::from_limits(limits, &[]),
-        });
+        }));
     }
     if integer_carrier_gap(&name) {
         return Err(unsupported(integer_carrier_reason(&name)));
     }
-    Err(unsupported(PAYLOAD_FIELD))
+    Ok(None)
+}
+
+fn struct_payload_from(
+    declaration: &ItemStruct,
+    env: &mut DeclEnv<'_>,
+) -> Result<Ty, FrontendError> {
+    let decl = lower_struct(declaration)?;
+    if !decl.params.is_empty() {
+        return Err(unsupported(generic_payload(&decl.name)));
+    }
+    let mut fields = Vec::with_capacity(decl.fields.len());
+    for (field_name, field_ty) in &decl.fields {
+        fields.push((
+            field_name.clone(),
+            struct_field_payload(field_ty, &decl.name, env)?,
+        ));
+    }
+    Ok(Ty::Record {
+        name: decl.name,
+        fields,
+        form: RecordForm::Struct,
+    })
+}
+
+/// A struct-payload field. A non-unit enum or another struct is one
+/// level too deep. A name already being lowered is a cycle, not depth.
+fn struct_field_payload(
+    ty: &Type,
+    owner: &str,
+    env: &mut DeclEnv<'_>,
+) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
+    if let Some(inner) = box_arg(ty) {
+        return struct_field_payload(inner, owner, env);
+    }
+    if let Some(lowered) = known_scalar(ty, owner)? {
+        return Ok(lowered);
+    }
+    let Some(name) = plain_type_ident(ty) else {
+        return Err(unsupported(STRUCT_FIELD));
+    };
+    if env.pending.contains(&name) {
+        return Err(unsupported(recursive_payload(&name)));
+    }
+    match env.classify(&name)? {
+        DeclKind::Missing => Err(unsupported(STRUCT_FIELD)),
+        DeclKind::Struct => Err(unsupported(nested_payload(&name))),
+        DeclKind::Enum => {
+            env.demand_name(&name)?;
+            let Some(lowered) = env.lowered_enum(&name).cloned() else {
+                return Err(unsupported(STRUCT_FIELD));
+            };
+            if enum_is_unit(&lowered) {
+                Ok(lowered)
+            } else {
+                Err(unsupported(nested_payload(&name)))
+            }
+        }
+    }
+}
+
+/// Every variant is a symbol. Used for a field of a struct payload.
+fn enum_is_unit(ty: &Ty) -> bool {
+    match ty {
+        Ty::Enum { variants, .. } => variants.iter().all(EnumVariant::is_unit),
+        Ty::Bool
+        | Ty::Option(_)
+        | Ty::Int { .. }
+        | Ty::Str
+        | Ty::String
+        | Ty::Char
+        | Ty::Float { .. }
+        | Ty::Slice { .. }
+        | Ty::Result { .. }
+        | Ty::Unit
+        | Ty::Record { .. } => false,
+    }
+}
+
+/// The payload enum's own fields stay in the phase 39/42 vocabulary.
+///
+/// A declared type inside those fields would be a second level. The
+/// parameter enum itself is not passed here.
+fn enum_is_shallow(ty: &Ty) -> bool {
+    let Ty::Enum { variants, .. } = ty else {
+        return false;
+    };
+    variants.iter().all(|variant| {
+        variant.payload.iter().all(|field| {
+            field.is_int() || field.is_bool() || field.is_char() || field.is_str_carrier()
+        })
+    })
+}
+
+fn recursive_payload(name: &str) -> String {
+    format!("recursive payload type `{name}`")
+}
+
+fn nested_payload(name: &str) -> String {
+    format!("declared payload type `{name}` is nested more than one level")
+}
+
+fn generic_payload(name: &str) -> String {
+    format!("generic payload type `{name}` is unsupported")
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
@@ -4310,6 +4539,13 @@ struct StructDecl {
     name: String,
     params: Vec<String>,
     fields: Vec<(String, Type)>,
+}
+
+/// Which declaration a payload name refers to, after duplicate checks.
+enum DeclKind {
+    Missing,
+    Enum,
+    Struct,
 }
 
 /// Largest fixed-length array accepted as one parameter.
@@ -6285,10 +6521,7 @@ fn enum_tuple_pattern(
         let Ok(field_index) = u8::try_from(field) else {
             return Err(unsupported("a tuple variant must have one to four fields"));
         };
-        let side = PayloadSide::Enum {
-            variant: side_index,
-            field: field_index,
-        };
+        let side = PayloadSide::enum_field(side_index, field_index);
         if let Some(predicate) = payload_field_test(element, index, side, payload_ty)? {
             parts.push(predicate);
         }
@@ -6313,14 +6546,83 @@ fn payload_field_test(
             if let Some((_, sub)) = &ident.subpat {
                 return payload_field_test(sub, index, side, payload);
             }
+            if let Some(value) = payload_variant(payload, &ident.ident.to_string()) {
+                return Ok(Some(Expr::PayloadIs {
+                    param: index,
+                    side,
+                    value,
+                }));
+            }
             Ok(None)
         }
+        Pat::Path(path) => {
+            let Some(value) = enum_from_path(&path.path, payload) else {
+                return Err(unsupported(PAYLOAD_LITERAL));
+            };
+            Ok(Some(Expr::PayloadIs {
+                param: index,
+                side,
+                value,
+            }))
+        }
+        Pat::TupleStruct(tuple) => declared_enum_field_pattern(tuple, index, side, payload),
         Pat::Lit(lit) => match payload_lit_pattern(lit, index, side, payload)? {
             ArmTest::When(predicate) => Ok(Some(predicate)),
             ArmTest::Irrefutable => Ok(None),
         },
         _ => Err(unsupported(PAYLOAD_LITERAL)),
     }
+}
+
+/// `Tok::Num(n)` inside an enum payload: the variant test, plus each literal field.
+fn declared_enum_field_pattern(
+    tuple: &syn::PatTupleStruct,
+    index: usize,
+    side: PayloadSide,
+    payload: &Ty,
+) -> Result<Option<Expr>, FrontendError> {
+    let Ty::Enum { name, variants } = payload else {
+        return Err(unsupported(PAYLOAD_LITERAL));
+    };
+    if tuple.qself.is_some() {
+        return Err(pattern_error());
+    }
+    let Some((ordinal, variant)) = enum_variant_of(&tuple.path, name, variants) else {
+        return Err(pattern_error());
+    };
+    let mut parts = vec![Expr::PayloadIs {
+        param: index,
+        side,
+        value: Value::Variant(format!("{name}::{}", variant.name)),
+    }];
+    if variant.payload.is_empty() {
+        if !tuple.elems.is_empty() {
+            return Err(unsupported(PAYLOAD_LITERAL));
+        }
+        return Ok(conjoin(parts));
+    }
+    if tuple.elems.len() != variant.payload.len() {
+        return Err(unsupported(format!(
+            "expected a tuple pattern with {} fields",
+            variant.payload.len()
+        )));
+    }
+    let Ok(inner_variant) = u8::try_from(ordinal) else {
+        return Err(unsupported("expected an enum with one to 64 variants"));
+    };
+    for (field, (element, field_ty)) in tuple.elems.iter().zip(&variant.payload).enumerate() {
+        let Ok(field_index) = u8::try_from(field) else {
+            return Err(unsupported("a tuple variant must have one to four fields"));
+        };
+        let nested = side.with_nest(PayloadNest::Enum {
+            variant: inner_variant,
+            field: field_index,
+        });
+        if let Some(predicate) = payload_field_test(element, index, nested, field_ty)? {
+            parts.push(predicate);
+        }
+    }
+    Ok(conjoin(parts))
 }
 
 fn flat_some_pattern(
@@ -6684,6 +6986,10 @@ const PAYLOAD_LITERAL: &str = "the payload binding is only compared with a liter
 /// Why a tuple field is outside the payload this phase reads.
 const PAYLOAD_FIELD: &str = "a tuple payload must be an integer, bool, char, &str, or String";
 
+/// Why a struct-payload field is outside the vocabulary a struct field may use.
+const STRUCT_FIELD: &str =
+    "a struct payload field must be an integer, bool, char, &str, String, or a unit enum";
+
 fn is_option_int(ty: &Ty) -> bool {
     ty.is_option_int()
 }
@@ -6754,7 +7060,8 @@ fn expr_covers_tag(expr: &Expr, index: usize, tag: TagKind) -> bool {
     }
 }
 
-/// A name bound to one payload of an `Option<integer>` or a `Result`.
+/// A name bound to one payload of an `Option<integer>`, a `Result`, or an enum field.
+#[derive(Clone)]
 struct PayloadBind {
     param: usize,
     name: String,
@@ -6791,18 +7098,59 @@ fn enum_payload_binds(pat: &Pat, places: &[Place], ctx: &MatchCtx<'_>) -> Option
     let side_index = u8::try_from(ordinal).ok()?;
     let mut binds = Vec::new();
     for (field, (element, payload_ty)) in tuple.elems.iter().zip(&variant.payload).enumerate() {
-        let Some(binder) = payload_binder_name(element, payload_ty) else {
+        let field_index = u8::try_from(field).ok()?;
+        let side = PayloadSide::enum_field(side_index, field_index);
+        if let Some(binder) = payload_binder_name(element, payload_ty) {
+            binds.push(PayloadBind {
+                param: *index,
+                name: binder,
+                side,
+                ty: payload_ty.clone(),
+            });
+            continue;
+        }
+        if let Some(nested) = nested_enum_binds(element, payload_ty, *index, side) {
+            binds.extend(nested);
+        }
+    }
+    Some(binds)
+}
+
+/// Binders inside `Ev::One(Tok::Num(n))`. The outer pattern is not itself a binder.
+fn nested_enum_binds(
+    pat: &Pat,
+    payload: &Ty,
+    param: usize,
+    outer: PayloadSide,
+) -> Option<Vec<PayloadBind>> {
+    let Ty::Enum { name, variants } = payload else {
+        return None;
+    };
+    let Pat::TupleStruct(tuple) = peel_pat(pat) else {
+        return None;
+    };
+    if tuple.qself.is_some() {
+        return None;
+    }
+    let (ordinal, variant) = enum_variant_of(&tuple.path, name, variants)?;
+    if variant.payload.is_empty() || tuple.elems.len() != variant.payload.len() {
+        return None;
+    }
+    let inner_variant = u8::try_from(ordinal).ok()?;
+    let mut binds = Vec::new();
+    for (field, (element, inner_ty)) in tuple.elems.iter().zip(&variant.payload).enumerate() {
+        let Some(binder) = payload_binder_name(element, inner_ty) else {
             continue;
         };
         let field_index = u8::try_from(field).ok()?;
         binds.push(PayloadBind {
-            param: *index,
+            param,
             name: binder,
-            side: PayloadSide::Enum {
-                variant: side_index,
+            side: outer.with_nest(PayloadNest::Enum {
+                variant: inner_variant,
                 field: field_index,
-            },
-            ty: payload_ty.clone(),
+            }),
+            ty: inner_ty.clone(),
         });
     }
     Some(binds)
@@ -6865,10 +7213,7 @@ fn payload_constructor<'a>(
                 return None;
             }
             let payload = variant.payload.first()?;
-            let side = PayloadSide::Enum {
-                variant: u8::try_from(ordinal).ok()?,
-                field: 0,
-            };
+            let side = PayloadSide::enum_field(u8::try_from(ordinal).ok()?, 0);
             Some((side, payload, inner))
         }
         Ty::Bool
@@ -7042,7 +7387,7 @@ fn tag_kind(side: PayloadSide) -> TagKind {
         PayloadSide::Some => TagKind::Some,
         PayloadSide::Ok => TagKind::Ok,
         PayloadSide::Err => TagKind::Err,
-        PayloadSide::Enum { variant, field } => {
+        PayloadSide::Enum { variant, field, .. } => {
             panic!(
                 "variant {variant} field {field} is an enum payload, not an Option or Result tag"
             )
@@ -7186,30 +7531,10 @@ fn parse_payloads_expr(
             )),
             BinOp::Eq(_) => payloads_equality(&binary.left, &binary.right, binds, false),
             BinOp::Ne(_) => payloads_equality(&binary.left, &binary.right, binds, true),
-            BinOp::Gt(_) => payload_order(
-                &binary.left,
-                &binary.right,
-                sole_binder(expr, binds)?,
-                CmpOp::Gt,
-            ),
-            BinOp::Ge(_) => payload_order(
-                &binary.left,
-                &binary.right,
-                sole_binder(expr, binds)?,
-                CmpOp::Ge,
-            ),
-            BinOp::Lt(_) => payload_order(
-                &binary.left,
-                &binary.right,
-                sole_binder(expr, binds)?,
-                CmpOp::Lt,
-            ),
-            BinOp::Le(_) => payload_order(
-                &binary.left,
-                &binary.right,
-                sole_binder(expr, binds)?,
-                CmpOp::Le,
-            ),
+            BinOp::Gt(_) => payload_order(&binary.left, &binary.right, binds, CmpOp::Gt),
+            BinOp::Ge(_) => payload_order(&binary.left, &binary.right, binds, CmpOp::Ge),
+            BinOp::Lt(_) => payload_order(&binary.left, &binary.right, binds, CmpOp::Lt),
+            BinOp::Le(_) => payload_order(&binary.left, &binary.right, binds, CmpOp::Le),
             _ => Err(unsupported(PAYLOAD_LITERAL)),
         },
         RustExpr::Path(_) => {
@@ -7232,33 +7557,15 @@ fn parse_payloads_expr(
     }
 }
 
-/// The one binder this expression names. Two binders are not one comparison.
-fn sole_binder<'a>(
-    expr: &RustExpr,
-    binds: &'a [PayloadBind],
-) -> Result<&'a PayloadBind, FrontendError> {
-    let mut found = None;
-    for bind in binds {
-        if !mentions_binder(expr, &bind.name) {
-            continue;
-        }
-        if found.is_some() {
-            return Err(unsupported(PAYLOAD_LITERAL));
-        }
-        found = Some(bind);
-    }
-    found.ok_or_else(|| unsupported(PAYLOAD_LITERAL))
-}
-
 fn payloads_equality(
     left: &RustExpr,
     right: &RustExpr,
     binds: &[PayloadBind],
     negate: bool,
 ) -> Result<Expr, FrontendError> {
-    let left_bind = binds.iter().find(|bind| binder_path(left, &bind.name));
-    let right_bind = binds.iter().find(|bind| binder_path(right, &bind.name));
-    match (left_bind, right_bind) {
+    let left_bind = projected_bind(left, binds);
+    let right_bind = projected_bind(right, binds);
+    match (left_bind.as_ref(), right_bind.as_ref()) {
         (Some(left_bind), Some(right_bind)) => {
             if left_bind.param != right_bind.param {
                 return Err(unsupported(PAYLOAD_LITERAL));
@@ -7343,17 +7650,17 @@ fn binder_path(expr: &RustExpr, binder: &str) -> bool {
 fn payload_order(
     left: &RustExpr,
     right: &RustExpr,
-    bind: &PayloadBind,
+    binds: &[PayloadBind],
     op: CmpOp,
 ) -> Result<Expr, FrontendError> {
+    let left_bind = projected_bind(left, binds);
+    let right_bind = projected_bind(right, binds);
+    let (bind, literal, op) = match (left_bind, right_bind) {
+        (Some(bind), None) => (bind, right, op),
+        (None, Some(bind)) => (bind, left, op.flipped()),
+        (Some(_), Some(_)) | (None, None) => return Err(unsupported(PAYLOAD_LITERAL)),
+    };
     if bind.ty.is_char() {
-        let (literal, op) = if binder_path(left, &bind.name) {
-            (right, op)
-        } else if binder_path(right, &bind.name) {
-            (left, op.flipped())
-        } else {
-            return Err(unsupported(PAYLOAD_LITERAL));
-        };
         let Some(ch) = char_literal(literal) else {
             return Err(unsupported(PAYLOAD_LITERAL));
         };
@@ -7367,13 +7674,6 @@ fn payload_order(
     if !bind.ty.is_int() {
         return Err(unsupported(PAYLOAD_LITERAL));
     }
-    let (literal, op) = if binder_path(left, &bind.name) {
-        (right, op)
-    } else if binder_path(right, &bind.name) {
-        (left, op.flipped())
-    } else {
-        return Err(unsupported(PAYLOAD_LITERAL));
-    };
     let Some(value) = int_literal(literal, &bind.ty) else {
         return Err(unsupported(PAYLOAD_LITERAL));
     };
@@ -7382,6 +7682,49 @@ fn payload_order(
         side: bind.side,
         op,
         value,
+    })
+}
+
+/// The binder this expression names, stepped into a struct field when it reads one.
+fn projected_bind(expr: &RustExpr, binds: &[PayloadBind]) -> Option<PayloadBind> {
+    binds.iter().find_map(|bind| project_one(expr, bind))
+}
+
+fn project_one(expr: &RustExpr, bind: &PayloadBind) -> Option<PayloadBind> {
+    match strip_expr(expr) {
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            project_one(&unary.expr, bind)
+        }
+        RustExpr::Reference(reference) if reference.attrs.is_empty() => {
+            project_one(&reference.expr, bind)
+        }
+        RustExpr::Path(_) if binder_path(expr, &bind.name) => Some(bind.clone()),
+        RustExpr::Field(field) if field.attrs.is_empty() => project_field(field, bind),
+        _ => None,
+    }
+}
+
+fn project_field(field: &syn::ExprField, bind: &PayloadBind) -> Option<PayloadBind> {
+    let Ty::Record { fields, .. } = &bind.ty else {
+        return None;
+    };
+    if !binder_path(&field.base, &bind.name) {
+        return None;
+    }
+    let syn::Member::Named(member) = &field.member else {
+        return None;
+    };
+    let name = member.to_string();
+    let index = fields
+        .iter()
+        .position(|(field_name, _)| same_name(field_name, &name))?;
+    let (_, ty) = fields.get(index)?;
+    let nest = PayloadNest::Struct(u8::try_from(index).ok()?);
+    Some(PayloadBind {
+        param: bind.param,
+        name: bind.name.clone(),
+        side: bind.side.with_nest(nest),
+        ty: ty.clone(),
     })
 }
 
@@ -8237,7 +8580,8 @@ fn literal_value(expr: &RustExpr, ty: &Ty, within_domain: bool) -> Option<Value>
         },
         Ty::Option(_) if ty.is_flat_option() => flat_option_literal(expr, ty),
         Ty::Option(_) if ty.is_nested_option_int() => nest_int_literal(expr, ty),
-        Ty::Slice { .. } | Ty::Option(_) | Ty::Result { .. } | Ty::Unit | Ty::Record { .. } => None,
+        Ty::Record { .. } => record_literal(expr, ty),
+        Ty::Slice { .. } | Ty::Option(_) | Ty::Result { .. } | Ty::Unit => None,
     }
 }
 
@@ -8965,13 +9309,94 @@ fn enum_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
 }
 
 /// A field literal, including `String::from` and `"..." .to_string()` for a string field.
+///
+/// `Box::new(...)` is peeled. The type was already stored without `Box`.
 fn field_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+    if let Some(inner) = box_new_arg(expr) {
+        return field_literal(inner, ty);
+    }
     if ty.is_str_carrier()
         && let Some(value) = owned_string_literal(expr)
     {
         return Some(value);
     }
     carried_literal(expr, ty)
+}
+
+/// The argument of `Box::new(...)`, including a turbofish on `Box` or `new`.
+///
+/// `std::boxed::Box::new` is left unread: this peel is the transparent
+/// `Box` the payload type already erased.
+fn box_new_arg(expr: &RustExpr) -> Option<&RustExpr> {
+    let RustExpr::Call(call) = strip_expr(expr) else {
+        return None;
+    };
+    if !call.attrs.is_empty() || call.args.len() != 1 {
+        return None;
+    }
+    let RustExpr::Path(path) = call.func.as_ref() else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 2 {
+        return None;
+    }
+    let mut segments = path.path.segments.iter();
+    let outer = segments.next()?;
+    let method = segments.next()?;
+    if outer.ident != "Box" || method.ident != "new" {
+        return None;
+    }
+    call.args.first()
+}
+
+/// `Name { field: literal, ... }` in any field order, with no `..`.
+fn record_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+    let Ty::Record {
+        name,
+        fields,
+        form: RecordForm::Struct,
+    } = ty
+    else {
+        return None;
+    };
+    let RustExpr::Struct(literal) = strip_expr(expr) else {
+        return None;
+    };
+    if literal.dot2_token.is_some()
+        || literal.rest.is_some()
+        || !literal.attrs.is_empty()
+        || literal.qself.is_some()
+        || literal.fields.len() != fields.len()
+    {
+        return None;
+    }
+    let ident = literal.path.get_ident()?;
+    if !same_name(&ident.to_string(), name) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    for (field_name, field_ty) in fields {
+        let mut found = None;
+        for field in &literal.fields {
+            let syn::Member::Named(member) = &field.member else {
+                return None;
+            };
+            if !same_name(&member.to_string(), field_name) {
+                continue;
+            }
+            if found.is_some() || !field.attrs.is_empty() {
+                return None;
+            }
+            found = Some(&field.expr);
+        }
+        let expr = found?;
+        values.push((field_name.clone(), field_literal(expr, field_ty)?));
+    }
+    Some(Value::Record {
+        name: name.clone(),
+        fields: values,
+        form: RecordForm::Struct,
+    })
 }
 
 /// A string literal, or the same text written with `String::from` / `to_string` / `to_owned`.
@@ -10446,7 +10871,8 @@ fn input_value(argument: &RustExpr, ty: &Ty) -> Option<Value> {
         Ty::Option(_) if ty.is_flat_option() => flat_option_literal(argument, ty),
         Ty::Result { ok, err } => result_literal(argument, ok, err),
         Ty::Unit => unit_literal(argument).then_some(Value::Unit),
-        Ty::Slice { .. } | Ty::Option(_) | Ty::Record { .. } => None,
+        Ty::Record { .. } => record_literal(argument, ty),
+        Ty::Slice { .. } | Ty::Option(_) => None,
     }
 }
 

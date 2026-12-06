@@ -351,13 +351,22 @@ fn payloads_outside_this_phase_name_their_reasons() {
         "enum Inner { A } enum Outer { B(Inner) } fn f(e: Outer) -> bool { true }",
         "f",
     );
+    nested.expect("a one-level unit enum payload is readable");
+    let deep = parse_implementation(
+        "enum Kind { A } enum Mid { Wrap(Kind) } enum Outer { One(Mid) } fn f(e: Outer) -> bool { true }",
+        "f",
+    );
     let FrontendError::Unsupported(reason) =
-        nested.expect_err("a nested enum payload must be rejected")
+        deep.expect_err("a payload nested two levels must be rejected")
     else {
-        panic!("nested payload must be unsupported");
+        panic!("a payload nested two levels must be unsupported");
     };
     assert!(
-        reason.contains("integer, bool, char, &str, or String"),
+        reason.contains("declared payload type `Mid` is nested more than one level"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("integer, bool, char, &str, or String"),
         "{reason}"
     );
 }

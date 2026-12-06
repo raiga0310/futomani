@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::contract::{DiagnosticStatus, TestCase};
 use crate::depend::{self, IndexPlan};
 use crate::ir::{
-    Arith, Body, CmpOp, ElementPred, Expr, FloatPoint, PayloadSide, QuantKind, RecordForm, RemKind,
-    Signature, TagKind, Ty, Value, ValueExpr, arith_is_constant, render_arith, render_element_pred,
-    render_sequence,
+    Arith, Body, CmpOp, ElementPred, Expr, FloatPoint, PayloadNest, PayloadSide, QuantKind,
+    RecordForm, RemKind, Signature, TagKind, Ty, Value, ValueExpr, arith_is_constant,
+    enum_field_value, render_arith, render_element_pred, render_sequence,
 };
 use crate::semantics::eval;
 use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
@@ -2083,15 +2083,31 @@ fn sum_observed(collected: &Collected, index: usize) -> bool {
 }
 
 /// A payload axis is added only for fields the body reads.
+///
+/// A nested read counts: `n > 0` inside `Tok::Num(n)` never names the
+/// outer field by itself, and dropping that read would leave only the
+/// variant axis.
 fn enum_payload_observed(ty: &Ty, index: usize, collected: &Collected) -> bool {
-    let Ty::Enum { variants, .. } = ty else {
+    if !matches!(ty, Ty::Enum { .. }) {
         return false;
-    };
-    variants.iter().enumerate().any(|(ordinal, variant)| {
-        variant.payload.iter().enumerate().any(|(field, _)| {
-            enum_side(ordinal, field).is_some_and(|side| payload_observed(collected, index, side))
-        })
-    })
+    }
+    let on_enum = |side: PayloadSide| matches!(side, PayloadSide::Enum { .. });
+    collected
+        .payload_flips
+        .keys()
+        .any(|(param, side)| *param == index && on_enum(*side))
+        || collected
+            .payload_finite
+            .iter()
+            .any(|(param, side)| *param == index && on_enum(*side))
+        || collected
+            .payload_strings
+            .keys()
+            .any(|(param, side)| *param == index && on_enum(*side))
+        || collected
+            .payload_read
+            .iter()
+            .any(|(param, side)| *param == index && on_enum(*side))
 }
 
 /// The variant axis, one guarded axis per observed field, then field-equality axes.
@@ -2116,28 +2132,46 @@ fn build_enum_axes(
             let Ok(field_index) = u8::try_from(field) else {
                 continue;
             };
-            let side = PayloadSide::Enum {
-                variant: side_index,
-                field: field_index,
-            };
-            if !payload_observed(collected, index, side) {
+            if !field_observed(collected, index, side_index, field_index) {
                 continue;
             }
-            let axis_name = payload_axis_name(name, &variant.name, variant.payload.len(), field);
             let guard = AxisGuard {
                 axis: origin,
                 cells: vec![ordinal],
             };
-            let payload_axis = if payload.is_int() {
-                integer_payload_axis(index, &axis_name, payload, side, guard, collected)?
-            } else if payload.is_char() {
-                char_payload_axis(index, &axis_name, side, guard, collected)?
-            } else if payload.is_str_carrier() {
-                string_payload_axis(index, &axis_name, side, guard, collected)
-            } else {
-                finite_payload_axis(index, &axis_name, payload, side, guard)
+            let ctx = PayloadAxisCtx {
+                index,
+                param: name,
+                variant,
+                field,
+                field_index,
+                side_index,
+                collected,
             };
-            axes.push(payload_axis);
+            if let Ty::Enum {
+                variants: inner, ..
+            } = payload
+            {
+                push_enum_payload_axes(&mut axes, &ctx, inner, payload, guard)?;
+                continue;
+            }
+            if let Ty::Record {
+                fields,
+                form: RecordForm::Struct,
+                ..
+            } = payload
+            {
+                push_struct_payload_axes(&mut axes, &ctx, fields, &guard)?;
+                continue;
+            }
+            let side = PayloadSide::enum_field(side_index, field_index);
+            if !payload_observed(collected, index, side) {
+                continue;
+            }
+            let axis_name = payload_axis_name(name, &variant.name, variant.payload.len(), field);
+            axes.push(scalar_payload_axis(
+                index, &axis_name, payload, side, guard, collected,
+            )?);
         }
     }
     for &(param, left, right) in &collected.payload_relations {
@@ -2153,11 +2187,169 @@ fn build_enum_axes(
     Ok(axes)
 }
 
-fn enum_side(ordinal: usize, field: usize) -> Option<PayloadSide> {
-    Some(PayloadSide::Enum {
-        variant: u8::try_from(ordinal).ok()?,
-        field: u8::try_from(field).ok()?,
-    })
+fn field_observed(collected: &Collected, index: usize, variant: u8, field: u8) -> bool {
+    let on_field = |side: PayloadSide| {
+        matches!(
+            side,
+            PayloadSide::Enum {
+                variant: found,
+                field: found_field,
+                ..
+            } if found == variant && found_field == field
+        )
+    };
+    collected
+        .payload_flips
+        .keys()
+        .any(|(param, side)| *param == index && on_field(*side))
+        || collected
+            .payload_finite
+            .iter()
+            .any(|(param, side)| *param == index && on_field(*side))
+        || collected
+            .payload_strings
+            .keys()
+            .any(|(param, side)| *param == index && on_field(*side))
+        || collected
+            .payload_read
+            .iter()
+            .any(|(param, side)| *param == index && on_field(*side))
+}
+
+fn scalar_payload_axis(
+    index: usize,
+    name: &str,
+    payload: &Ty,
+    side: PayloadSide,
+    guard: AxisGuard,
+    collected: &Collected,
+) -> Result<Axis, Limit> {
+    if payload.is_int() {
+        integer_payload_axis(index, name, payload, side, guard, collected)
+    } else if payload.is_char() {
+        char_payload_axis(index, name, side, guard, collected)
+    } else if payload.is_str_carrier() {
+        Ok(string_payload_axis(index, name, side, guard, collected))
+    } else {
+        Ok(finite_payload_axis(index, name, payload, side, guard))
+    }
+}
+
+/// One outer payload field while its axes are built.
+struct PayloadAxisCtx<'a> {
+    index: usize,
+    param: &'a str,
+    variant: &'a crate::ir::EnumVariant,
+    field: usize,
+    field_index: u8,
+    side_index: u8,
+    collected: &'a Collected,
+}
+
+/// The inner enum's variant axis, then one axis per inner field the body reads.
+fn push_enum_payload_axes(
+    axes: &mut Vec<Axis>,
+    ctx: &PayloadAxisCtx<'_>,
+    inner: &[crate::ir::EnumVariant],
+    payload: &Ty,
+    guard: AxisGuard,
+) -> Result<(), Limit> {
+    let axis_name = payload_axis_name(
+        ctx.param,
+        &ctx.variant.name,
+        ctx.variant.payload.len(),
+        ctx.field,
+    );
+    let side = PayloadSide::enum_field(ctx.side_index, ctx.field_index);
+    let variant_axis = axes.len();
+    axes.push(finite_payload_axis(
+        ctx.index, &axis_name, payload, side, guard,
+    ));
+    for (ordinal, inner_variant) in inner.iter().enumerate() {
+        let Ok(inner_index) = u8::try_from(ordinal) else {
+            continue;
+        };
+        for (inner_field, inner_ty) in inner_variant.payload.iter().enumerate() {
+            let Ok(inner_field_index) = u8::try_from(inner_field) else {
+                continue;
+            };
+            let nested = side.with_nest(PayloadNest::Enum {
+                variant: inner_index,
+                field: inner_field_index,
+            });
+            if !payload_observed(ctx.collected, ctx.index, nested) {
+                continue;
+            }
+            let nested_name = nested_enum_axis_name(
+                &axis_name,
+                &inner_variant.name,
+                inner_variant.payload.len(),
+                inner_field,
+            );
+            let inner_guard = AxisGuard {
+                axis: variant_axis,
+                cells: vec![ordinal],
+            };
+            axes.push(scalar_payload_axis(
+                ctx.index,
+                &nested_name,
+                inner_ty,
+                nested,
+                inner_guard,
+                ctx.collected,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn nested_enum_axis_name(base: &str, variant: &str, fields: usize, field: usize) -> String {
+    if fields == 1 {
+        format!("{base}.{variant}")
+    } else {
+        format!("{base}.{variant}.{field}")
+    }
+}
+
+/// One axis per struct field the body reads, under the outer variant.
+fn push_struct_payload_axes(
+    axes: &mut Vec<Axis>,
+    ctx: &PayloadAxisCtx<'_>,
+    fields: &[(String, Ty)],
+    guard: &AxisGuard,
+) -> Result<(), Limit> {
+    let side = PayloadSide::enum_field(ctx.side_index, ctx.field_index);
+    for (struct_index, (field_name, field_ty)) in fields.iter().enumerate() {
+        let Ok(struct_field) = u8::try_from(struct_index) else {
+            continue;
+        };
+        let nested = side.with_nest(PayloadNest::Struct(struct_field));
+        if !payload_observed(ctx.collected, ctx.index, nested) {
+            continue;
+        }
+        let axis_name = format!("{}.{field_name}", payload_axis_name_base(ctx));
+        axes.push(scalar_payload_axis(
+            ctx.index,
+            &axis_name,
+            field_ty,
+            nested,
+            AxisGuard {
+                axis: guard.axis,
+                cells: guard.cells.clone(),
+            },
+            ctx.collected,
+        )?);
+    }
+    Ok(())
+}
+
+fn payload_axis_name_base(ctx: &PayloadAxisCtx<'_>) -> String {
+    payload_axis_name(
+        ctx.param,
+        &ctx.variant.name,
+        ctx.variant.payload.len(),
+        ctx.field,
+    )
 }
 
 /// A single field keeps `{param}.{variant}`. Later fields are numbered.
@@ -2203,6 +2395,7 @@ fn payload_relation_axis(
     let PayloadSide::Enum {
         variant,
         field: left_field,
+        nest: None,
     } = left
     else {
         return None;
@@ -2210,6 +2403,7 @@ fn payload_relation_axis(
     let PayloadSide::Enum {
         variant: right_variant,
         field: right_field,
+        nest: None,
     } = right
     else {
         return None;
@@ -2461,7 +2655,15 @@ fn default_payload(ty: &Ty) -> Value {
         Ty::Str | Ty::String => Value::Str(String::new()),
         Ty::Char => Value::Char('\0'),
         Ty::Float { width } => Value::Float(FloatPoint::zero(*width)),
-        Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } | Ty::Record { .. } => Value::Unit,
+        Ty::Record { name, fields, form } => Value::Record {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(field_name, field_ty)| (field_name.clone(), default_payload(field_ty)))
+                .collect(),
+            form: *form,
+        },
+        Ty::Unit | Ty::Slice { .. } | Ty::Result { .. } => Value::Unit,
     }
 }
 
@@ -2490,32 +2692,144 @@ fn wrap_payload_for(ty: Option<&Ty>, side: PayloadSide, value: &Value) -> Value 
         },
         PayloadSide::Ok => Value::Ok(Box::new(value.clone())),
         PayloadSide::Err => Value::Err(Box::new(value.clone())),
-        PayloadSide::Enum { variant, field } => fresh_enum_payload(ty, variant, field, value),
+        PayloadSide::Enum {
+            variant,
+            field,
+            nest: None,
+        } => fresh_enum_payload(ty, variant, field, value),
+        PayloadSide::Enum { nest: Some(_), .. } => value.clone(),
     }
 }
 
 /// Writes one field of an enum value, keeping sibling fields already chosen.
 fn place_payload(slot: &mut Option<Value>, ty: Option<&Ty>, side: PayloadSide, value: &Value) {
-    let PayloadSide::Enum { variant, field } = side else {
+    let PayloadSide::Enum {
+        variant,
+        field,
+        nest,
+    } = side
+    else {
         *slot = Some(wrap_payload_for(ty, side, value));
         return;
     };
+    match nest {
+        None => place_enum_field(slot, ty, variant, field, value),
+        Some(PayloadNest::Struct(index)) => {
+            place_struct_field(slot, ty, variant, field, index, value);
+        }
+        Some(PayloadNest::Enum {
+            variant: inner,
+            field: inner_field,
+        }) => place_inner_enum(slot, ty, variant, field, inner, inner_field, value),
+    }
+}
+
+fn place_enum_field(
+    slot: &mut Option<Value>,
+    ty: Option<&Ty>,
+    variant: u8,
+    field: u8,
+    value: &Value,
+) {
     let Some((path, defaults)) = enum_shell(ty, variant) else {
         *slot = Some(value.clone());
         return;
     };
-    let mut payloads = match slot.take() {
-        Some(Value::WithPayload {
-            path: held,
-            payloads,
-        }) if held == path && payloads.len() == defaults.len() => payloads,
-        _ => defaults,
-    };
+    let mut payloads = take_payloads(slot, &path, defaults.len()).unwrap_or(defaults);
     let stored = store_field(ty, variant, field, value);
     if let Some(place) = payloads.get_mut(usize::from(field)) {
         *place = stored;
     }
     *slot = Some(Value::WithPayload { path, payloads });
+}
+
+fn place_struct_field(
+    slot: &mut Option<Value>,
+    ty: Option<&Ty>,
+    variant: u8,
+    field: u8,
+    index: u8,
+    value: &Value,
+) {
+    let Some((path, defaults)) = enum_shell(ty, variant) else {
+        *slot = Some(value.clone());
+        return;
+    };
+    let mut payloads = take_payloads(slot, &path, defaults.len()).unwrap_or(defaults);
+    let field_ty =
+        enum_field_ty(ty, variant, field).and_then(|record| record_field_ty(record, index));
+    let stored = coerce_stored(field_ty, value);
+    if let Some(Value::Record { fields, .. }) = payloads.get_mut(usize::from(field))
+        && let Some((_, field_value)) = fields.get_mut(usize::from(index))
+    {
+        *field_value = stored;
+    }
+    *slot = Some(Value::WithPayload { path, payloads });
+}
+
+fn place_inner_enum(
+    slot: &mut Option<Value>,
+    ty: Option<&Ty>,
+    variant: u8,
+    field: u8,
+    inner_variant: u8,
+    inner_field: u8,
+    value: &Value,
+) {
+    let Some((path, defaults)) = enum_shell(ty, variant) else {
+        *slot = Some(value.clone());
+        return;
+    };
+    let mut payloads = take_payloads(slot, &path, defaults.len()).unwrap_or(defaults);
+    let inner_ty = enum_field_ty(ty, variant, field);
+    let Some((inner_path, inner_defaults)) = enum_shell(inner_ty, inner_variant) else {
+        *slot = Some(Value::WithPayload { path, payloads });
+        return;
+    };
+    let mut inner_payloads = match payloads.get(usize::from(field)) {
+        Some(Value::WithPayload {
+            path: held,
+            payloads: inner,
+        }) if held == &inner_path && inner.len() == inner_defaults.len() => inner.clone(),
+        _ => inner_defaults,
+    };
+    let stored = coerce_stored(enum_field_ty(inner_ty, inner_variant, inner_field), value);
+    if let Some(place) = inner_payloads.get_mut(usize::from(inner_field)) {
+        *place = stored;
+    }
+    if let Some(place) = payloads.get_mut(usize::from(field)) {
+        *place = Value::WithPayload {
+            path: inner_path,
+            payloads: inner_payloads,
+        };
+    }
+    *slot = Some(Value::WithPayload { path, payloads });
+}
+
+fn take_payloads(slot: &mut Option<Value>, path: &str, len: usize) -> Option<Vec<Value>> {
+    match slot.take() {
+        Some(Value::WithPayload {
+            path: held,
+            payloads,
+        }) if held == path && payloads.len() == len => Some(payloads),
+        _ => None,
+    }
+}
+
+fn record_field_ty(ty: &Ty, index: u8) -> Option<&Ty> {
+    let Ty::Record { fields, .. } = ty else {
+        return None;
+    };
+    fields.get(usize::from(index)).map(|(_, field_ty)| field_ty)
+}
+
+fn coerce_stored(field_ty: Option<&Ty>, value: &Value) -> Value {
+    match (field_ty, value) {
+        (Some(Ty::Char), Value::Int(code)) => {
+            crate::ir::scalar_char(*code).map_or_else(|| value.clone(), Value::Char)
+        }
+        _ => value.clone(),
+    }
 }
 
 /// A fresh tuple variant whose `field` holds `value` and the others hold defaults.
@@ -2572,10 +2886,14 @@ fn adjust_payload_relation(
 ) {
     let (
         PayloadSide::Enum {
-            field: left_field, ..
+            field: left_field,
+            nest: None,
+            ..
         },
         PayloadSide::Enum {
-            field: right_field, ..
+            field: right_field,
+            nest: None,
+            ..
         },
     ) = (left, right)
     else {
@@ -3795,8 +4113,8 @@ fn payload_projection(value: &Value, side: PayloadSide) -> Option<Value> {
         (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
             Some(payload.as_ref().clone())
         }
-        (PayloadSide::Enum { field, .. }, Value::WithPayload { payloads, .. }) => {
-            payloads.get(usize::from(field)).cloned()
+        (PayloadSide::Enum { field, nest, .. }, Value::WithPayload { .. }) => {
+            enum_field_value(value, field, nest).cloned()
         }
         _ => None,
     }

@@ -21,7 +21,9 @@ pub struct EnumVariant {
     pub name: String,
     /// Tuple payload fields, in source order. Empty for a unit variant.
     ///
-    /// Each field is an integer, `bool`, `char`, `&str`, or `String`.
+    /// A field is an integer, `bool`, `char`, `&str`, `String`, a declared
+    /// enum or struct one level down, or `Box` of one of those. `Box` is
+    /// not stored: the field keeps the inner type.
     pub payload: Vec<Ty>,
 }
 
@@ -1699,6 +1701,23 @@ pub enum TagKind {
     Err,
 }
 
+/// One step inside a declared enum or struct payload.
+///
+/// Declared payloads nest one level. This step is that level: a field of
+/// a struct payload, or a field of one variant of an enum payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum PayloadNest {
+    /// Field of a declared struct payload, in declaration order.
+    Struct(u8),
+    /// Field of one variant of a declared enum payload.
+    Enum {
+        /// Inner variant index in declaration order.
+        variant: u8,
+        /// Field index inside that inner variant.
+        field: u8,
+    },
+}
+
 /// Which payload of an `Option`, a `Result`, or an enum variant a predicate reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum PayloadSide {
@@ -1714,7 +1733,69 @@ pub enum PayloadSide {
         variant: u8,
         /// Field index inside that variant.
         field: u8,
+        /// A step inside a declared payload. `None` is the field itself.
+        nest: Option<PayloadNest>,
     },
+}
+
+impl PayloadSide {
+    /// The field of an enum variant, with no further step.
+    #[must_use]
+    pub(crate) fn enum_field(variant: u8, field: u8) -> Self {
+        Self::Enum {
+            variant,
+            field,
+            nest: None,
+        }
+    }
+
+    /// This side, stepped into a declared payload.
+    ///
+    /// A side that is not an enum field is returned unchanged.
+    #[must_use]
+    pub(crate) fn with_nest(self, nest: PayloadNest) -> Self {
+        match self {
+            Self::Enum { variant, field, .. } => Self::Enum {
+                variant,
+                field,
+                nest: Some(nest),
+            },
+            other => other,
+        }
+    }
+}
+
+/// The value named by one enum-payload side.
+///
+/// `None` when `value` is not that variant, or the nest names a field the
+/// value does not carry.
+#[must_use]
+pub(crate) fn enum_field_value(
+    value: &Value,
+    field: u8,
+    nest: Option<PayloadNest>,
+) -> Option<&Value> {
+    let Value::WithPayload { payloads, .. } = value else {
+        return None;
+    };
+    let outer = payloads.get(usize::from(field))?;
+    match nest {
+        None => Some(outer),
+        Some(PayloadNest::Struct(index)) => {
+            let Value::Record { fields, .. } = outer else {
+                return None;
+            };
+            fields
+                .get(usize::from(index))
+                .map(|(_, field_value)| field_value)
+        }
+        Some(PayloadNest::Enum { field: inner, .. }) => {
+            let Value::WithPayload { payloads, .. } = outer else {
+                return None;
+            };
+            payloads.get(usize::from(inner))
+        }
+    }
 }
 
 /// An ordering comparison between an integer parameter and a literal.
@@ -2014,7 +2095,22 @@ fn payload_label(params: &[String], param: usize, side: PayloadSide) -> String {
         PayloadSide::Some => "Some".to_owned(),
         PayloadSide::Ok => "Ok".to_owned(),
         PayloadSide::Err => "Err".to_owned(),
-        PayloadSide::Enum { variant, field } => format!("variant {variant} field {field}"),
+        PayloadSide::Enum {
+            variant,
+            field,
+            nest,
+        } => match nest {
+            None => format!("variant {variant} field {field}"),
+            Some(PayloadNest::Struct(index)) => {
+                format!("variant {variant} field {field} struct field {index}")
+            }
+            Some(PayloadNest::Enum {
+                variant: inner,
+                field: inner_field,
+            }) => {
+                format!("variant {variant} field {field} inner variant {inner} field {inner_field}")
+            }
+        },
     };
     format!("{name} {tag}")
 }

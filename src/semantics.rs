@@ -1,6 +1,8 @@
 //! Evaluates the IR and enumerates input domains in a fixed order.
 
-use crate::ir::{Arith, ArithOp, Expr, PayloadSide, RemKind, TagKind, Ty, Value, ValueExpr};
+use crate::ir::{
+    Arith, ArithOp, Expr, PayloadSide, RemKind, TagKind, Ty, Value, ValueExpr, enum_field_value,
+};
 use crate::slice::{self, is_sorted};
 
 /// Evaluate an expression whose variable indices are valid for the supplied inputs.
@@ -139,7 +141,7 @@ fn eval_observed(expr: &Expr, inputs: &[Value]) -> bool {
             payload_int(inputs, *param, *side) == Some(*value)
         }
         Expr::PayloadIs { param, side, value } => {
-            payload_value(inputs, *param, *side).is_some_and(|payload| payload == value)
+            payload_value(inputs, *param, *side).is_some_and(|payload| value.covers(payload))
         }
         Expr::PayloadSame {
             param,
@@ -265,8 +267,8 @@ fn payload_int(inputs: &[Value], param: usize, side: PayloadSide) -> Option<i128
                 _ => None,
             }
         }
-        (PayloadSide::Enum { field, .. }, Value::WithPayload { payloads, .. }) => {
-            match payloads.get(usize::from(field))? {
+        (PayloadSide::Enum { field, nest, .. }, value @ Value::WithPayload { .. }) => {
+            match enum_field_value(value, field, nest)? {
                 Value::Int(payload) => Some(*payload),
                 Value::Char(ch) => Some(crate::ir::code_point(*ch)),
                 _ => None,
@@ -294,8 +296,8 @@ fn payload_value(inputs: &[Value], param: usize, side: PayloadSide) -> Option<&V
         (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
             Some(payload)
         }
-        (PayloadSide::Enum { field, .. }, Value::WithPayload { payloads, .. }) => {
-            payloads.get(usize::from(field))
+        (PayloadSide::Enum { field, nest, .. }, value @ Value::WithPayload { .. }) => {
+            enum_field_value(value, field, nest)
         }
         (PayloadSide::Enum { .. } | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => {
             None

@@ -431,17 +431,28 @@ fn enum_match_body_conforms_and_keeps_candidate_checks() {
 
 #[test]
 fn enum_declaration_restrictions_are_enforced() {
+    let variants = (0..65)
+        .map(|index| format!("V{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide = format!("enum E {{ {variants} }} fn f(e: E) -> bool {{ true }}");
     for source in [
-        // A variant with a payload.
-        "enum E { A(u8) } fn f(e: E) -> bool { true }",
-        // Nine variants, above the cap of eight.
-        "enum E { A, B, C, D, F, G, H, I, J } fn f(e: E) -> bool { true }",
-        // An explicit discriminant.
-        "enum E { A = 1, B } fn f(e: E) -> bool { true }",
         // No variants at all.
         "enum E {} fn f(e: E) -> bool { true }",
-        // Generics stay rejected. Visibility and attributes do not.
+        // Generics stay rejected.
         "enum E<T> { A } fn f(e: E<bool>) -> bool { true }",
+        // A struct variant stays out.
+        "enum E { A { x: i32 } } fn f(e: E) -> bool { true }",
+        // A non-literal discriminant stays out.
+        "enum E { A = 1 + 2, B } fn f(e: E) -> bool { true }",
+        // String payloads stay out.
+        "enum E { A(&str) } fn f(e: E) -> bool { true }",
+        "enum E { A(String) } fn f(e: E) -> bool { true }",
+        // Nested and multi-field payloads stay out.
+        "enum E { A(Vec<i32>) } fn f(e: E) -> bool { true }",
+        "enum E { A(i32, bool) } fn f(e: E) -> bool { true }",
+        // Sixty-five variants is past the cap of 64.
+        wide.as_str(),
     ] {
         assert!(
             matches!(
@@ -449,6 +460,24 @@ fn enum_declaration_restrictions_are_enforced() {
                 Err(FrontendError::Unsupported(_))
             ),
             "source must be unsupported: {source}"
+        );
+    }
+}
+
+#[test]
+fn widened_enum_shapes_and_zero_arity_are_accepted() {
+    for source in [
+        "enum E { A(u8) } fn f(e: E) -> bool { true }",
+        "enum E { A, B, C, D, F, G, H, I, J } fn f(e: E) -> bool { true }",
+        "enum E { A = 1, B = -2 } fn f(e: E) -> bool { true }",
+        "fn f() -> bool { true }",
+    ] {
+        let implementation = parse_implementation(source, "f")
+            .unwrap_or_else(|error| panic!("source must be accepted: {source}\n{error}"));
+        assert!(
+            implementation.body.is_ok(),
+            "{source}: {:?}",
+            implementation.body
         );
     }
 }

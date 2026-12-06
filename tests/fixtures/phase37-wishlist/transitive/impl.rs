@@ -1,5 +1,5 @@
 pub enum Tok {
-    Num(i32),
+    Num { value: i32 },
     Word,
 }
 

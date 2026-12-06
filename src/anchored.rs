@@ -526,7 +526,9 @@ fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
                 collect_value(field, collected);
             }
         }
-        ValueExpr::Ctor { payload, .. } => collect_value(payload, collected),
+        ValueExpr::Ctor { payload, .. } | ValueExpr::EnumCtor { payload, .. } => {
+            collect_value(payload, collected);
+        }
     }
 }
 
@@ -715,6 +717,9 @@ fn build_axes(
         } else if is_sum_param(ty) {
             let origin = axes.len();
             axes.extend(build_sum_axes(origin, index, name, ty, collected)?);
+        } else if enum_payload_observed(ty, index, collected) {
+            let origin = axes.len();
+            axes.extend(build_enum_axes(origin, index, name, ty, collected)?);
         } else {
             axes.push(build_axis(index, name, ty, collected)?);
         }
@@ -1955,6 +1960,109 @@ fn sum_observed(collected: &Collected, index: usize) -> bool {
             .any(|(param, _)| *param == index)
 }
 
+/// A payload axis is added only for variants whose payload the body reads.
+fn enum_payload_observed(ty: &Ty, index: usize, collected: &Collected) -> bool {
+    let Ty::Enum { variants, .. } = ty else {
+        return false;
+    };
+    variants.iter().enumerate().any(|(ordinal, variant)| {
+        variant.payload.is_some()
+            && u8::try_from(ordinal)
+                .is_ok_and(|side| payload_observed(collected, index, PayloadSide::Enum(side)))
+    })
+}
+
+/// The variant axis, plus one guarded payload axis for each observed scalar payload.
+fn build_enum_axes(
+    origin: usize,
+    index: usize,
+    name: &str,
+    ty: &Ty,
+    collected: &Collected,
+) -> Result<Vec<Axis>, Limit> {
+    let Ty::Enum { variants, .. } = ty else {
+        return Err(Limit::Extraction(
+            "only an enum parameter has variant payload axes".into(),
+        ));
+    };
+    let mut axes = vec![discrete_axis(index, name, ty.values())];
+    for (ordinal, variant) in variants.iter().enumerate() {
+        let Some(payload) = &variant.payload else {
+            continue;
+        };
+        let Ok(side_index) = u8::try_from(ordinal) else {
+            continue;
+        };
+        let side = PayloadSide::Enum(side_index);
+        if !payload_observed(collected, index, side) {
+            continue;
+        }
+        let axis_name = format!("{name}.{}", variant.name);
+        let guard = AxisGuard {
+            axis: origin,
+            cells: vec![ordinal],
+        };
+        let payload_axis = if payload.is_int() {
+            integer_payload_axis(index, &axis_name, payload, side, guard, collected)?
+        } else if payload.is_char() {
+            char_payload_axis(index, &axis_name, side, guard, collected)?
+        } else {
+            finite_payload_axis(index, &axis_name, payload, side, guard)
+        };
+        axes.push(payload_axis);
+    }
+    Ok(axes)
+}
+
+/// `char` payload on the code-point axis, live only inside its variant.
+fn char_payload_axis(
+    index: usize,
+    name: &str,
+    side: PayloadSide,
+    guard: AxisGuard,
+    collected: &Collected,
+) -> Result<Axis, Limit> {
+    let span = crate::ir::char_span();
+    let mut flips = collected
+        .payload_flips
+        .get(&(index, side))
+        .cloned()
+        .unwrap_or_default();
+    flips.sort_unstable();
+    flips.dedup();
+    let intervals = clip_intervals(&intervals_from_flips(&flips), span);
+    let mut cells = Vec::new();
+    for interval in intervals {
+        let Some(representative) = char_representative(interval, span) else {
+            continue;
+        };
+        let order_index = cells.len();
+        cells.push(AxisCell {
+            label: render_char_interval(name, interval),
+            representative: Value::Char(representative),
+            kind: AxisKind::Integer {
+                interval,
+                order_index,
+                rem_vector: None,
+                family: None,
+            },
+        });
+    }
+    if cells.is_empty() {
+        return Err(Limit::Extraction(
+            "the char payload decomposition contained no Unicode scalar".into(),
+        ));
+    }
+    Ok(Axis {
+        name: name.to_owned(),
+        source: AxisSource::Payload { param: index, side },
+        cells,
+        rem_atoms: Vec::new(),
+        span: Some(span),
+        guard: Some(guard),
+    })
+}
+
 fn payload_observed(collected: &Collected, index: usize, side: PayloadSide) -> bool {
     collected.payload_flips.contains_key(&(index, side))
         || collected.payload_finite.contains(&(index, side))
@@ -2101,7 +2209,9 @@ fn default_payload(ty: &Ty) -> Value {
         Ty::Int { .. } => Value::Int(default_integer(ty)),
         Ty::Option(_) => Value::Option(None),
         Ty::Enum { name, variants } => {
-            let variant = variants.first().map_or("_", String::as_str);
+            let variant = variants
+                .first()
+                .map_or("_", |variant| variant.name.as_str());
             Value::Variant(format!("{name}::{variant}"))
         }
         Ty::Str | Ty::String => Value::Str(String::new()),
@@ -2136,6 +2246,28 @@ fn wrap_payload_for(ty: Option<&Ty>, side: PayloadSide, value: &Value) -> Value 
         },
         PayloadSide::Ok => Value::Ok(Box::new(value.clone())),
         PayloadSide::Err => Value::Err(Box::new(value.clone())),
+        PayloadSide::Enum(index) => enum_payload_value(ty, index, value),
+    }
+}
+
+/// Wraps a payload representative as `Enum::Variant(payload)`.
+fn enum_payload_value(ty: Option<&Ty>, index: u8, value: &Value) -> Value {
+    let Some(Ty::Enum { name, variants }) = ty else {
+        return value.clone();
+    };
+    let Some(variant) = variants.get(usize::from(index)) else {
+        return value.clone();
+    };
+    let path = format!("{name}::{}", variant.name);
+    let stored = match (variant.payload.as_ref(), value) {
+        (Some(Ty::Char), Value::Int(code)) => {
+            crate::ir::scalar_char(*code).map_or_else(|| value.clone(), Value::Char)
+        }
+        _ => value.clone(),
+    };
+    Value::WithPayload {
+        path,
+        payload: Box::new(stored),
     }
 }
 
@@ -2187,8 +2319,13 @@ fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<Prod
             continue;
         }
         let behavior = behavior_at(body, &representative, signature.params());
+        let label = if labels.is_empty() {
+            "the only point".to_owned()
+        } else {
+            labels.join(", ")
+        };
         cells.push(ProductCell {
-            label: labels.join(", "),
+            label,
             representative,
             axis_index,
             behavior,
@@ -2672,6 +2809,13 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
             Behavior::Constant(value) => Behavior::Constant(ctor.apply(payload_ty, value)),
             Behavior::Varying(text) => Behavior::Varying(format!("{}({text})", ctor.name())),
         },
+        ValueExpr::EnumCtor { path, payload } => match value_behavior(payload, inputs, params) {
+            Behavior::Constant(value) => Behavior::Constant(Value::WithPayload {
+                path: path.clone(),
+                payload: Box::new(value),
+            }),
+            Behavior::Varying(text) => Behavior::Varying(format!("{path}({text})")),
+        },
     }
 }
 
@@ -3052,6 +3196,7 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
             | Value::Err(_)
             | Value::Unit
             | Value::Variant(_)
+            | Value::WithPayload { .. }
             | Value::Int(_)
             | Value::Str(_)
             | Value::Slice(_)
@@ -3108,7 +3253,9 @@ fn payload_projection(value: &Value, side: PayloadSide) -> Option<Value> {
             PayloadSide::Some,
             Value::OptionInt(Some(number)) | Value::NestInt(Some(Some(number))),
         ) => Some(Value::Int(*number)),
-        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+        (PayloadSide::Ok, Value::Ok(payload))
+        | (PayloadSide::Err, Value::Err(payload))
+        | (PayloadSide::Enum(_), Value::WithPayload { payload, .. }) => {
             Some(payload.as_ref().clone())
         }
         _ => None,
@@ -3127,6 +3274,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Err(_)
             | Value::Unit
             | Value::Variant(_)
+            | Value::WithPayload { .. }
             | Value::Str(_)
             | Value::Slice(_)
             | Value::Fin(_)
@@ -3135,10 +3283,24 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Record { .. } => None,
         },
         AxisSource::Payload { param, side } => {
-            let Value::Int(number) = payload_projection(inputs.get(*param)?, *side)? else {
-                return None;
-            };
-            Some(number)
+            match payload_projection(inputs.get(*param)?, *side)? {
+                Value::Int(number) => Some(number),
+                Value::Char(ch) => Some(crate::ir::code_point(ch)),
+                Value::Bool(_)
+                | Value::Option(_)
+                | Value::OptionInt(_)
+                | Value::Ok(_)
+                | Value::Err(_)
+                | Value::Unit
+                | Value::Variant(_)
+                | Value::WithPayload { .. }
+                | Value::Str(_)
+                | Value::Slice(_)
+                | Value::Fin(_)
+                | Value::NestInt(_)
+                | Value::Float(_)
+                | Value::Record { .. } => None,
+            }
         }
         AxisSource::Index { param, index } => {
             let Value::Slice(elements) = inputs.get(*param)? else {
@@ -3155,6 +3317,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
                 | Value::Err(_)
                 | Value::Unit
                 | Value::Variant(_)
+                | Value::WithPayload { .. }
                 | Value::Str(_)
                 | Value::Slice(_)
                 | Value::Fin(_)
@@ -3172,6 +3335,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Err(_)
             | Value::Unit
             | Value::Variant(_)
+            | Value::WithPayload { .. }
             | Value::Int(_)
             | Value::Str(_)
             | Value::Char(_)
@@ -3190,7 +3354,7 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
 
 fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
     match &cell.kind {
-        AxisKind::Discrete => cell.representative == *value,
+        AxisKind::Discrete => cell.representative.covers(value),
         AxisKind::StringOther { excluded } => match value {
             Value::Str(text) => excluded.iter().all(|literal| literal != text),
             _ => false,
@@ -3214,6 +3378,7 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
                 | Value::Err(_)
                 | Value::Unit
                 | Value::Variant(_)
+                | Value::WithPayload { .. }
                 | Value::Str(_)
                 | Value::Slice(_)
                 | Value::Fin(_)

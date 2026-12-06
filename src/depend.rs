@@ -163,7 +163,9 @@ fn walk_value(expr: &ValueExpr, env: &BTreeMap<usize, i128>, reads: &mut Vec<Ind
                 walk_value(field, env, reads);
             }
         }
-        ValueExpr::Ctor { payload, .. } => walk_value(payload, env, reads),
+        ValueExpr::Ctor { payload, .. } | ValueExpr::EnumCtor { payload, .. } => {
+            walk_value(payload, env, reads);
+        }
         ValueExpr::Const(_) | ValueExpr::Param(_) | ValueExpr::Arith(_) => {}
     }
 }

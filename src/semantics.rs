@@ -33,7 +33,7 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
                     inputs.len()
                 );
             };
-            value == expected
+            expected.covers(value)
         }
         Expr::Cmp(index, op, expected) => {
             let Some(value) = inputs.get(*index) else {
@@ -115,6 +115,7 @@ fn integer_or_char(value: &Value) -> Option<i128> {
         | Value::Err(_)
         | Value::Unit
         | Value::Variant(_)
+        | Value::WithPayload { .. }
         | Value::Str(_)
         | Value::Slice(_)
         | Value::Fin(_)
@@ -244,13 +245,14 @@ fn payload_int(inputs: &[Value], param: usize, side: PayloadSide) -> Option<i128
             PayloadSide::Some,
             Value::OptionInt(Some(payload)) | Value::NestInt(Some(Some(payload))),
         ) => Some(*payload),
-        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
-            match payload.as_ref() {
-                Value::Int(payload) => Some(*payload),
-                _ => None,
-            }
-        }
-        _ => None,
+        (PayloadSide::Ok, Value::Ok(payload))
+        | (PayloadSide::Err, Value::Err(payload))
+        | (PayloadSide::Enum(_), Value::WithPayload { payload, .. }) => match payload.as_ref() {
+            Value::Int(payload) => Some(*payload),
+            Value::Char(ch) => Some(crate::ir::code_point(*ch)),
+            _ => None,
+        },
+        (PayloadSide::Enum(_) | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => None,
     }
 }
 
@@ -267,10 +269,10 @@ fn payload_value(inputs: &[Value], param: usize, side: PayloadSide) -> Option<&V
         );
     };
     match (side, value) {
-        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
-            Some(payload)
-        }
-        _ => None,
+        (PayloadSide::Ok, Value::Ok(payload))
+        | (PayloadSide::Err, Value::Err(payload))
+        | (PayloadSide::Enum(_), Value::WithPayload { payload, .. }) => Some(payload),
+        (PayloadSide::Enum(_) | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => None,
     }
 }
 
@@ -443,6 +445,10 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
             payload_ty,
             payload,
         } => Ok(ctor.apply(payload_ty, try_eval_value(payload, inputs)?)),
+        ValueExpr::EnumCtor { path, payload } => Ok(Value::WithPayload {
+            path: path.clone(),
+            payload: Box::new(try_eval_value(payload, inputs)?),
+        }),
     }
 }
 

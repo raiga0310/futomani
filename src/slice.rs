@@ -853,6 +853,7 @@ fn value_rank(value: &Value) -> (u128, u8, i128) {
         Value::Int(number) => (number.unsigned_abs(), u8::from(*number < 0), *number),
         Value::Option(_)
         | Value::Variant(_)
+        | Value::WithPayload { .. }
         | Value::Str(_)
         | Value::Slice(_)
         | Value::OptionInt(_)

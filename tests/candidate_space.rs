@@ -9,7 +9,7 @@
 
 use futomani::{
     candidate::{generate, generate_typed, generate_valued},
-    ir::{Expr, IntDomain, Ty, Value},
+    ir::{EnumVariant, Expr, IntDomain, Ty, Value},
     semantics::{assignments, behavior},
 };
 
@@ -68,7 +68,11 @@ fn enum_parameter_space_matches_the_option_shape() {
     let space = generate_typed(
         &[Ty::Enum {
             name: "Color".to_owned(),
-            variants: vec!["Red".to_owned(), "Green".to_owned(), "Blue".to_owned()],
+            variants: vec![
+                EnumVariant::unit("Red"),
+                EnumVariant::unit("Green"),
+                EnumVariant::unit("Blue"),
+            ],
         }],
         7,
         100_000,

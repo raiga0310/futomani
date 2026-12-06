@@ -4,6 +4,22 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.42.0 — 2026-12-06
+
+- An enum declared in the same file may have one to 64 variants. A unit
+  variant may carry an integer-literal discriminant, including a
+  negative; the value is not stored and is not an axis. A variant may
+  carry one tuple field of an integer, `bool`, or `char`. That payload
+  is an axis only inside the variant, and only when the body binds it.
+  Tests read `Tok::Num(3)`, and a match arm `Tok::Num(n) => n > 0`
+  splits that payload. `&str` and `String` payloads, struct variants,
+  nested payloads, multi-field tuples, non-literal discriminants, and
+  generics stay unsupported.
+- A function with zero parameters, free or associated, is a target.
+  Its domain is one point. With no witnessing test that point is
+  unwitnessed, the same as any other unwitnessed cell. The accepted
+  range is zero to four declared parameters.
+
 ## 0.41.0 — 2026-12-06
 
 - `Option` returns now take a payload that is `bool`, an integer, `char`,

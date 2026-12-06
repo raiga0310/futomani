@@ -103,7 +103,7 @@ fn a_struct_field_demands_the_referenced_enum() {
     let text = assert_success("transitive", "is_positive");
     assert!(text.contains("Signature: unavailable"), "{text}");
     assert!(
-        text.contains("expected unit variants without attributes or discriminants"),
+        text.contains("struct variants are unsupported"),
         "the unavailable reason should be Tok's own:\n{text}"
     );
 }

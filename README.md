@@ -341,7 +341,7 @@ name every value.
 | `Option<bool>`, `Option<integer>` | ✓ | |
 | `Option` of an enum, `()`, or `bool` | ✓ | Finite payloads; nesting up to three layers |
 | `Result<T, E>` | ✓ | Payloads are `bool`, an integer, `Option<bool>`, a declared enum, or `()` |
-| Enum declared in the same file | ✓ | One to eight unit variants; no payloads, discriminants, or generics |
+| Enum declared in the same file | ✓ | One to 64 variants. A unit variant may carry an integer-literal discriminant; the value is not an axis. One tuple field of an integer, `bool`, or `char` is an axis only inside that variant, and only when the body binds it. Struct variants, `&str` / `String` payloads, nested payloads, multi-field tuples, non-literal discriminants, and generics are ✗ |
 | Named-field struct declared in the same file | ✓ | Expands to one axis per field path. Tuple structs and unit structs are ✗ |
 | Tuple of scalars | ✓ | Tuples may nest |
 | `&T` | ✓ | Peeled to the referent. `&mut` and nested references are ✗ |
@@ -379,13 +379,13 @@ name every value.
 
 
 The frontend accepts a plain function, or an associated function
-with no receiver in a non-generic inherent impl, with one to four
-named parameters. A function with no parameters stays outside that
-range. `Self` in an associated function is read as the self type
+with no receiver in a non-generic inherent impl, with zero to four
+named parameters. A function with no parameters is a one-point domain.
+`Self` in an associated function is read as the self type
 before the signature and the body are lowered. A struct parameter expands into one analysis axis per
 field path (`p.x`, and `p.inner.x` when a field is itself a struct);
 those axes may number more than four — the declared argument count
-is what the one-to-four limit counts — and the signature line stays
+is what the zero-to-four limit counts — and the signature line stays
 the declaration. A field may be any parameter type in the table,
 including another struct. An integer field's domain is inferred
 from the body's comparisons and the tests. A generic struct may

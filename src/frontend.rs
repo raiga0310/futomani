@@ -15,10 +15,10 @@ use syn::{
 
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
-    ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, FloatPoint, FloatWidth, Function,
-    IntDomain, PayloadSide, Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, SumCtor,
-    TagKind, Ty, Value, ValueExpr, integer_carrier_gap, integer_carrier_reason,
-    integer_type_bounds, option_none, pack_option,
+    ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, EnumVariant, Expr, FloatPoint, FloatWidth,
+    Function, IntDomain, MAX_ENUM_VARIANTS, PayloadSide, Polarity, QuantKind, RecordForm, RemKind,
+    SeqForm, Signature, SumCtor, TagKind, Ty, Value, ValueExpr, integer_carrier_gap,
+    integer_carrier_reason, integer_type_bounds, option_none, pack_option, unclaimed_bound_reason,
 };
 use crate::semantics::eval;
 
@@ -306,6 +306,7 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
                         | ValueExpr::Record { .. }
                         | ValueExpr::Seq(_)
                         | ValueExpr::Ctor { .. }
+                        | ValueExpr::EnumCtor { .. }
                 ) {
                     collect_body_constants(element, values);
                 }
@@ -318,13 +319,18 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
             for (_, field) in fields {
                 if matches!(
                     field,
-                    ValueExpr::If(..) | ValueExpr::Record { .. } | ValueExpr::Ctor { .. }
+                    ValueExpr::If(..)
+                        | ValueExpr::Record { .. }
+                        | ValueExpr::Ctor { .. }
+                        | ValueExpr::EnumCtor { .. }
                 ) {
                     collect_body_constants(field, values);
                 }
             }
         }
-        ValueExpr::Ctor { payload, .. } => collect_body_constants(payload, values),
+        ValueExpr::Ctor { payload, .. } | ValueExpr::EnumCtor { payload, .. } => {
+            collect_body_constants(payload, values);
+        }
     }
 }
 
@@ -2736,32 +2742,138 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
     if !declaration.generics.params.is_empty() || declaration.generics.where_clause.is_some() {
         return Err(unsupported("expected an enum declaration without generics"));
     }
-    if declaration.variants.is_empty() || declaration.variants.len() > 8 {
-        return Err(unsupported("expected an enum with one to eight variants"));
+    if declaration.variants.is_empty() || declaration.variants.len() > MAX_ENUM_VARIANTS {
+        return Err(unsupported("expected an enum with one to 64 variants"));
     }
-    let mut variants: Vec<String> = Vec::with_capacity(declaration.variants.len());
+    let mut variants = Vec::with_capacity(declaration.variants.len());
     for variant in &declaration.variants {
         if variant
             .attrs
             .iter()
             .any(|attr| !ignored_item_attribute(attr))
-            || !matches!(variant.fields, Fields::Unit)
-            || variant.discriminant.is_some()
         {
-            return Err(unsupported(
-                "expected unit variants without attributes or discriminants",
-            ));
+            return Err(unsupported("attributes on enum variants are unsupported"));
         }
         let name = variant.ident.to_string();
-        if variants.iter().any(|other| same_name(other, &name)) {
+        if variants
+            .iter()
+            .any(|other: &EnumVariant| same_name(&other.name, &name))
+        {
             return Err(unsupported(format!("duplicate variant name `{name}`")));
         }
-        variants.push(name);
+        let payload = enum_variant_payload(variant, &name)?;
+        variants.push(EnumVariant { name, payload });
     }
     Ok(Ty::Enum {
         name: declaration.ident.to_string(),
         variants,
     })
+}
+
+/// The scalar payload of one variant, or `None` for a unit variant.
+///
+/// An integer literal discriminant on a unit variant is accepted and
+/// ignored: the variant stays a symbol. Anything else is a reason.
+fn enum_variant_payload(variant: &syn::Variant, name: &str) -> Result<Option<Ty>, FrontendError> {
+    match &variant.fields {
+        Fields::Unit => {
+            if let Some((_, expr)) = &variant.discriminant
+                && !integer_discriminant_expr(expr)
+            {
+                return Err(unsupported("expected an integer literal discriminant"));
+            }
+            Ok(None)
+        }
+        Fields::Named(_) => Err(unsupported("struct variants are unsupported")),
+        Fields::Unnamed(fields) => {
+            if variant.discriminant.is_some() {
+                return Err(unsupported(
+                    "discriminants are supported on unit variants only",
+                ));
+            }
+            let mut unnamed = fields.unnamed.iter();
+            let (Some(field), None) = (unnamed.next(), unnamed.next()) else {
+                return Err(unsupported("a tuple variant must have one field"));
+            };
+            if field.attrs.iter().any(|attr| !ignored_item_attribute(attr)) {
+                return Err(unsupported("attributes on enum variants are unsupported"));
+            }
+            Ok(Some(scalar_payload_type(&field.ty, name)?))
+        }
+    }
+}
+
+/// An integer literal, including a negated integer literal.
+fn integer_discriminant_expr(expr: &RustExpr) -> bool {
+    match expr {
+        RustExpr::Lit(lit) => matches!(lit.lit, Lit::Int(_)),
+        RustExpr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => {
+            integer_discriminant_expr(&unary.expr)
+        }
+        RustExpr::Paren(paren) => integer_discriminant_expr(&paren.expr),
+        RustExpr::Group(group) => integer_discriminant_expr(&group.expr),
+        _ => false,
+    }
+}
+
+/// `bool`, `char`, or an integer whose upper bound this tool claims.
+///
+/// `&str` and `String` are named on their own. Another enum, a `Vec`,
+/// or any other constructor stays outside the scalar payload.
+fn scalar_payload_type(ty: &Type, variant: &str) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
+    if is_bool(ty) {
+        return Ok(Ty::Bool);
+    }
+    if is_str_ref(ty) {
+        return Err(unsupported(
+            "a tuple payload of &str or String is unsupported",
+        ));
+    }
+    if matches!(
+        ty,
+        Type::Reference(_) | Type::Slice(_) | Type::Array(_) | Type::Tuple(_)
+    ) {
+        return Err(unsupported("a tuple variant must carry one scalar payload"));
+    }
+    let Type::Path(path) = ty else {
+        return Err(unsupported("a tuple variant must carry one scalar payload"));
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Err(unsupported("a tuple variant must carry one scalar payload"));
+    }
+    let Some(segment) = path.path.segments.last() else {
+        return Err(unsupported("a tuple variant must carry one scalar payload"));
+    };
+    if !matches!(segment.arguments, PathArguments::None) {
+        return Err(unsupported(
+            "a tuple payload must be an integer, bool, or char",
+        ));
+    }
+    let name = segment.ident.to_string();
+    if name == "String" || name == "str" {
+        return Err(unsupported(
+            "a tuple payload of &str or String is unsupported",
+        ));
+    }
+    if name == "char" {
+        return Ok(Ty::Char);
+    }
+    if let Some(limits) = integer_type_bounds(&name) {
+        if limits.max.is_none() {
+            return Err(unsupported(unclaimed_bound_reason(variant, &name)));
+        }
+        return Ok(Ty::Int {
+            name,
+            domain: IntDomain::from_limits(limits, &[]),
+        });
+    }
+    if integer_carrier_gap(&name) {
+        return Err(unsupported(integer_carrier_reason(&name)));
+    }
+    Err(unsupported(
+        "a tuple payload must be an integer, bool, or char",
+    ))
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
@@ -2979,6 +3091,9 @@ fn parse_typed_value(
             if let Some(lowered) = sum_constructor(expr, signature, expected)? {
                 return Ok(lowered);
             }
+            if let Some(lowered) = enum_constructor(expr, signature, expected)? {
+                return Ok(lowered);
+            }
             if expected.is_int()
                 && let Some(lowered) = int_method_value(expr, signature)?
             {
@@ -3110,6 +3225,80 @@ fn result_constructor(
     let argument = one_argument(call, ctor.name())?;
     let payload = parse_typed_value(argument, signature, payload_ty)?;
     Ok(Some(fold_ctor(ctor, payload_ty, payload)))
+}
+
+/// `Enum::Variant` or `Enum::Variant(payload)` when `expected` is that enum.
+///
+/// A path that is not a variant of `expected` is `Ok(None)`, so the caller
+/// keeps reading the expression. A variant written with the wrong shape is an error.
+fn enum_constructor(
+    expr: &RustExpr,
+    signature: &Signature,
+    expected: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let Ty::Enum { name, variants } = expected else {
+        return Ok(None);
+    };
+    let expr = strip_expr(expr);
+    if let RustExpr::Path(path) = expr
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+    {
+        let Some((_, variant)) = enum_variant_of(&path.path, name, variants) else {
+            return Ok(None);
+        };
+        if variant.payload.is_some() {
+            return Err(unsupported(format!(
+                "expected {name}::{}(...) with one argument",
+                variant.name
+            )));
+        }
+        return Ok(Some(ValueExpr::Const(Value::Variant(format!(
+            "{name}::{}",
+            variant.name
+        )))));
+    }
+    let RustExpr::Call(call) = expr else {
+        return Ok(None);
+    };
+    if !call.attrs.is_empty() {
+        return Ok(None);
+    }
+    let RustExpr::Path(path) = call.func.as_ref() else {
+        return Ok(None);
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return Ok(None);
+    }
+    let Some((_, variant)) = enum_variant_of(&path.path, name, variants) else {
+        return Ok(None);
+    };
+    let Some(payload_ty) = &variant.payload else {
+        return Err(unsupported(format!(
+            "expected {name}::{} with no arguments",
+            variant.name
+        )));
+    };
+    let argument = one_argument(call, &format!("{name}::{}", variant.name))?;
+    let payload = parse_typed_value(argument, signature, payload_ty)?;
+    Ok(Some(fold_enum_ctor(
+        &format!("{name}::{}", variant.name),
+        payload,
+    )))
+}
+
+/// A constant payload is the constructed variant. Anything else stays a constructor node.
+fn fold_enum_ctor(path: &str, payload: ValueExpr) -> ValueExpr {
+    match payload {
+        ValueExpr::Const(value) => ValueExpr::Const(Value::WithPayload {
+            path: path.to_owned(),
+            payload: Box::new(value),
+        }),
+        payload => ValueExpr::EnumCtor {
+            path: path.to_owned(),
+            payload: Box::new(payload),
+        },
+    }
 }
 
 fn one_argument<'a>(call: &'a ExprCall, name: &str) -> Result<&'a RustExpr, FrontendError> {
@@ -4009,8 +4198,8 @@ fn parse_signature(
     // The limit counts declared arguments. Expanding a struct into
     // field paths may produce more than four analysis parameters;
     // the candidate row cap handles that product.
-    if !(1..=4).contains(&signature.inputs.len()) {
-        return Err(unsupported("expected one to four parameters"));
+    if signature.inputs.len() > 4 {
+        return Err(unsupported("expected zero to four parameters"));
     }
     let ReturnType::Type(_, return_type) = &signature.output else {
         return Err(unsupported("expected a return type"));
@@ -4060,7 +4249,9 @@ fn parse_signature(
         literals.extend(expanded.literals);
         shapes.push(expanded.shape);
     }
-    if params.is_empty() {
+    // A struct that expanded to nothing is still not a target. A
+    // function that declared no parameters is a one-point domain.
+    if params.is_empty() && !signature.inputs.is_empty() {
         return Err(unsupported(
             "expected a struct parameter with at least one field",
         ));
@@ -5745,10 +5936,15 @@ fn value_named(
         Ty::Enum {
             name: enum_name,
             variants,
-        } if variants.iter().any(|variant| variant == name) => Ok(Some(ArmTest::When(Expr::Is(
-            *index,
-            Value::Variant(format!("{enum_name}::{name}")),
-        )))),
+        } if variants
+            .iter()
+            .any(|variant| variant.payload.is_none() && same_name(&variant.name, name)) =>
+        {
+            Ok(Some(ArmTest::When(Expr::Is(
+                *index,
+                Value::Variant(format!("{enum_name}::{name}")),
+            ))))
+        }
         _ => Ok(None),
     }
 }
@@ -5921,23 +6117,36 @@ fn enum_from_path(path: &syn::Path, ty: &Ty) -> Option<Value> {
     let Ty::Enum { name, variants } = ty else {
         return None;
     };
-    if path.segments.len() < 2
-        || path
-            .segments
-            .iter()
-            .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+    if path.segments.len() != 2 {
+        return None;
+    }
+    let (_, variant) = enum_variant_of(path, name, variants)?;
+    Some(Value::Variant(format!("{name}::{}", variant.name)))
+}
+
+/// `Enum::Variant` or a bare `Variant`, when that name is declared.
+fn enum_variant_of<'a>(
+    path: &syn::Path,
+    enum_name: &str,
+    variants: &'a [EnumVariant],
+) -> Option<(usize, &'a EnumVariant)> {
+    if path
+        .segments
+        .iter()
+        .any(|segment| !matches!(segment.arguments, PathArguments::None))
     {
         return None;
     }
-    let variant = path.segments.last()?;
-    let qualifier = path.segments.iter().rev().nth(1)?;
-    if qualifier.ident != *name {
-        return None;
-    }
-    let variant_name = variant.ident.to_string();
+    let segments: Vec<_> = path.segments.iter().collect();
+    let variant_name = match segments.as_slice() {
+        [qualifier, variant] if qualifier.ident == enum_name => variant.ident.to_string(),
+        [variant] => variant.ident.to_string(),
+        _ => return None,
+    };
     variants
-        .contains(&variant_name)
-        .then(|| Value::Variant(format!("{name}::{variant_name}")))
+        .iter()
+        .enumerate()
+        .find(|(_, variant)| same_name(&variant.name, &variant_name))
 }
 
 fn range_pattern(
@@ -6022,10 +6231,78 @@ fn tuple_struct_pattern(
     if ty.is_flat_option() && is_some_path(&pat.path) {
         return flat_some_pattern(pat, *index, ty);
     }
+    if let Ty::Enum { name, variants } = ty {
+        return enum_tuple_pattern(pat, *index, name, variants);
+    }
     if let Some((side, payload, inner)) = payload_constructor(pat, ty) {
         return payload_pattern(inner, *index, side, payload);
     }
     Err(pattern_error())
+}
+
+/// `Enum::Variant(inner)` as the tag of that variant, plus a payload test when `inner` is a literal.
+fn enum_tuple_pattern(
+    pat: &syn::PatTupleStruct,
+    index: usize,
+    enum_name: &str,
+    variants: &[EnumVariant],
+) -> Result<ArmTest, FrontendError> {
+    let Some((ordinal, variant)) = enum_variant_of(&pat.path, enum_name, variants) else {
+        return Err(pattern_error());
+    };
+    let Some(payload) = &variant.payload else {
+        return Err(unsupported("a tuple variant must carry one scalar payload"));
+    };
+    let mut elements = pat.elems.iter();
+    let (Some(inner), None) = (elements.next(), elements.next()) else {
+        return Err(unsupported("a tuple variant must have one field"));
+    };
+    let symbol = Value::Variant(format!("{enum_name}::{}", variant.name));
+    let tag = Expr::Is(index, symbol);
+    let Ok(side_index) = u8::try_from(ordinal) else {
+        return Err(unsupported("expected an enum with one to 64 variants"));
+    };
+    let side = PayloadSide::Enum(side_index);
+    let extra = match peel_pat(inner) {
+        Pat::Wild(_) => None,
+        Pat::Paren(paren) => {
+            return enum_inner_pattern(&paren.pat, index, side, payload, tag);
+        }
+        Pat::Ident(ident)
+            if ident.by_ref.is_none() && ident.mutability.is_none() && ident.subpat.is_none() =>
+        {
+            None
+        }
+        Pat::Lit(lit) => Some(payload_lit_pattern(lit, index, side, payload)?),
+        _ => return Err(unsupported(PAYLOAD_LITERAL)),
+    };
+    Ok(match extra {
+        Some(ArmTest::When(predicate)) => {
+            ArmTest::When(Expr::And(Box::new(tag), Box::new(predicate)))
+        }
+        None | Some(ArmTest::Irrefutable) => ArmTest::When(tag),
+    })
+}
+
+/// A parenthesized payload pattern, with the variant tag kept in front.
+fn enum_inner_pattern(
+    pat: &Pat,
+    index: usize,
+    side: PayloadSide,
+    payload: &Ty,
+    tag: Expr,
+) -> Result<ArmTest, FrontendError> {
+    match peel_pat(pat) {
+        Pat::Wild(_) | Pat::Ident(_) => Ok(ArmTest::When(tag)),
+        Pat::Lit(lit) => {
+            let ArmTest::When(predicate) = payload_lit_pattern(lit, index, side, payload)? else {
+                return Ok(ArmTest::When(tag));
+            };
+            Ok(ArmTest::When(Expr::And(Box::new(tag), Box::new(predicate))))
+        }
+        Pat::Paren(paren) => enum_inner_pattern(&paren.pat, index, side, payload, tag),
+        _ => Err(unsupported(PAYLOAD_LITERAL)),
+    }
 }
 
 fn flat_some_pattern(
@@ -6059,7 +6336,10 @@ fn pattern_values(pat: &Pat, ty: &Ty) -> Result<Vec<Value>, FrontendError> {
             }
             if let Ty::Enum { name, variants } = ty {
                 let variant = ident.ident.to_string();
-                if variants.iter().any(|known| known == &variant) {
+                if variants
+                    .iter()
+                    .any(|known| known.payload.is_none() && same_name(&known.name, &variant))
+                {
                     return Ok(vec![Value::Variant(format!("{name}::{variant}"))]);
                 }
             }
@@ -6274,7 +6554,9 @@ fn whole_binding(pat: &Pat, places: &[Place], ctx: &MatchCtx<'_>) -> Option<Stri
 fn names_value(name: &str, ty: &Ty) -> bool {
     match ty {
         Ty::Option(_) => name == "None" || name == "Some",
-        Ty::Enum { variants, .. } => variants.iter().any(|variant| variant == name),
+        Ty::Enum { variants, .. } => variants
+            .iter()
+            .any(|variant| variant.payload.is_none() && same_name(&variant.name, name)),
         _ => false,
     }
 }
@@ -6509,7 +6791,23 @@ fn payload_constructor<'a>(
         Ty::Result { err, .. } if constructor_path(&pat.path, "Err", "Result") => {
             Some((PayloadSide::Err, err.as_ref(), inner))
         }
-        _ => None,
+        Ty::Enum { name, variants } => {
+            let (ordinal, variant) = enum_variant_of(&pat.path, name, variants)?;
+            let payload = variant.payload.as_ref()?;
+            let side = PayloadSide::Enum(u8::try_from(ordinal).ok()?);
+            Some((side, payload, inner))
+        }
+        Ty::Bool
+        | Ty::Option(_)
+        | Ty::Int { .. }
+        | Ty::Str
+        | Ty::String
+        | Ty::Char
+        | Ty::Float { .. }
+        | Ty::Slice { .. }
+        | Ty::Result { .. }
+        | Ty::Unit
+        | Ty::Record { .. } => None,
     }
 }
 
@@ -6556,7 +6854,7 @@ fn payload_variant(payload: &Ty, name: &str) -> Option<Value> {
     };
     variants
         .iter()
-        .any(|variant| variant == name)
+        .any(|variant| variant.payload.is_none() && same_name(&variant.name, name))
         .then(|| Value::Variant(format!("{enum_name}::{name}")))
 }
 
@@ -6634,6 +6932,15 @@ fn payload_lit_pattern(
             side,
             value: Value::Bool(value.value()),
         }
+    } else if payload.is_char() {
+        let Lit::Char(value) = &lit.lit else {
+            return Err(unsupported(PAYLOAD_LITERAL));
+        };
+        Expr::PayloadEq {
+            param: index,
+            side,
+            value: crate::ir::code_point(value.value()),
+        }
     } else {
         return Err(unsupported(PAYLOAD_LITERAL));
     };
@@ -6652,6 +6959,9 @@ fn tag_kind(side: PayloadSide) -> TagKind {
         PayloadSide::Some => TagKind::Some,
         PayloadSide::Ok => TagKind::Ok,
         PayloadSide::Err => TagKind::Err,
+        PayloadSide::Enum(index) => {
+            panic!("variant {index} is an enum payload, not an Option or Result tag")
+        }
     }
 }
 
@@ -6892,6 +7202,24 @@ fn payload_order(
     bind: &PayloadBind,
     op: CmpOp,
 ) -> Result<Expr, FrontendError> {
+    if bind.ty.is_char() {
+        let (literal, op) = if binder_path(left, &bind.name) {
+            (right, op)
+        } else if binder_path(right, &bind.name) {
+            (left, op.flipped())
+        } else {
+            return Err(unsupported(PAYLOAD_LITERAL));
+        };
+        let Some(ch) = char_literal(literal) else {
+            return Err(unsupported(PAYLOAD_LITERAL));
+        };
+        return Ok(Expr::PayloadCmp {
+            param: bind.param,
+            side: bind.side,
+            op,
+            value: crate::ir::code_point(ch),
+        });
+    }
     if !bind.ty.is_int() {
         return Err(unsupported(PAYLOAD_LITERAL));
     }
@@ -6931,6 +7259,16 @@ fn payload_eq_literal(literal: &RustExpr, bind: &PayloadBind) -> Result<Expr, Fr
             param: bind.param,
             side: bind.side,
             value,
+        });
+    }
+    if bind.ty.is_char() {
+        let Some(ch) = char_literal(literal) else {
+            return Err(unsupported(PAYLOAD_LITERAL));
+        };
+        return Ok(Expr::PayloadEq {
+            param: bind.param,
+            side: bind.side,
+            value: crate::ir::code_point(ch),
         });
     }
     let Some(value) = literal_value(literal, &bind.ty, true) else {
@@ -8430,29 +8768,53 @@ fn push_expr_int(expr: &RustExpr, literals: &mut Vec<i128>) {
     }
 }
 
-/// Reads an enum variant literal, written in full as `Enum::Variant`.
+/// Reads an enum variant literal: `Enum::Variant`, or `Enum::Variant(literal)` for a scalar payload.
 fn enum_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
     let Ty::Enum { name, variants } = ty else {
         return None;
     };
-    let RustExpr::Path(path) = expr else {
+    let expr = strip_expr(expr);
+    if let RustExpr::Path(path) = expr {
+        if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 2 {
+            return None;
+        }
+        let (_, variant) = enum_variant_of(&path.path, name, variants)?;
+        if variant.payload.is_some() {
+            return None;
+        }
+        return Some(Value::Variant(format!("{name}::{}", variant.name)));
+    }
+    let RustExpr::Call(call) = expr else {
+        return None;
+    };
+    if !call.attrs.is_empty() || call.args.len() != 1 {
+        return None;
+    }
+    let RustExpr::Path(path) = call.func.as_ref() else {
         return None;
     };
     if !path.attrs.is_empty() || path.qself.is_some() || path.path.segments.len() != 2 {
         return None;
     }
-    let mut segments = path.path.segments.iter();
-    let (Some(qualifier), Some(variant)) = (segments.next(), segments.next()) else {
-        return None;
-    };
-    if !matches!(qualifier.arguments, syn::PathArguments::None)
-        || !matches!(variant.arguments, syn::PathArguments::None)
-    {
-        return None;
+    let (_, variant) = enum_variant_of(&path.path, name, variants)?;
+    let payload_ty = variant.payload.as_ref()?;
+    let argument = call.args.first()?;
+    let payload = carried_literal(argument, payload_ty)?;
+    Some(Value::WithPayload {
+        path: format!("{name}::{}", variant.name),
+        payload: Box::new(payload),
+    })
+}
+
+/// A literal of `ty` that belongs to the type's carrier, not to an inferred row set.
+fn carried_literal(expr: &RustExpr, ty: &Ty) -> Option<Value> {
+    let value = literal_value(expr, ty, false)?;
+    match (ty, &value) {
+        (Ty::Int { name, .. }, Value::Int(number)) => integer_type_bounds(name)?
+            .contains(*number)
+            .then_some(value),
+        _ => Some(value),
     }
-    let variant = variant.ident.to_string();
-    (qualifier.ident == *name && variants.contains(&variant))
-        .then(|| Value::Variant(format!("{name}::{variant}")))
 }
 
 /// Reads an `Option<bool>` literal: `None` or `Some(true)` / `Some(false)`.

@@ -14,7 +14,9 @@ use serde::Serialize;
 
 use crate::analyzer::SufficiencyEvidence;
 use crate::contract::{TestCase, is_false};
-use crate::ir::{ArgShape, Body, FloatPoint, RecordForm, SeqForm, Signature, Ty, Value};
+use crate::ir::{
+    ArgShape, Body, EnumVariant, FloatPoint, RecordForm, SeqForm, Signature, Ty, Value,
+};
 use crate::semantics::{assignments, eval};
 
 /// Default per-point timeout for execution, in milliseconds.
@@ -688,7 +690,7 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
         },
         Ty::Enum { name, variants } => variants
             .iter()
-            .any(|variant| text == format!("{name}::{variant}"))
+            .any(|variant| variant.payload.is_none() && text == format!("{name}::{}", variant.name))
             .then(|| Value::Variant(text.to_owned())),
         Ty::Char => parse_char_output(text),
         Ty::String | Ty::Str => parse_string_output(text),
@@ -843,7 +845,7 @@ fn expr_is_some(expr: &syn::Expr) -> bool {
     matches!(expr, syn::Expr::Path(path) if path.path.is_ident("Some"))
 }
 
-fn enum_expr(expr: &syn::Expr, name: &str, variants: &[String]) -> Option<Value> {
+fn enum_expr(expr: &syn::Expr, name: &str, variants: &[EnumVariant]) -> Option<Value> {
     let syn::Expr::Path(path) = expr else {
         return None;
     };
@@ -856,7 +858,7 @@ fn enum_expr(expr: &syn::Expr, name: &str, variants: &[String]) -> Option<Value>
     let variant = variant.ident.to_string();
     variants
         .iter()
-        .any(|declared| declared == &variant)
+        .any(|declared| declared.payload.is_none() && declared.name == variant)
         .then(|| Value::Variant(format!("{name}::{variant}")))
 }
 
@@ -1075,9 +1077,17 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
             "match {call} {{ None => \"None\".to_string(), Some(value) => format!(\"Some({{value}})\"), }}"
         ),
         Ty::Enum { name, variants } => {
+            if variants.iter().any(|variant| variant.payload.is_some()) {
+                return Err("enum variants with a payload have no harness output form".to_owned());
+            }
             let arms = variants
                 .iter()
-                .map(|variant| format!("{name}::{variant} => \"{name}::{variant}\".to_string()"))
+                .map(|variant| {
+                    format!(
+                        "{name}::{} => \"{name}::{}\".to_string()",
+                        variant.name, variant.name
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("match {call} {{ {arms} }}")
@@ -1153,9 +1163,19 @@ fn record_field_expr(field: &str, ty: &Ty) -> Result<String, String> {
             "match value.{field} {{ None => \"None\".to_string(), Some(inner) => format!(\"Some({{inner}})\"), }}"
         )),
         Ty::Enum { name, variants } => {
+            if variants.iter().any(|variant| variant.payload.is_some()) {
+                return Err(format!(
+                    "field `{field}` of a returned struct has no harness output form"
+                ));
+            }
             let arms = variants
                 .iter()
-                .map(|variant| format!("{name}::{variant} => \"{name}::{variant}\".to_string()"))
+                .map(|variant| {
+                    format!(
+                        "{name}::{} => \"{name}::{}\".to_string()",
+                        variant.name, variant.name
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             Ok(format!("match value.{field} {{ {arms} }}"))
@@ -1765,7 +1785,7 @@ mod tests {
         );
         let enum_ty = Ty::Enum {
             name: "Light".to_owned(),
-            variants: vec!["On".to_owned(), "Off".to_owned()],
+            variants: vec![EnumVariant::unit("On"), EnumVariant::unit("Off")],
         };
         assert_eq!(
             parse_output("Light::On", &enum_ty),

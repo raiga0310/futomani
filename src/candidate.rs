@@ -64,11 +64,12 @@ struct Entry {
     table: u16,
 }
 
-/// The output column of one valued node over the domain rows.
+/// Boolean candidates for an arity of one to four parameters.
 ///
 /// # Panics
 ///
-/// Panics if there are no parameters.
+/// Panics unless the arity is 1 through 4. Tables are `u16`, so this
+/// generator stays in that range. Zero parameters use [`generate_typed`].
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together. Operand sizes reference completed layers, whose ranges contain only initialized entries."
@@ -275,9 +276,7 @@ fn row_product(types: &[Ty]) -> Option<u64> {
 
 /// The output column of one valued node over the domain rows.
 ///
-/// # Panics
-///
-/// Panics if there are no parameters.
+/// Zero parameters are the one empty row. The Boolean leaves are the two constants.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together, as in generate. Operand sizes reference completed layers, whose ranges contain only initialized entries."
@@ -287,11 +286,6 @@ fn row_product(types: &[Ty]) -> Option<u64> {
     reason = "The guards bound rows to at most 64, so shifts stay below the u64 width. Layer partitions subtract only positive sizes from a larger size, and the count increments only below the cap."
 )]
 pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> CandidateSpace {
-    assert!(
-        !types.is_empty(),
-        "parameter count must be at least 1, got {}",
-        types.len()
-    );
     if types.iter().any(|ty| ty.unclaimed_type_name().is_some()) {
         return CandidateSpace {
             arity: types.len(),
@@ -480,9 +474,7 @@ struct ValuedEntry {
 
 /// The output column of one valued node over the domain rows.
 ///
-/// # Panics
-///
-/// Panics if there are no parameters.
+/// Zero parameters are the one empty row. Constants of the return type are the leaves.
 #[expect(
     clippy::indexing_slicing,
     reason = "Completed layers append entries and offset boundaries together, as in generate_typed. Branch sizes reference completed layers, whose ranges contain only initialized entries."
@@ -498,11 +490,6 @@ pub fn generate_valued(
     max_nodes: usize,
     max_candidates: usize,
 ) -> ValuedCandidateSpace {
-    assert!(
-        !types.is_empty(),
-        "parameter count must be at least 1, got {}",
-        types.len()
-    );
     if types.iter().any(|ty| ty.unclaimed_type_name().is_some()) {
         return ValuedCandidateSpace {
             arity: types.len(),
@@ -649,7 +636,7 @@ fn to_value_expr(node: &ValuedNode, entries: &[ValuedEntry]) -> ValueExpr {
 ///
 /// # Panics
 ///
-/// Panics if there are no parameters.
+/// Panics if a parameter index is outside a row.
 #[expect(
     clippy::indexing_slicing,
     reason = "Branch indices reference completed layers, whose entries are all initialized, as in generate_valued."

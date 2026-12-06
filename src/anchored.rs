@@ -526,6 +526,7 @@ fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
                 collect_value(field, collected);
             }
         }
+        ValueExpr::Ctor { payload, .. } => collect_value(payload, collected),
     }
 }
 
@@ -2663,6 +2664,14 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
         ValueExpr::Record { name, fields, form } => {
             record_behavior(name, fields, *form, inputs, params)
         }
+        ValueExpr::Ctor {
+            ctor,
+            payload_ty,
+            payload,
+        } => match value_behavior(payload, inputs, params) {
+            Behavior::Constant(value) => Behavior::Constant(ctor.apply(payload_ty, value)),
+            Behavior::Varying(text) => Behavior::Varying(format!("{}({text})", ctor.name())),
+        },
     }
 }
 

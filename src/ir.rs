@@ -856,6 +856,18 @@ impl Ty {
         }
     }
 
+    /// Whether an `Option` of this shape is stored as [`Value::Fin`].
+    ///
+    /// `Option<bool>`, `Option` of an integer, and `Option<Option<integer>>`
+    /// use their own variants. Every other `Option`, including a finite
+    /// parameter nest and a return payload such as `String` or `Vec`, uses `Fin`.
+    fn stores_fin(&self) -> bool {
+        let Self::Option(inner) = self else {
+            return false;
+        };
+        !inner.is_bool() && !inner.is_int() && !self.is_nested_option_int()
+    }
+
     /// Whether a value belongs to this type's domain: for an integer, membership in its [`IntDomain`]; for the finite types, holding a value of the type at all.
     #[must_use]
     pub fn contains_value(&self, value: &Value) -> bool {
@@ -866,11 +878,9 @@ impl Ty {
             | (Self::Unit, Value::Unit) => true,
             (Self::Float { width }, Value::Float(point)) => point.width() == *width,
             (Self::Option(inner), Value::Option(_)) => inner.is_bool(),
-            (Self::Option(inner), Value::Fin(None)) => {
-                self.is_flat_option() && inner.is_flat_payload()
-            }
+            (Self::Option(_), Value::Fin(None)) => self.stores_fin(),
             (Self::Option(inner), Value::Fin(Some(payload))) => {
-                self.is_flat_option() && inner.contains_value(payload)
+                self.stores_fin() && payload_in_carrier(inner, payload)
             }
             (Self::Option(inner), Value::NestInt(None | Some(None))) => {
                 self.is_nested_option_int() && inner.is_option_int()
@@ -1127,7 +1137,7 @@ pub enum Value {
     Char(char),
     /// A finite `f32` or `f64` argument.
     Float(FloatPoint),
-    /// A finite `Option` other than `Option<bool>`: `None`, or `Some` of a payload this value can already hold.
+    /// A finite `Option` other than `Option<bool>`, or an `Option` return whose payload is not an integer nest: `None`, or `Some` of a payload this value can already hold.
     Fin(Option<Box<Value>>),
     /// `Option<Option<integer>>`.
     NestInt(Option<Option<i128>>),
@@ -1960,7 +1970,66 @@ pub fn arith_is_constant(arith: &Arith) -> bool {
     }
 }
 
-/// A value-producing expression for functions with a non-Boolean return type: a constant, a parameter of the return type passed through, a conditional whose condition is a Boolean [`Expr`], or integer arithmetic.
+/// Stores an optional payload in the [`Value`] variant already used for `inner`.
+///
+/// A payload whose variant does not match `inner` is stored as [`Value::Fin`].
+/// Callers pass a payload they parsed as `inner`.
+#[must_use]
+pub(crate) fn pack_option(inner: &Ty, payload: Option<Value>) -> Value {
+    match payload {
+        None if inner.is_bool() => Value::Option(None),
+        Some(Value::Bool(value)) if inner.is_bool() => Value::Option(Some(value)),
+        None if inner.is_int() => Value::OptionInt(None),
+        Some(Value::Int(value)) if inner.is_int() => Value::OptionInt(Some(value)),
+        None if inner.is_option_int() => Value::NestInt(None),
+        Some(Value::OptionInt(payload)) if inner.is_option_int() => Value::NestInt(Some(payload)),
+        None => Value::Fin(None),
+        Some(value) => Value::Fin(Some(Box::new(value))),
+    }
+}
+
+/// The `None` of an `Option` whose payload type is `inner`.
+#[must_use]
+pub(crate) fn option_none(inner: &Ty) -> Value {
+    pack_option(inner, None)
+}
+
+/// A constructor of an `Option` or `Result` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SumCtor {
+    /// `Some`.
+    Some,
+    /// `Ok`.
+    Ok,
+    /// `Err`.
+    Err,
+}
+
+impl SumCtor {
+    /// The constructor as written in Rust: `Some`, `Ok`, or `Err`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Some => "Some",
+            Self::Ok => "Ok",
+            Self::Err => "Err",
+        }
+    }
+
+    /// Wraps `value` in this constructor.
+    ///
+    /// `payload_ty` selects the `Option` variant. `Ok` and `Err` box the payload as themselves.
+    #[must_use]
+    pub fn apply(self, payload_ty: &Ty, value: Value) -> Value {
+        match self {
+            Self::Some => pack_option(payload_ty, Some(value)),
+            Self::Ok => Value::Ok(Box::new(value)),
+            Self::Err => Value::Err(Box::new(value)),
+        }
+    }
+}
+
+/// A value-producing expression for functions with a non-Boolean return type: a constant, a parameter of the return type passed through, a conditional whose condition is a Boolean [`Expr`], integer arithmetic, a sequence or record, or an `Option` / `Result` constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueExpr {
     /// A constant result independent of the input assignment.
@@ -1981,6 +2050,17 @@ pub enum ValueExpr {
         fields: Vec<(String, ValueExpr)>,
         /// Struct literal or tuple expression.
         form: RecordForm,
+    },
+    /// `Some`, `Ok`, or `Err` around a payload.
+    ///
+    /// A constant payload is stored as [`ValueExpr::Const`] instead.
+    Ctor {
+        /// Which constructor.
+        ctor: SumCtor,
+        /// The payload type, which selects the value variant for `Some`.
+        payload_ty: Ty,
+        /// The payload expression.
+        payload: Box<ValueExpr>,
     },
 }
 
@@ -2009,6 +2089,7 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
         ValueExpr::Record { fields, .. } => fields.iter().fold(1, |count, (_, field)| {
             count.saturating_add(value_node_count(field))
         }),
+        ValueExpr::Ctor { payload, .. } => value_node_count(payload).saturating_add(1),
     }
 }
 
@@ -2055,6 +2136,9 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
             format!("vec![{}]", rendered.join(", "))
         }
         ValueExpr::Record { name, fields, form } => render_record_expr(name, fields, *form, params),
+        ValueExpr::Ctor { ctor, payload, .. } => {
+            format!("{}({})", ctor.name(), render_value_expr(payload, params))
+        }
     }
 }
 

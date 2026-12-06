@@ -358,7 +358,9 @@ name every value.
 | `f32`, `f64` | Limited | A finite literal, or the float argument of the same width |
 | Named-field struct | ✓ | Every field one of the value types above |
 | Tuple of two to four scalars | ✓ | Elements are an integer, `bool`, `char`, or `&str` |
-| `Vec` of integers or `bool` | Limited | The body must build it as a `vec!` literal, a parameter of the same type, or an `if` / `match` of those; loop and iterator bodies stay unread |
+| `Vec` of integers or `bool` | Limited | The body must build it as a `vec!` literal, a parameter of the same type, or an `if` / `match` of those; loop and iterator bodies stay unread. Elements stay an integer or `bool` when the `Vec` is an `Option` or `Result` payload |
+| `Option<T>` | ✓ | `T` is `bool`, an integer, `char`, a declared enum, `&str`, `String`, a `Vec` of an integer or `bool`, or an `Option` or `Result` of those. A field of a returned struct stays `Option<bool>` |
+| `Result<T, E>` | ✓ | `T` and `E` are the same set as an `Option` payload. `Ok` and `Err` are read in the body and as expected values |
 | A slice, an array, or another reference | ✗ | |
 
 ### Bodies and tests
@@ -366,7 +368,7 @@ name every value.
 | Shape | Support | Notes |
 | --- | --- | --- |
 | Boolean body: literals, parameters, `!`, `&&`, `\|\|`, comparisons, equality, remainder predicates, `if` / `else`, `match` | ✓ | |
-| Valued body: a literal, a parameter, arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`), an `if` chain, or `match` | ✓ | |
+| Valued body: a literal, a parameter, arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`), `Some` / `None` / `Ok` / `Err`, an `if` chain, or `match` | ✓ | |
 | Sequential plain `let` bindings before the tail expression (or a final `return`) | ✓ | Read by substitution, up to 256 nodes. `let mut`, destructuring, reassignment, loops, and calls are ✗ |
 | Pure scalar method calls on an integer parameter: `abs`, `min`, `max`, `clamp`, `signum`, `pow` (literal exponent ≤ 4), `is_multiple_of`, `is_positive`, `is_negative`, and `Option` / `Result` tag tests (`is_some`, `is_none`, `is_ok`, `is_err`) | Limited | Lowered onto the shapes above, so they work as a whole body, in comparisons, and in equality. Arguments are literals; a method on two parameters, or any other method call, is ✗ |
 | `assert_eq!` / `assert_ne!` with the call on either side, `assert!` around a call | ✓ | Trailing message arguments allowed; a negative case excludes its value instead of requiring it |

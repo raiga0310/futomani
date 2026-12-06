@@ -438,6 +438,11 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
                 form: *form,
             })
         }
+        ValueExpr::Ctor {
+            ctor,
+            payload_ty,
+            payload,
+        } => Ok(ctor.apply(payload_ty, try_eval_value(payload, inputs)?)),
     }
 }
 

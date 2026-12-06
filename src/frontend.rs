@@ -16,8 +16,9 @@ use syn::{
 use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
     ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, Expr, FloatPoint, FloatWidth, Function,
-    IntDomain, PayloadSide, Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, TagKind,
-    Ty, Value, ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
+    IntDomain, PayloadSide, Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, SumCtor,
+    TagKind, Ty, Value, ValueExpr, integer_carrier_gap, integer_carrier_reason,
+    integer_type_bounds, option_none, pack_option,
 };
 use crate::semantics::eval;
 
@@ -301,7 +302,10 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
             for element in elements {
                 if matches!(
                     element,
-                    ValueExpr::If(..) | ValueExpr::Record { .. } | ValueExpr::Seq(_)
+                    ValueExpr::If(..)
+                        | ValueExpr::Record { .. }
+                        | ValueExpr::Seq(_)
+                        | ValueExpr::Ctor { .. }
                 ) {
                     collect_body_constants(element, values);
                 }
@@ -312,11 +316,15 @@ fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
                 values.push(value);
             }
             for (_, field) in fields {
-                if matches!(field, ValueExpr::If(..) | ValueExpr::Record { .. }) {
+                if matches!(
+                    field,
+                    ValueExpr::If(..) | ValueExpr::Record { .. } | ValueExpr::Ctor { .. }
+                ) {
                     collect_body_constants(field, values);
                 }
             }
         }
+        ValueExpr::Ctor { payload, .. } => collect_body_constants(payload, values),
     }
 }
 
@@ -2968,6 +2976,9 @@ fn parse_typed_value(
             lower_match_value(match_expr, signature)
         }
         _ => {
+            if let Some(lowered) = sum_constructor(expr, signature, expected)? {
+                return Ok(lowered);
+            }
             if expected.is_int()
                 && let Some(lowered) = int_method_value(expr, signature)?
             {
@@ -3010,6 +3021,113 @@ fn parse_typed_value(
                 "expected a literal, a parameter of the return type, arithmetic, an if expression, or a match expression in the function body",
             ))
         }
+    }
+}
+
+/// `Some` / `None` when `expected` is an `Option`, or `Ok` / `Err` when it is a `Result`.
+///
+/// `Ok(None)` means the expression is not a constructor of `expected`, so the caller keeps reading it. A constructor whose payload does not parse is an error.
+///
+/// # Errors
+///
+/// Returns an error when the expression is the other sum's constructor, the right constructor with the wrong number of arguments, or a payload that does not parse.
+fn sum_constructor(
+    expr: &RustExpr,
+    signature: &Signature,
+    expected: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    match expected {
+        Ty::Option(inner) => option_constructor(expr, signature, inner),
+        Ty::Result { ok, err } => result_constructor(expr, signature, ok, err),
+        _ => Ok(None),
+    }
+}
+
+fn option_constructor(
+    expr: &RustExpr,
+    signature: &Signature,
+    inner: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let expr = strip_expr(expr);
+    if let RustExpr::Path(path) = expr
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+        && path_is_none(&path.path)
+    {
+        return Ok(Some(ValueExpr::Const(option_none(inner))));
+    }
+    let RustExpr::Call(call) = expr else {
+        return Ok(None);
+    };
+    if !call.attrs.is_empty() {
+        return Ok(None);
+    }
+    if call_named(call.func.as_ref(), "Ok") || call_named(call.func.as_ref(), "Err") {
+        return Err(unsupported("expected Some(...) or None in an Option value"));
+    }
+    if !call_named(call.func.as_ref(), "Some") {
+        return Ok(None);
+    }
+    let argument = one_argument(call, "Some")?;
+    let payload = parse_typed_value(argument, signature, inner)?;
+    Ok(Some(fold_ctor(SumCtor::Some, inner, payload)))
+}
+
+fn result_constructor(
+    expr: &RustExpr,
+    signature: &Signature,
+    ok: &Ty,
+    err: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let expr = strip_expr(expr);
+    if let RustExpr::Path(path) = expr
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+        && path_is_none(&path.path)
+    {
+        return Err(unsupported(
+            "expected Ok(...) or Err(...) in a Result value",
+        ));
+    }
+    let RustExpr::Call(call) = expr else {
+        return Ok(None);
+    };
+    if !call.attrs.is_empty() {
+        return Ok(None);
+    }
+    if call_named(call.func.as_ref(), "Some") {
+        return Err(unsupported(
+            "expected Ok(...) or Err(...) in a Result value",
+        ));
+    }
+    let (ctor, payload_ty) = if call_named(call.func.as_ref(), "Ok") {
+        (SumCtor::Ok, ok)
+    } else if call_named(call.func.as_ref(), "Err") {
+        (SumCtor::Err, err)
+    } else {
+        return Ok(None);
+    };
+    let argument = one_argument(call, ctor.name())?;
+    let payload = parse_typed_value(argument, signature, payload_ty)?;
+    Ok(Some(fold_ctor(ctor, payload_ty, payload)))
+}
+
+fn one_argument<'a>(call: &'a ExprCall, name: &str) -> Result<&'a RustExpr, FrontendError> {
+    call.args
+        .first()
+        .filter(|_| call.args.len() == 1)
+        .ok_or_else(|| unsupported(format!("expected {name}(...) with one argument")))
+}
+
+/// A constant payload is the constructed value. Anything else stays a constructor node.
+fn fold_ctor(ctor: SumCtor, payload_ty: &Ty, payload: ValueExpr) -> ValueExpr {
+    match payload {
+        ValueExpr::Const(value) => ValueExpr::Const(ctor.apply(payload_ty, value)),
+        payload => ValueExpr::Ctor {
+            ctor,
+            payload_ty: payload_ty.clone(),
+            payload: Box::new(payload),
+        },
     }
 }
 
@@ -4423,7 +4541,7 @@ fn plain_type_ident(ty: &Type) -> Option<String> {
     Some(segment.ident.to_string())
 }
 
-/// Maps a return type to its descriptor: `bool`, `Option<bool>`, an enum declared in the same file, an integer type, `char`, `String`, one same-file named-field struct whose fields are those scalar value types, or a tuple of two to four scalars.
+/// Maps a return type to its descriptor: `bool`, `Option<T>` or `Result<T, E>` of a modeled payload, an enum declared in the same file, an integer type, `char`, `String`, one same-file named-field struct whose fields are scalar value types, or a tuple of two to four scalars.
 fn parse_return_type(ty: &Type, decls: &DeclEnv<'_>) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
     if let Type::Tuple(tuple) = ty {
@@ -4460,7 +4578,178 @@ fn parse_return_type(ty: &Type, decls: &DeclEnv<'_>) -> Result<Ty, FrontendError
     if let Some(width) = float_type_width(ty) {
         return Ok(Ty::Float { width });
     }
-    parse_scalar_return(ty, decls.enums())
+    match named_sum(ty)? {
+        NamedSum::Absent => parse_scalar_return(ty, decls.enums()),
+        NamedSum::Option(inner) => Ok(Ty::Option(Box::new(parse_modeled_payload(inner, decls)?))),
+        NamedSum::Result(ok, err) => Ok(Ty::Result {
+            ok: Box::new(parse_modeled_payload(ok, decls)?),
+            err: Box::new(parse_modeled_payload(err, decls)?),
+        }),
+    }
+}
+
+/// An `Option` or `Result` payload: a bool, an integer, `char`, a declared enum, `&str`, `String`, a `Vec` of an integer or `bool`, or an `Option` or `Result` of those.
+const MODELED_PAYLOAD: &str = "an Option or Result payload must be a bool, an integer, char, a declared enum, &str, String, a Vec of an integer or bool, or an Option or Result of those";
+
+/// `Option` or `Result` as a single-segment return path, or some other type.
+enum NamedSum<'a> {
+    /// Not an `Option` or `Result` path.
+    Absent,
+    /// `Option<T>`.
+    Option(&'a Type),
+    /// `Result<T, E>`.
+    Result(&'a Type, &'a Type),
+}
+
+/// Which sum the return path names.
+#[derive(Clone, Copy)]
+enum SumKind {
+    /// `Option`.
+    Option,
+    /// `Result`.
+    Result,
+}
+
+fn modeled_sum_arity(kind: SumKind) -> &'static str {
+    match kind {
+        SumKind::Option => "expected Option<T> with one type argument",
+        SumKind::Result => "expected Result<T, E> with two type arguments",
+    }
+}
+
+/// `Option<T>` or `Result<T, E>` when `ty` is that path. Any other shape is [`NamedSum::Absent`].
+///
+/// A path that is `Option` or `Result` but has the wrong arguments is an error.
+///
+/// # Errors
+///
+/// Returns an error when the path is `Option` or `Result` with a lifetime, a non-type argument, or the wrong number of type arguments.
+fn named_sum(ty: &Type) -> Result<NamedSum<'_>, FrontendError> {
+    let Type::Path(path) = ty else {
+        return Ok(NamedSum::Absent);
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Ok(NamedSum::Absent);
+    }
+    let Some(segment) = path.path.segments.last() else {
+        return Ok(NamedSum::Absent);
+    };
+    let kind = if segment.ident == "Option" {
+        SumKind::Option
+    } else if segment.ident == "Result" {
+        SumKind::Result
+    } else {
+        return Ok(NamedSum::Absent);
+    };
+    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return Err(unsupported(modeled_sum_arity(kind)));
+    };
+    let types = angle_type_arguments(arguments, kind)?;
+    match kind {
+        SumKind::Option => {
+            let [inner] = types.as_slice() else {
+                return Err(unsupported(modeled_sum_arity(kind)));
+            };
+            Ok(NamedSum::Option(inner))
+        }
+        SumKind::Result => {
+            let [ok, err] = types.as_slice() else {
+                return Err(unsupported(modeled_sum_arity(kind)));
+            };
+            Ok(NamedSum::Result(ok, err))
+        }
+    }
+}
+
+fn angle_type_arguments(
+    arguments: &syn::AngleBracketedGenericArguments,
+    kind: SumKind,
+) -> Result<Vec<&Type>, FrontendError> {
+    let mut types = Vec::new();
+    for argument in &arguments.args {
+        match argument {
+            GenericArgument::Type(ty) => types.push(ty),
+            GenericArgument::Lifetime(_) => {
+                return Err(unsupported(
+                    "lifetime arguments on Option/Result are unsupported",
+                ));
+            }
+            _ => return Err(unsupported(modeled_sum_arity(kind))),
+        }
+    }
+    let expected = match kind {
+        SumKind::Option => 1,
+        SumKind::Result => 2,
+    };
+    if types.len() != expected {
+        return Err(unsupported(modeled_sum_arity(kind)));
+    }
+    Ok(types)
+}
+
+/// One payload of a returned `Option` or `Result`.
+///
+/// # Errors
+///
+/// Returns an error when the payload is outside the modeled set. A `Vec` element that is not an integer or `bool`, and an integer that does not fit in `i128`, keep their more specific reasons.
+fn parse_modeled_payload(ty: &Type, decls: &DeclEnv<'_>) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
+    match named_sum(ty)? {
+        NamedSum::Option(inner) => {
+            return Ok(Ty::Option(Box::new(parse_modeled_payload(inner, decls)?)));
+        }
+        NamedSum::Result(ok, err) => {
+            return Ok(Ty::Result {
+                ok: Box::new(parse_modeled_payload(ok, decls)?),
+                err: Box::new(parse_modeled_payload(err, decls)?),
+            });
+        }
+        NamedSum::Absent => {}
+    }
+    if is_str_ref(ty) {
+        return Ok(Ty::Str);
+    }
+    if is_string_type(ty) {
+        return Ok(Ty::String);
+    }
+    if let Some(element) = vec_type_argument(ty)? {
+        let elem = slice_element_type(element, "payload", decls.enums(), "Vec")?;
+        return Ok(Ty::Slice {
+            elem: Box::new(elem),
+            form: SeqForm::Vec,
+        });
+    }
+    if is_bool(ty) {
+        return Ok(Ty::Bool);
+    }
+    if let Type::Path(path) = ty
+        && path.qself.is_none()
+        && path.path.segments.len() == 1
+        && let Some(segment) = path.path.segments.last()
+        && matches!(segment.arguments, PathArguments::None)
+    {
+        let name = segment.ident.to_string();
+        if let Some(found) = decls
+            .enums()
+            .iter()
+            .find(|ty| matches!(ty, Ty::Enum { name: other, .. } if *other == name))
+        {
+            return Ok(found.clone());
+        }
+        if let Some(limits) = integer_type_bounds(&name) {
+            return Ok(Ty::Int {
+                name,
+                domain: IntDomain::from_limits(limits, &[]),
+            });
+        }
+        if integer_carrier_gap(&name) {
+            return Err(unsupported(integer_carrier_reason(&name)));
+        }
+        if name == "char" {
+            return Ok(Ty::Char);
+        }
+    }
+    Err(unsupported(MODELED_PAYLOAD))
 }
 
 /// A tuple return of two to four scalar elements, stored as a record.
@@ -7248,8 +7537,8 @@ fn parse_point_predicate(
 fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
     match ty {
         Ty::Bool => bool_literal(expr).map(Value::Bool),
-        Ty::Option(inner) if inner.is_bool() => option_literal(expr)
-            .ok_or_else(|| unsupported("expected None or Some(bool) as the expected value")),
+        Ty::Option(inner) => option_expected(expr, inner),
+        Ty::Result { ok, err } => result_expected(expr, ok, err),
         Ty::Enum { name, .. } => enum_literal(expr, ty).ok_or_else(|| {
             unsupported(format!(
                 "expected a variant of enum `{name}` as the expected value"
@@ -7278,10 +7567,60 @@ fn expected_value(expr: &RustExpr, ty: &Ty) -> Result<Value, FrontendError> {
                 "this return type has no literal expected value",
             )),
         },
-        Ty::Option(_) | Ty::Result { .. } | Ty::Unit => Err(unsupported(
+        Ty::Unit => Err(unsupported(
             "this return type has no literal expected value",
         )),
     }
+}
+
+/// `None` or `Some(payload)` as the expected value of an `Option` return.
+fn option_expected(expr: &RustExpr, inner: &Ty) -> Result<Value, FrontendError> {
+    let expr = strip_expr(expr);
+    if let RustExpr::Path(path) = expr
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+        && path_is_none(&path.path)
+    {
+        return Ok(option_none(inner));
+    }
+    if let RustExpr::Call(call) = expr
+        && call.attrs.is_empty()
+        && call_named(call.func.as_ref(), "Some")
+    {
+        let argument = one_argument(call, "Some")?;
+        let payload = expected_value(argument, inner)?;
+        return Ok(pack_option(inner, Some(payload)));
+    }
+    Err(unsupported(
+        "expected None or Some(...) as the expected value",
+    ))
+}
+
+/// `Ok(payload)` or `Err(payload)` as the expected value of a `Result` return.
+fn result_expected(expr: &RustExpr, ok: &Ty, err: &Ty) -> Result<Value, FrontendError> {
+    let expr = strip_expr(expr);
+    let RustExpr::Call(call) = expr else {
+        return Err(unsupported(
+            "expected Ok(...) or Err(...) as the expected value",
+        ));
+    };
+    if !call.attrs.is_empty() {
+        return Err(unsupported(
+            "expected Ok(...) or Err(...) as the expected value",
+        ));
+    }
+    let (ctor, payload_ty) = if call_named(call.func.as_ref(), "Ok") {
+        (SumCtor::Ok, ok)
+    } else if call_named(call.func.as_ref(), "Err") {
+        (SumCtor::Err, err)
+    } else {
+        return Err(unsupported(
+            "expected Ok(...) or Err(...) as the expected value",
+        ));
+    };
+    let argument = one_argument(call, ctor.name())?;
+    let payload = expected_value(argument, payload_ty)?;
+    Ok(ctor.apply(payload_ty, payload))
 }
 
 /// A test's expected struct literal.

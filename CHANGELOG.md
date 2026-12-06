@@ -4,6 +4,19 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.41.0 — 2026-12-06
+
+- `Option` returns now take a payload that is `bool`, an integer, `char`,
+  an enum declared in the same file, `&str`, `String`, a `Vec` of an
+  integer or `bool`, or an `Option` or `Result` of those. `Result<T, E>`
+  returns are accepted on the same set. The body reads `Some` / `None` /
+  `Ok` / `Err`, `if` / `match`, and passthrough; tests read the same
+  constructors as expected values. Conformance uses the existing value
+  variants. The partition check is unchanged, so a boundary the tests do
+  not pin is still violated. `Vec` elements, fields of a returned struct,
+  tuple elements, and parameter `Option` / `Result` allowlists are
+  unchanged (`Option` fields stay `Option<bool>`).
+
 ## 0.40.0 — 2026-12-06
 
 - An enum or struct is lowered only when the diagnosis references it:

@@ -4,6 +4,18 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.40.0 — 2026-12-06
+
+- An enum or struct is lowered only when the diagnosis references it:
+  the target's signature, a variant path, a struct literal, or a type
+  path in the body, a type name inside a test literal, or the field
+  type of a struct that is itself being lowered. An unreferenced
+  declaration no longer makes the file unavailable. A referenced
+  declaration that cannot be lowered still fails with that
+  declaration's own reason. Duplicate type names are reported only
+  when the name is referenced, with the same wording as before. This
+  applies to free functions, associated functions, and project mode.
+
 ## 0.39.0 — 2026-12-06
 
 - Associated functions with no receiver, inside a non-generic inherent

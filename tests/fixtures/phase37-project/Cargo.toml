@@ -1,0 +1,8 @@
+[package]
+name = "phase37-project"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "phase37_project"
+path = "src/lib.rs"

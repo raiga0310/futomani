@@ -446,15 +446,19 @@ impl ParsedImplementation {
 /// crate-level lint level, items other than functions, `use` items, `impl`
 /// blocks, enum declarations, and named-field struct declarations, an absent or
 /// ambiguous target, or an unsupported target declaration or signature.
+///
+/// An enum or struct in the file is lowered only when the target references
+/// it. A declaration nothing references does not make the target unavailable;
+/// one that is referenced and cannot be lowered fails with that declaration's
+/// own reason.
 pub fn parse_implementation(
     source: &str,
     target: &str,
 ) -> Result<ParsedImplementation, FrontendError> {
     let file = parse_file(source)?;
-    let enums = file_enums(&file)?;
-    let structs = file_structs(&file, &enums)?;
+    let mut decls = DeclEnv::from_file(&file);
     let function = find_target(&file, target)?;
-    lower_function_with(function, &enums, &structs)
+    lower_function_with(function, &mut decls)
 }
 
 /// The concrete signature diagnosed for a generic target.
@@ -482,14 +486,21 @@ pub struct Instantiated {
 /// Returns the same failures as [`parse_implementation`] for a
 /// non-generic target. A generic target is [`FrontendError::Unsupported`]
 /// when a parameter cannot be instantiated, the calls disagree, or the
-/// concrete types fall outside the signature allowlist.
+/// concrete types fall outside the signature allowlist. A declaration
+/// the target or a test literal references fails with that declaration's
+/// own reason.
 pub fn parse_instantiated(
     implementation: &str,
     tests: &str,
     target: &str,
 ) -> Result<Instantiated, FrontendError> {
-    let original = match parse_implementation(implementation, target) {
+    let file = parse_file(implementation)?;
+    let mut decls = DeclEnv::from_file(&file);
+    let function = find_target(&file, target)?;
+    let original = match lower_function_with(function, &mut decls) {
         Ok(parsed) => {
+            // Test literals can name a declaration the function never uses.
+            decls.demand_tests(tests, implementation)?;
             return Ok(Instantiated {
                 implementation: parsed,
                 instantiation: None,
@@ -497,18 +508,13 @@ pub fn parse_instantiated(
         }
         Err(error) => error,
     };
-    let Ok(file) = parse_file(implementation) else {
+    // The old eager tables aborted this retry and kept the first error.
+    // A declaration the function itself references is that failure:
+    // `original` is already its reason.
+    if decls.demand_function(function).is_err() {
         return Err(original);
-    };
-    let Ok(enums) = file_enums(&file) else {
-        return Err(original);
-    };
-    let Ok(structs) = file_structs(&file, &enums) else {
-        return Err(original);
-    };
-    let Some(function) = find_target(&file, target).ok() else {
-        return Err(original);
-    };
+    }
+    decls.demand_tests(tests, implementation)?;
     match classify_generics(&function.sig) {
         GenericsClass::Plain => Err(original),
         GenericsClass::Rejected(error) => Err(error),
@@ -516,12 +522,12 @@ pub fn parse_instantiated(
             let mut function = function.clone();
             function.sig.generics = syn::Generics::default();
             Ok(Instantiated {
-                implementation: lower_function_with(&function, &enums, &structs)?,
+                implementation: lower_function_with(&function, &mut decls)?,
                 instantiation: None,
             })
         }
         GenericsClass::Params(names) => {
-            instantiate(function, tests, implementation, &names, &enums, &structs)
+            instantiate(function, tests, implementation, &names, &mut decls)
         }
     }
 }
@@ -542,11 +548,11 @@ pub fn parse_instantiated_assoc(
     type_filter: Option<&str>,
 ) -> Result<Instantiated, FrontendError> {
     let file = parse_file(implementation)?;
-    let enums = file_enums(&file)?;
-    let structs = file_structs(&file, &enums)?;
+    let mut decls = DeclEnv::from_file(&file);
     let function = select_associated(&file, target, type_filter)?;
-    let lowered = match lower_function_with(&function, &enums, &structs) {
+    let lowered = match lower_function_with(&function, &mut decls) {
         Ok(parsed) => {
+            decls.demand_tests(tests, implementation)?;
             return Ok(Instantiated {
                 implementation: parsed,
                 instantiation: None,
@@ -554,6 +560,12 @@ pub fn parse_instantiated_assoc(
         }
         Err(error) => error,
     };
+    // Same retry rule as [`parse_instantiated`]: a declaration the
+    // function itself references keeps the first error.
+    if decls.demand_function(&function).is_err() {
+        return Err(lowered);
+    }
+    decls.demand_tests(tests, implementation)?;
     match classify_generics(&function.sig) {
         GenericsClass::Plain => Err(lowered),
         GenericsClass::Rejected(error) => Err(error),
@@ -561,12 +573,12 @@ pub fn parse_instantiated_assoc(
             let mut function = function;
             function.sig.generics = syn::Generics::default();
             Ok(Instantiated {
-                implementation: lower_function_with(&function, &enums, &structs)?,
+                implementation: lower_function_with(&function, &mut decls)?,
                 instantiation: None,
             })
         }
         GenericsClass::Params(names) => {
-            instantiate(&function, tests, implementation, &names, &enums, &structs)
+            instantiate(&function, tests, implementation, &names, &mut decls)
         }
     }
 }
@@ -604,9 +616,12 @@ fn find_target<'a>(file: &'a syn::File, target: &str) -> Result<&'a ItemFn, Fron
 
 fn lower_function_with(
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &mut DeclEnv<'_>,
 ) -> Result<ParsedImplementation, FrontendError> {
+    // Referenced declarations are lowered before the generic-function
+    // check, as the old file-wide tables were. A declaration the target
+    // uses then fails with its own reason.
+    decls.demand_function(function)?;
     // Integer domains come from the body's precondition guards: the
     // guards are read first, and the domains they determine are what
     // the signature is built with. There is no other source.
@@ -619,7 +634,7 @@ fn lower_function_with(
         bool_atoms = outcome.bool_atoms;
         guard_domains = outcome.domains;
     }
-    let (mut signature, body_literals) = lower_signature(function, enums, structs, &guard_domains)?;
+    let (mut signature, body_literals) = lower_signature(function, decls, &guard_domains)?;
     if let Some((first, rest)) = bool_atoms.split_first() {
         let lower = |atom: &RustExpr| {
             parse_condition(atom, &signature, true).map_err(|error| match error {
@@ -780,24 +795,24 @@ fn instantiate(
     tests: &str,
     implementation: &str,
     names: &[String],
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &mut DeclEnv<'_>,
 ) -> Result<Instantiated, FrontendError> {
-    let enum_names = enum_names(enums);
     let open_params = open_parameters(function, names);
     let target_name = function.sig.ident.to_string();
-    let mut infer = Infer {
-        target: &target_name,
-        names,
-        open_params: &open_params,
-        enums: &enum_names,
-        structs,
-        evidence: vec![Vec::new(); names.len()],
+    let found = {
+        let mut infer = Infer {
+            target: &target_name,
+            names,
+            open_params: &open_params,
+            env: decls,
+            evidence: vec![Vec::new(); names.len()],
+        };
+        infer.scan(tests, Scan::Tests)?;
+        infer.scan(implementation, Scan::Embedded)?;
+        infer.evidence
     };
-    infer.scan(tests, Scan::Tests)?;
-    infer.scan(implementation, Scan::Embedded)?;
     let mut substitution = HashMap::new();
-    for (name, evidence) in names.iter().zip(&infer.evidence) {
+    for (name, evidence) in names.iter().zip(&found) {
         substitution.insert(
             name.clone(),
             parse_canonical(&resolve_param(name, evidence)?)?,
@@ -806,14 +821,18 @@ fn instantiate(
     let generic_signature = render_signature(&function.sig);
     let mut concrete = function.clone();
     apply_substitution(&mut concrete, &substitution);
-    // A substituted struct argument. Expansion errors
-    // (a field the allowlist rejects, a bad arity) keep that wording,
-    // field name included. Any other concrete type still says the
-    // instantiation left the signature allowlist.
+    // The concrete type can name a struct the generic signature never
+    // mentioned. Lower it first, so an expansion error keeps the field
+    // wording instead of the allowlist wrapper.
+    for ty in substitution.values() {
+        for name in names_in_type(ty) {
+            decls.demand_name(&name)?;
+        }
+    }
     let struct_argument = substitution
         .values()
-        .any(|ty| names_known_struct(ty, structs));
-    let parsed = lower_function_with(&concrete, enums, structs).map_err(|error| match error {
+        .any(|ty| names_known_struct(ty, decls));
+    let parsed = lower_function_with(&concrete, decls).map_err(|error| match error {
         FrontendError::Unsupported(reason) if struct_argument => unsupported(reason),
         FrontendError::Unsupported(reason) => unsupported(format!(
             "instantiated type is outside the supported subset: {reason}"
@@ -828,16 +847,6 @@ fn instantiate(
             concrete_signature,
         }),
     })
-}
-
-fn enum_names(enums: &[Ty]) -> Vec<String> {
-    enums
-        .iter()
-        .filter_map(|ty| match ty {
-            Ty::Enum { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 fn parse_canonical(name: &str) -> Result<Type, FrontendError> {
@@ -1247,8 +1256,7 @@ struct Infer<'a> {
     target: &'a str,
     names: &'a [String],
     open_params: &'a [OpenTy],
-    enums: &'a [String],
-    structs: &'a [StructDecl],
+    env: &'a DeclEnv<'a>,
     evidence: Vec<Vec<Evidence>>,
 }
 
@@ -1295,7 +1303,7 @@ impl Infer<'_> {
     }
 
     fn scan_function(&mut self, function: &ItemFn, scope: &Scope) -> Result<(), FrontendError> {
-        let mut env = param_bindings(function, self.enums);
+        let mut env = param_bindings(function, self.env.enum_names());
         self.walk_block(&function.block, &mut env, scope)
     }
 
@@ -1322,7 +1330,7 @@ impl Infer<'_> {
                 if let Some(init) = &local.init {
                     self.walk_expr(&init.expr, env, scope)?;
                 }
-                bind_local(local, env, self.enums);
+                bind_local(local, env, self.env.enum_names());
                 Ok(())
             }
             Stmt::Expr(expr, _) => self.walk_expr(expr, env, scope),
@@ -1523,7 +1531,7 @@ impl Infer<'_> {
         env: &HashMap<String, Binding>,
     ) -> Result<(), FrontendError> {
         let mut decided = vec![false; self.names.len()];
-        if let Some(slots) = turbofish(&call.func, self.names.len(), self.enums)? {
+        if let Some(slots) = turbofish(&call.func, self.names.len(), self.env.enum_names())? {
             for (index, slot) in slots.into_iter().enumerate() {
                 let Some(shape) = slot else {
                     continue;
@@ -1540,7 +1548,7 @@ impl Infer<'_> {
             }
         }
         for (arg, open) in call.args.iter().zip(self.open_params.iter()) {
-            let shape = shape_of_expr(arg, env, self.enums, 0)?;
+            let shape = shape_of_expr(arg, env, self.env.enum_names(), 0)?;
             self.constrain(open, &shape, &decided)?;
         }
         Ok(())
@@ -1596,7 +1604,7 @@ impl Infer<'_> {
         if literal_name != name {
             return Ok(());
         }
-        let Some(decl) = self.structs.iter().find(|decl| decl.name == name) else {
+        let Some(decl) = self.env.structs().iter().find(|decl| decl.name == name) else {
             return Ok(());
         };
         if decl.params.len() != args.len() {
@@ -2357,48 +2365,290 @@ fn is_test_module(module: &syn::ItemMod) -> bool {
     })
 }
 
-/// Collects the file's enum declarations as type descriptors.
-fn file_enums(file: &syn::File) -> Result<Vec<Ty>, FrontendError> {
-    let mut enums: Vec<Ty> = Vec::new();
-    for item in &file.items {
-        let Item::Enum(declaration) = item else {
-            continue;
-        };
-        let ty = lower_enum(declaration)?;
-        let Ty::Enum { name, .. } = &ty else {
-            unreachable!("lower_enum only builds enum descriptors");
-        };
-        if enums
-            .iter()
-            .any(|other| matches!(other, Ty::Enum { name: other, .. } if other == name))
-        {
-            return Err(unsupported(format!("duplicate enum definition `{name}`")));
-        }
-        enums.push(ty);
-    }
-    Ok(enums)
+/// Raw declarations in one file, plus the ones lowered because something demanded them.
+///
+/// Lowering is on demand. An unreferenced declaration cannot make a
+/// diagnosis unavailable. Two declarations of one name are an error only
+/// when that name is demanded, and the wording matches the old file-wide
+/// check: duplicate enums first, then any other shared type name.
+struct DeclEnv<'a> {
+    enums: Vec<&'a ItemEnum>,
+    structs: Vec<&'a ItemStruct>,
+    lowered_enums: Vec<Ty>,
+    lowered_structs: Vec<StructDecl>,
+    enum_names: Vec<String>,
+    /// Names whose lowering is in progress, so a struct field that names
+    /// its own struct does not recurse.
+    pending: HashSet<String>,
 }
 
-/// Collects named-field struct declarations.
-fn file_structs(file: &syn::File, enums: &[Ty]) -> Result<Vec<StructDecl>, FrontendError> {
-    let mut structs = Vec::new();
-    for item in &file.items {
-        let Item::Struct(declaration) = item else {
-            continue;
+impl<'a> DeclEnv<'a> {
+    fn empty() -> DeclEnv<'static> {
+        DeclEnv {
+            enums: Vec::new(),
+            structs: Vec::new(),
+            lowered_enums: Vec::new(),
+            lowered_structs: Vec::new(),
+            enum_names: Vec::new(),
+            pending: HashSet::new(),
+        }
+    }
+
+    fn from_file(file: &'a syn::File) -> Self {
+        let mut enums = Vec::new();
+        let mut structs = Vec::new();
+        for item in &file.items {
+            match item {
+                Item::Enum(declaration) => enums.push(declaration),
+                Item::Struct(declaration) => structs.push(declaration),
+                _ => {}
+            }
+        }
+        Self {
+            enums,
+            structs,
+            lowered_enums: Vec::new(),
+            lowered_structs: Vec::new(),
+            enum_names: Vec::new(),
+            pending: HashSet::new(),
+        }
+    }
+
+    fn enums(&self) -> &[Ty] {
+        &self.lowered_enums
+    }
+
+    fn structs(&self) -> &[StructDecl] {
+        &self.lowered_structs
+    }
+
+    fn enum_names(&self) -> &[String] {
+        &self.enum_names
+    }
+
+    /// Lowers every declaration the function's signature or body names.
+    fn demand_function(&mut self, function: &ItemFn) -> Result<(), FrontendError> {
+        for name in referenced_names(function) {
+            self.demand_name(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Lowers declarations named by test literals.
+    ///
+    /// The test source is read as test code, except functions that are
+    /// also defined in the implementation: project mode concatenates
+    /// those files into the test text, and a sibling function must not
+    /// reintroduce file-wide toxicity. Embedded `#[test]` items and
+    /// `#[cfg(test)]` modules in the implementation are read too. A test
+    /// source that does not parse is left to the test reader.
+    fn demand_tests(&mut self, tests: &str, implementation: &str) -> Result<(), FrontendError> {
+        let impl_fns = function_names(implementation);
+        if let Ok(file) = parse_file(tests) {
+            self.demand_test_items(&file.items, &impl_fns, false)?;
+        }
+        if let Ok(file) = parse_file(implementation) {
+            self.demand_test_items(&file.items, &impl_fns, false)?;
+        }
+        Ok(())
+    }
+
+    fn demand_test_items(
+        &mut self,
+        items: &[Item],
+        impl_fns: &HashSet<String>,
+        in_test_module: bool,
+    ) -> Result<(), FrontendError> {
+        for item in items {
+            match item {
+                Item::Fn(function) => {
+                    let name = function.sig.ident.to_string();
+                    let reads_as_test =
+                        is_test_like(function) || in_test_module || !impl_fns.contains(&name);
+                    if reads_as_test {
+                        self.demand_function(function)?;
+                    }
+                }
+                Item::Mod(module) => {
+                    let Some((_, inner)) = &module.content else {
+                        continue;
+                    };
+                    let nested = in_test_module || is_test_module(module);
+                    self.demand_test_items(inner, impl_fns, nested)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn demand_name(&mut self, name: &str) -> Result<(), FrontendError> {
+        if self.has_lowered(name) || self.pending.contains(name) {
+            return Ok(());
+        }
+        let enum_count = self.enums.iter().filter(|item| item.ident == name).count();
+        let struct_count = self
+            .structs
+            .iter()
+            .filter(|item| item.ident == name)
+            .count();
+        if enum_count == 0 && struct_count == 0 {
+            return Ok(());
+        }
+        if enum_count >= 2 {
+            return Err(unsupported(format!("duplicate enum definition `{name}`")));
+        }
+        // One enum and one struct, or two structs. Two enums already returned.
+        if struct_count >= 2 || (enum_count == 1 && struct_count == 1) {
+            return Err(unsupported(format!("duplicate type name `{name}`")));
+        }
+        self.pending.insert(name.to_owned());
+        let result = if enum_count == 1 {
+            self.lower_enum_named(name)
+        } else {
+            self.lower_struct_named(name)
+        };
+        self.pending.remove(name);
+        result
+    }
+
+    fn has_lowered(&self, name: &str) -> bool {
+        self.enum_names.iter().any(|found| found == name)
+            || self.lowered_structs.iter().any(|decl| decl.name == name)
+    }
+
+    fn lower_enum_named(&mut self, name: &str) -> Result<(), FrontendError> {
+        let Some(declaration) = self.enums.iter().copied().find(|item| item.ident == name) else {
+            return Ok(());
+        };
+        let ty = lower_enum(declaration)?;
+        self.enum_names.push(declaration.ident.to_string());
+        self.lowered_enums.push(ty);
+        Ok(())
+    }
+
+    fn lower_struct_named(&mut self, name: &str) -> Result<(), FrontendError> {
+        let Some(declaration) = self.structs.iter().copied().find(|item| item.ident == name) else {
+            return Ok(());
         };
         let decl = lower_struct(declaration)?;
-        if structs
+        let referenced: Vec<String> = decl
+            .fields
             .iter()
-            .any(|other: &StructDecl| other.name == decl.name)
-            || enums
-                .iter()
-                .any(|ty| matches!(ty, Ty::Enum { name, .. } if name == &decl.name))
-        {
-            return Err(unsupported(format!("duplicate type name `{}`", decl.name)));
+            .flat_map(|(_, ty)| names_in_type(ty))
+            .collect();
+        self.lowered_structs.push(decl);
+        for referenced_name in referenced {
+            self.demand_name(&referenced_name)?;
         }
-        structs.push(decl);
+        Ok(())
     }
-    Ok(structs)
+}
+
+/// Names a signature, a body, or a type mentions: variant-path qualifiers,
+/// struct-literal types, and type-path constructors.
+struct NameCollector {
+    names: Vec<String>,
+}
+
+impl NameCollector {
+    fn push_last(&mut self, path: &syn::Path) {
+        if let Some(segment) = path.segments.last() {
+            self.names.push(segment.ident.to_string());
+        }
+    }
+
+    /// Every segment. A struct literal is `Wrap` or `Enum::Variant { .. }`,
+    /// and a tuple-variant pattern is `Enum::Variant(..)`; the type name is
+    /// not always the last segment, and a segment that is not a declaration
+    /// is ignored later.
+    fn push_all(&mut self, path: &syn::Path) {
+        for segment in &path.segments {
+            self.names.push(segment.ident.to_string());
+        }
+    }
+
+    fn push_qualifier(&mut self, path: &syn::Path) {
+        // The type in `Enum::Variant` is the segment before the last.
+        let Some(qualifier) = path.segments.iter().rev().nth(1) else {
+            return;
+        };
+        self.names.push(qualifier.ident.to_string());
+    }
+}
+
+impl<'ast> Visit<'ast> for NameCollector {
+    fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+        self.push_last(&path.path);
+        syn::visit::visit_type_path(self, path);
+    }
+
+    fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+        self.push_all(&expr.path);
+        syn::visit::visit_expr_struct(self, expr);
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        // `Pat::Path` is an `ExprPath` in this syn, so a pattern
+        // `Enum::Variant` arrives here too.
+        self.push_qualifier(&expr.path);
+        syn::visit::visit_expr_path(self, expr);
+    }
+
+    fn visit_pat_struct(&mut self, pat: &'ast syn::PatStruct) {
+        self.push_all(&pat.path);
+        syn::visit::visit_pat_struct(self, pat);
+    }
+
+    fn visit_pat_tuple_struct(&mut self, pat: &'ast syn::PatTupleStruct) {
+        self.push_all(&pat.path);
+        syn::visit::visit_pat_tuple_struct(self, pat);
+    }
+}
+
+fn referenced_names(function: &ItemFn) -> Vec<String> {
+    let mut collector = NameCollector { names: Vec::new() };
+    collector.visit_signature(&function.sig);
+    collector.visit_block(&function.block);
+    collector.names
+}
+
+fn names_in_type(ty: &Type) -> Vec<String> {
+    let mut collector = NameCollector { names: Vec::new() };
+    collector.visit_type(ty);
+    collector.names
+}
+
+fn function_names(source: &str) -> HashSet<String> {
+    let Ok(file) = parse_file(source) else {
+        return HashSet::new();
+    };
+    let mut names = HashSet::new();
+    collect_function_names(&file.items, &mut names);
+    names
+}
+
+fn collect_function_names(items: &[Item], names: &mut HashSet<String>) {
+    for item in items {
+        match item {
+            Item::Fn(function) => {
+                names.insert(function.sig.ident.to_string());
+            }
+            Item::Impl(imp) => {
+                for impl_item in &imp.items {
+                    if let syn::ImplItem::Fn(function) = impl_item {
+                        names.insert(function.sig.ident.to_string());
+                    }
+                }
+            }
+            Item::Mod(module) => {
+                if let Some((_, inner)) = &module.content {
+                    collect_function_names(inner, names);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn lower_struct(declaration: &ItemStruct) -> Result<StructDecl, FrontendError> {
@@ -2507,15 +2757,15 @@ fn lower_enum(declaration: &ItemEnum) -> Result<Ty, FrontendError> {
 }
 
 fn lower_function(function: &ItemFn) -> Result<Function, FrontendError> {
-    let (signature, _) = lower_signature(function, &[], &[], &[])?;
+    let decls = DeclEnv::empty();
+    let (signature, _) = lower_signature(function, &decls, &[])?;
     let body = lower_body(function, &signature)?;
     Ok(Function { signature, body })
 }
 
 fn lower_signature(
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
     domains: &[(String, i128, i128)],
 ) -> Result<(Signature, Vec<Vec<i128>>), FrontendError> {
     check_function_declaration(function)?;
@@ -2528,7 +2778,7 @@ fn lower_signature(
             "attributes on Boolean functions are unsupported",
         ));
     }
-    parse_signature(&function.sig, function, enums, structs, domains)
+    parse_signature(&function.sig, function, decls, domains)
 }
 
 fn lower_body(function: &ItemFn, signature: &Signature) -> Result<Expr, FrontendError> {
@@ -3635,8 +3885,7 @@ fn check_function_declaration(function: &ItemFn) -> Result<(), FrontendError> {
 fn parse_signature(
     signature: &syn::Signature,
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
     domains: &[(String, i128, i128)],
 ) -> Result<(Signature, Vec<Vec<i128>>), FrontendError> {
     // The limit counts declared arguments. Expanding a struct into
@@ -3648,7 +3897,7 @@ fn parse_signature(
     let ReturnType::Type(_, return_type) = &signature.output else {
         return Err(unsupported("expected a return type"));
     };
-    let return_ty = parse_return_type(return_type, enums, structs)?;
+    let return_ty = parse_return_type(return_type, decls)?;
     let mut params = Vec::new();
     let mut param_types = Vec::new();
     let mut literals = Vec::new();
@@ -3682,7 +3931,7 @@ fn parse_signature(
                 "expected an unannotated bool, Option<bool>, &str, declared enum, integer, or struct parameter",
             ));
         }
-        let expanded = expand_parameter(&name, &arg.ty, function, enums, structs, domains)?;
+        let expanded = expand_parameter(&name, &arg.ty, function, decls, domains)?;
         for field in &expanded.names {
             if params.iter().any(|param| same_name(param, field)) {
                 return Err(unsupported(format!("duplicate parameter name `{field}`")));
@@ -3760,36 +4009,35 @@ fn expand_parameter(
     name: &str,
     ty: &Type,
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
     domains: &[(String, i128, i128)],
 ) -> Result<ExpandedParam, FrontendError> {
     let ty = peel_type(ty);
-    if let Some(decl) = instantiate_struct_type(ty, structs)? {
+    if let Some(decl) = instantiate_struct_type(ty, decls)? {
         let mut stack = Vec::new();
-        return expand_struct(&decl, name, function, enums, structs, &mut stack);
+        return expand_struct(&decl, name, function, decls, &mut stack);
     }
     if let Type::Tuple(tuple) = ty {
-        return expand_tuple(tuple, name, function, enums, structs);
+        return expand_tuple(tuple, name, function, decls);
     }
     if let Type::Array(array) = ty {
-        return expand_array(array, name, function, enums);
+        return expand_array(array, name, function, decls.enums());
     }
     if let Type::Reference(reference) = ty {
-        return expand_reference(name, ty, reference, function, enums, structs, domains);
+        return expand_reference(name, ty, reference, function, decls, domains);
     }
     if let Type::Slice(_) = ty {
         return Err(unsupported(
             "bare slice parameters are unsupported; write a shared slice &[T]",
         ));
     }
-    if let Some(expanded) = try_expand_vec(name, ty, enums, SeqForm::Vec)? {
+    if let Some(expanded) = try_expand_vec(name, ty, decls.enums(), SeqForm::Vec)? {
         return Ok(expanded);
     }
     if let Some(reason) = rejected_container(ty) {
         return Err(unsupported(reason));
     }
-    leaf_param(name, ty, function, enums, domains)
+    leaf_param(name, ty, function, decls.enums(), domains)
 }
 
 /// One scalar analysis parameter named `name`.
@@ -3816,8 +4064,7 @@ fn expand_reference(
     ty: &Type,
     reference: &syn::TypeReference,
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
     domains: &[(String, i128, i128)],
 ) -> Result<ExpandedParam, FrontendError> {
     let inner = peel_type(&reference.elem);
@@ -3828,18 +4075,18 @@ fn expand_reference(
         return Err(unsupported("mutable references are unsupported"));
     }
     if is_str_ref(ty) {
-        return leaf_param(name, ty, function, enums, domains);
+        return leaf_param(name, ty, function, decls.enums(), domains);
     }
     if matches!(inner, Type::Slice(_)) {
-        return expand_slice(name, inner, enums);
+        return expand_slice(name, inner, decls.enums());
     }
-    if let Some(expanded) = try_expand_vec(name, inner, enums, SeqForm::RefVec)? {
+    if let Some(expanded) = try_expand_vec(name, inner, decls.enums(), SeqForm::RefVec)? {
         return Ok(expanded);
     }
     if matches!(inner, Type::Reference(_)) {
         return Err(unsupported("nested references are unsupported"));
     }
-    let mut expanded = expand_parameter(name, inner, function, enums, structs, domains)?;
+    let mut expanded = expand_parameter(name, inner, function, decls, domains)?;
     expanded.shape = ArgShape::Ref(Box::new(expanded.shape));
     Ok(expanded)
 }
@@ -3849,8 +4096,7 @@ fn expand_tuple(
     tuple: &syn::TypeTuple,
     prefix: &str,
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
 ) -> Result<ExpandedParam, FrontendError> {
     if tuple.elems.is_empty() {
         return Err(unsupported("empty tuple parameters are unsupported"));
@@ -3861,7 +4107,7 @@ fn expand_tuple(
     let mut elements = Vec::new();
     for (index, element) in tuple.elems.iter().enumerate() {
         let path = format!("{prefix}.{index}");
-        let inner = expand_tuple_element(&path, element, function, enums, structs)?;
+        let inner = expand_tuple_element(&path, element, function, decls)?;
         names.extend(inner.names);
         types.extend(inner.types);
         literals.extend(inner.literals);
@@ -3879,19 +4125,18 @@ fn expand_tuple_element(
     path: &str,
     ty: &Type,
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
 ) -> Result<ExpandedParam, FrontendError> {
     let ty = peel_type(ty);
     if let Type::Tuple(tuple) = ty {
-        return expand_tuple(tuple, path, function, enums, structs);
+        return expand_tuple(tuple, path, function, decls);
     }
-    if !tuple_element_allowed(ty, structs) {
+    if !tuple_element_allowed(ty, decls) {
         return Err(unsupported(format!(
             "tuple element `{path}` must be a scalar or a nested tuple"
         )));
     }
-    leaf_param(path, ty, function, enums, &[]).map_err(|error| match error {
+    leaf_param(path, ty, function, decls.enums(), &[]).map_err(|error| match error {
         FrontendError::Unsupported(reason) => {
             unsupported(format!("tuple element `{path}`: {reason}"))
         }
@@ -3900,8 +4145,8 @@ fn expand_tuple_element(
 }
 
 /// Scalars, including `&str`, and not a struct, array, or other reference.
-fn tuple_element_allowed(ty: &Type, structs: &[StructDecl]) -> bool {
-    if names_known_struct(ty, structs) || matches!(ty, Type::Array(_) | Type::Slice(_)) {
+fn tuple_element_allowed(ty: &Type, decls: &DeclEnv<'_>) -> bool {
+    if names_known_struct(ty, decls) || matches!(ty, Type::Array(_) | Type::Slice(_)) {
         return false;
     }
     if matches!(ty, Type::Reference(_)) && !is_str_ref(ty) {
@@ -4001,8 +4246,7 @@ fn expand_struct(
     decl: &StructDecl,
     prefix: &str,
     function: &ItemFn,
-    enums: &[Ty],
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
     stack: &mut Vec<String>,
 ) -> Result<ExpandedParam, FrontendError> {
     if stack.iter().any(|seen| seen == &decl.name) {
@@ -4018,8 +4262,8 @@ fn expand_struct(
     let mut fields = Vec::new();
     for (field_name, field_ty) in &decl.fields {
         let path = format!("{prefix}.{field_name}");
-        if let Some(nested) = instantiate_struct_type(field_ty, structs)? {
-            let inner = expand_struct(&nested, &path, function, enums, structs, stack)?;
+        if let Some(nested) = instantiate_struct_type(field_ty, decls)? {
+            let inner = expand_struct(&nested, &path, function, decls, stack)?;
             names.extend(inner.names);
             types.extend(inner.types);
             literals.extend(inner.literals);
@@ -4028,14 +4272,14 @@ fn expand_struct(
         }
         let field_literals = body_comparison_literals(function, &path);
         let ty =
-            parse_type(field_ty, &path, enums, &[], &field_literals).map_err(
-                |error| match error {
+            parse_type(field_ty, &path, decls.enums(), &[], &field_literals).map_err(|error| {
+                match error {
                     FrontendError::Unsupported(reason) => {
                         unsupported(format!("field `{path}`: {reason}"))
                     }
                     parse @ FrontendError::Parse(_) => parse,
-                },
-            )?;
+                }
+            })?;
         names.push(path);
         types.push(ty);
         literals.push(field_literals);
@@ -4056,7 +4300,7 @@ fn expand_struct(
 /// The struct named by `ty`, with type arguments substituted into a clone of its fields.
 fn instantiate_struct_type(
     ty: &Type,
-    structs: &[StructDecl],
+    decls: &DeclEnv<'_>,
 ) -> Result<Option<StructDecl>, FrontendError> {
     let ty = peel_type(ty);
     let Type::Path(path) = ty else {
@@ -4068,7 +4312,11 @@ fn instantiate_struct_type(
     let Some(segment) = path.path.segments.last() else {
         return Ok(None);
     };
-    let Some(decl) = structs.iter().find(|decl| segment.ident == decl.name) else {
+    let Some(decl) = decls
+        .structs()
+        .iter()
+        .find(|decl| segment.ident == decl.name)
+    else {
         return Ok(None);
     };
     applied_struct(decl, &segment.arguments).map(Some)
@@ -4144,7 +4392,7 @@ fn struct_type_arguments(
 }
 
 /// Whether `ty` names a declared struct, type arguments included.
-fn names_known_struct(ty: &Type, structs: &[StructDecl]) -> bool {
+fn names_known_struct(ty: &Type, decls: &DeclEnv<'_>) -> bool {
     let ty = peel_type(ty);
     let Type::Path(path) = ty else {
         return false;
@@ -4152,10 +4400,12 @@ fn names_known_struct(ty: &Type, structs: &[StructDecl]) -> bool {
     if path.qself.is_some() || path.path.segments.len() != 1 {
         return false;
     }
-    path.path
-        .segments
-        .last()
-        .is_some_and(|segment| structs.iter().any(|decl| segment.ident == decl.name))
+    path.path.segments.last().is_some_and(|segment| {
+        decls
+            .structs()
+            .iter()
+            .any(|decl| segment.ident == decl.name)
+    })
 }
 
 /// The single identifier of a type path with no arguments, if it is one.
@@ -4174,7 +4424,7 @@ fn plain_type_ident(ty: &Type) -> Option<String> {
 }
 
 /// Maps a return type to its descriptor: `bool`, `Option<bool>`, an enum declared in the same file, an integer type, `char`, `String`, one same-file named-field struct whose fields are those scalar value types, or a tuple of two to four scalars.
-fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<Ty, FrontendError> {
+fn parse_return_type(ty: &Type, decls: &DeclEnv<'_>) -> Result<Ty, FrontendError> {
     let ty = peel_type(ty);
     if let Type::Tuple(tuple) = ty {
         return parse_tuple_return(tuple);
@@ -4201,8 +4451,8 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
         }
         return Err(unsupported("reference return types are unsupported"));
     }
-    if let Some(decl) = instantiate_struct_type(ty, structs)? {
-        return scalar_record(&decl, enums);
+    if let Some(decl) = instantiate_struct_type(ty, decls)? {
+        return scalar_record(&decl, decls.enums());
     }
     if is_string_type(ty) {
         return Ok(Ty::String);
@@ -4210,7 +4460,7 @@ fn parse_return_type(ty: &Type, enums: &[Ty], structs: &[StructDecl]) -> Result<
     if let Some(width) = float_type_width(ty) {
         return Ok(Ty::Float { width });
     }
-    parse_scalar_return(ty, enums)
+    parse_scalar_return(ty, decls.enums())
 }
 
 /// A tuple return of two to four scalar elements, stored as a record.

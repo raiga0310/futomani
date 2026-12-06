@@ -393,6 +393,13 @@ parameter. A type parameter instantiated as a same-file named-field
 struct expands into field paths after monomorphization, and a field
 that cannot be expanded rejects the signature by that field's name.
 An enum or struct declaration may carry attributes and a visibility.
+A declaration is lowered only when the diagnosis references it: the
+signature, a variant path, a struct literal, or a type path in the
+body, a type name in a test literal, or a field type of a struct that
+is itself being lowered. An unreferenced declaration is ignored. A
+referenced declaration that cannot be lowered fails with that
+declaration's own reason. Two declarations of one name are reported
+only when that name is referenced.
 
 A type parameter is instantiated from the tests before the checks run.
 A turbofish takes priority over a type ascription on the argument, which

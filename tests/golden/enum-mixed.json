@@ -19,10 +19,8 @@
     "reason": null,
     "evidence": {
       "lines": [
-        "Unwitnessed cell: c = Color::Green, flag = false",
+        "Unwitnessed cell: c = Color::Green, flag = false (2 equivalent variants: c = Color::Green, flag = false, c = Color::Blue, flag = false)",
         "Suggested input: ready(Color::Green, false)",
-        "Unwitnessed cell: c = Color::Blue, flag = false",
-        "Suggested input: ready(Color::Blue, false)",
         "Unwitnessed cell: c = Color::Blue, flag = true",
         "Suggested input: ready(Color::Blue, true)"
       ]

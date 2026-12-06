@@ -3,8 +3,10 @@
 //! Dependency-free harness: each scenario runs the built binary as
 //! a subprocess and reports the median wall time. Run with
 //! `cargo bench`. The scenarios are: file mode on a small example,
-//! project mode on the small Phase 30 fixture, and project mode on
-//! a generated 400-file project (the scan-scaling case).
+//! project mode on the small Phase 30 fixture, project mode on a
+//! generated 400-file project (the scan-scaling case), and the three
+//! Phase 41 stress shapes (a 47-variant enum, four cut integers, and
+//! a string-key state method).
 //!
 //! Regression gate: the results are compared against
 //! `benches/baseline.json` (best-of-N per scenario, with tolerance).
@@ -102,6 +104,85 @@ fn generate_large_project(files: usize) -> PathBuf {
     root
 }
 
+fn holds_band(values: [i64; 4]) -> bool {
+    let [a, b, c, d] = values;
+    !(0..=2).contains(&a) && !(1..=3).contains(&b) && !(2..=4).contains(&c) && !(3..=5).contains(&d)
+}
+
+/// Four integers, three intervals each, and forty tests. The product
+/// is 81 cells, under the cell cap.
+fn write_band_fixture() -> PathBuf {
+    use std::fmt::Write as _;
+    let root = std::env::temp_dir().join("futomani-perf-s2");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create the band fixture");
+    fs::write(
+        root.join("implementation.rs"),
+        "fn band(a: i64, b: i64, c: i64, d: i64) -> bool {\n    (a < 0 || a > 2) && (b < 1 || b > 3) && (c < 2 || c > 4) && (d < 3 || d > 5)\n}\n",
+    )
+    .expect("write the band implementation");
+    let mut tests = String::from("#[test]\nfn cases() {\n");
+    let mut count = 0_usize;
+    for a in -1..=1 {
+        for b in 0..=2 {
+            for c in 1..=3 {
+                for d in 2..=4 {
+                    if count == 40 {
+                        tests.push_str("}\n");
+                        fs::write(root.join("tests.rs"), tests).expect("write the band tests");
+                        return root;
+                    }
+                    let expected = holds_band([a, b, c, d]);
+                    let _ = writeln!(
+                        tests,
+                        "    assert_eq!(band({a}, {b}, {c}, {d}), {expected});"
+                    );
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+    tests.push_str("}\n");
+    fs::write(root.join("tests.rs"), tests).expect("write the band tests");
+    root
+}
+
+/// Twenty-four string-key traces, each inserting a distinct key.
+fn write_string_key_fixture() -> PathBuf {
+    use std::fmt::Write as _;
+    let root = std::env::temp_dir().join("futomani-perf-s3");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create the string-key fixture");
+    fs::write(
+        root.join("implementation.rs"),
+        "use std::collections::HashMap;\n\npub struct Db {\n    map: HashMap<String, i64>,\n}\n\nimpl Db {\n    pub fn new() -> Self {\n        Db { map: HashMap::new() }\n    }\n\n    pub fn insert(&mut self, key: String, value: i64) -> Option<i64> {\n        self.map.insert(key, value)\n    }\n\n    pub fn get(&self, key: String) -> Option<i64> {\n        self.map.get(&key).copied()\n    }\n}\n",
+    )
+    .expect("write the string-key implementation");
+    let mut tests = String::new();
+    for index in 0..24 {
+        let _ = writeln!(
+            tests,
+            "#[test]\nfn insert_k{index:02}() {{\n    let mut db = Db::new();\n    assert_eq!(db.insert(\"k{index:02}\".to_string(), {index}), None);\n}}\n"
+        );
+    }
+    fs::write(root.join("tests.rs"), tests).expect("write the string-key tests");
+    root
+}
+
+fn run_files(implementation: &Path, tests: &Path, function: &str) -> Command {
+    let mut command = Command::new(binary());
+    command.args([
+        "analyze",
+        "--implementation",
+        &implementation.to_string_lossy(),
+        "--tests",
+        &tests.to_string_lossy(),
+        "--function",
+        function,
+    ]);
+    command
+}
+
 fn run_in(dir: &Path, function: &str) -> Command {
     let mut command = Command::new(binary());
     command
@@ -146,6 +227,45 @@ fn main() {
         5,
         &mut results,
         || run_in(&large, "zzz_absent"),
+    );
+    let variants = root.join("tests/fixtures/phase41-wishlist/undistinguished-variants");
+    time_runs(
+        "S1: 47-variant enum bool function (file)",
+        15,
+        &mut results,
+        || {
+            run_files(
+                &variants.join("impl.rs"),
+                &variants.join("tests.rs"),
+                "is_operator",
+            )
+        },
+    );
+    let band = write_band_fixture();
+    time_runs(
+        "S2: four cut integers, 40 tests (file)",
+        15,
+        &mut results,
+        || {
+            run_files(
+                &band.join("implementation.rs"),
+                &band.join("tests.rs"),
+                "band",
+            )
+        },
+    );
+    let string_keys = write_string_key_fixture();
+    time_runs(
+        "S3: string-key state, 24 traces (file)",
+        15,
+        &mut results,
+        || {
+            run_files(
+                &string_keys.join("implementation.rs"),
+                &string_keys.join("tests.rs"),
+                "insert",
+            )
+        },
     );
     gate(&root, &results);
 }

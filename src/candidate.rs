@@ -16,6 +16,16 @@ pub struct CandidateSpace {
     truncated: bool,
     generated_count: usize,
     over_cap: bool,
+    /// Largest expression size whose nodes were all visited.
+    ///
+    /// Zero when the cap cut size 1, or when exploration was skipped.
+    completed_size: usize,
+    /// Expression size the cap cut, when enumeration stopped early.
+    truncated_size: Option<usize>,
+    /// Candidates retained from completed sizes.
+    ///
+    /// Candidates after this index were found inside the cut size.
+    stable_candidates: usize,
 }
 
 impl CandidateSpace {
@@ -48,6 +58,64 @@ impl CandidateSpace {
     pub fn domain_size(&self) -> usize {
         self.domain_size
     }
+
+    /// Returns the largest expression size that was fully visited.
+    ///
+    /// This is zero when the cap cut the first size, or when exploration
+    /// was skipped because the domain is over the row cap.
+    #[must_use]
+    pub fn completed_size(&self) -> usize {
+        self.completed_size
+    }
+
+    /// Returns the expression size the cap cut, if enumeration stopped early.
+    #[must_use]
+    pub fn truncated_size(&self) -> Option<usize> {
+        self.truncated_size
+    }
+
+    /// Counts candidates retained from completed sizes.
+    ///
+    /// Candidates past this index were discovered inside [`Self::truncated_size`].
+    /// When enumeration finishes, every retained candidate is stable.
+    #[must_use]
+    pub fn stable_candidate_count(&self) -> usize {
+        self.stable_candidates
+    }
+}
+
+fn fresh_space(
+    arity: usize,
+    max_nodes: usize,
+    max_candidates: usize,
+    domain_size: usize,
+    over_cap: bool,
+) -> CandidateSpace {
+    CandidateSpace {
+        arity,
+        max_nodes,
+        max_candidates,
+        domain_size,
+        candidates: Vec::new(),
+        truncated: false,
+        generated_count: 0,
+        over_cap,
+        completed_size: 0,
+        truncated_size: None,
+        stable_candidates: 0,
+    }
+}
+
+fn close_space(space: &mut CandidateSpace) {
+    space.completed_size = space.max_nodes;
+    space.stable_candidates = space.candidates.len();
+}
+
+fn cut_space(space: &mut CandidateSpace, size: usize, stable_at_size: usize) {
+    space.truncated = true;
+    space.completed_size = size.saturating_sub(1);
+    space.truncated_size = Some(size);
+    space.stable_candidates = stable_at_size;
 }
 
 #[derive(Clone, Copy)]
@@ -94,16 +162,7 @@ pub fn generate(arity: usize, max_nodes: usize, max_candidates: usize) -> Candid
         (1..=4).contains(&arity),
         "arity must be 1 through 4, got {arity}"
     );
-    let mut space = CandidateSpace {
-        arity,
-        max_nodes,
-        max_candidates,
-        domain_size: 1 << arity,
-        candidates: Vec::new(),
-        truncated: false,
-        generated_count: 0,
-        over_cap: false,
-    };
+    let mut space = fresh_space(arity, max_nodes, max_candidates, 1 << arity, false);
     let mut entries = Vec::<Entry>::new();
     let mut offsets = vec![0];
     let mut seen = HashSet::new();
@@ -113,6 +172,7 @@ pub fn generate(arity: usize, max_nodes: usize, max_candidates: usize) -> Candid
         .chain((0..arity).map(Node::Var));
 
     for size in 1..=max_nodes {
+        let stable_at_size = space.candidates.len();
         let mut layer = Vec::new();
         let nodes: Box<dyn Iterator<Item = Node>> = if size == 1 {
             Box::new(leaves.clone())
@@ -131,7 +191,7 @@ pub fn generate(arity: usize, max_nodes: usize, max_candidates: usize) -> Candid
         };
         for node in nodes {
             if space.generated_count == max_candidates {
-                space.truncated = true;
+                cut_space(&mut space, size, stable_at_size);
                 return space;
             }
             let table = match node {
@@ -157,6 +217,7 @@ pub fn generate(arity: usize, max_nodes: usize, max_candidates: usize) -> Candid
         entries.extend(layer);
         offsets.push(entries.len());
     }
+    close_space(&mut space);
     space
 }
 
@@ -287,29 +348,17 @@ fn row_product(types: &[Ty]) -> Option<u64> {
 )]
 pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> CandidateSpace {
     if types.iter().any(|ty| ty.unclaimed_type_name().is_some()) {
-        return CandidateSpace {
-            arity: types.len(),
-            max_nodes,
-            max_candidates,
-            domain_size: 0,
-            candidates: Vec::new(),
-            truncated: false,
-            generated_count: 0,
-            over_cap: true,
-        };
+        return fresh_space(types.len(), max_nodes, max_candidates, 0, true);
     }
     let product = row_product(types);
     if product.is_none_or(|rows| rows > 64) {
-        return CandidateSpace {
-            arity: types.len(),
+        return fresh_space(
+            types.len(),
             max_nodes,
             max_candidates,
-            domain_size: usize::try_from(product.unwrap_or(u64::MAX)).unwrap_or(usize::MAX),
-            candidates: Vec::new(),
-            truncated: false,
-            generated_count: 0,
-            over_cap: true,
-        };
+            usize::try_from(product.unwrap_or(u64::MAX)).unwrap_or(usize::MAX),
+            true,
+        );
     }
     let rows = assignments(types);
     let mask = if rows.len() == 64 {
@@ -317,16 +366,7 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
     } else {
         (1_u64 << rows.len()) - 1
     };
-    let mut space = CandidateSpace {
-        arity: types.len(),
-        max_nodes,
-        max_candidates,
-        domain_size: rows.len(),
-        candidates: Vec::new(),
-        truncated: false,
-        generated_count: 0,
-        over_cap: false,
-    };
+    let mut space = fresh_space(types.len(), max_nodes, max_candidates, rows.len(), false);
     let leaves = typed_leaves(types);
     let predicates = typed_predicates(types);
     let mut entries = Vec::<TypedEntry>::new();
@@ -334,6 +374,7 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
     let mut seen = HashSet::new();
 
     for size in 1..=max_nodes {
+        let stable_at_size = space.candidates.len();
         let mut layer = Vec::new();
         let nodes: Box<dyn Iterator<Item = TypedNode>> = if size == 1 {
             Box::new(leaves.clone().into_iter())
@@ -357,7 +398,7 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
         };
         for node in nodes {
             if space.generated_count == max_candidates {
-                space.truncated = true;
+                cut_space(&mut space, size, stable_at_size);
                 return space;
             }
             let table = typed_table(&node, &entries, &rows, mask);
@@ -371,6 +412,7 @@ pub fn generate_typed(types: &[Ty], max_nodes: usize, max_candidates: usize) -> 
         entries.extend(layer);
         offsets.push(entries.len());
     }
+    close_space(&mut space);
     space
 }
 

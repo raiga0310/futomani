@@ -1115,8 +1115,8 @@ fn check_candidates(
     // Candidates are deduplicated again on this domain: generation
     // dedupes on the full type domain, and two candidates that differ
     // only outside the precondition domain are the same behavior here.
-    let mut passing: Vec<(&Expr, Vec<bool>)> = Vec::new();
-    for candidate in space.candidates() {
+    let mut passing: Vec<(usize, &Expr, Vec<bool>)> = Vec::new();
+    for (index, candidate) in space.candidates().iter().enumerate() {
         let table = behavior(candidate, domain);
         let passes = rows.required.iter().all(|(row, expected)| {
             table
@@ -1127,16 +1127,17 @@ fn check_candidates(
                 .get(*row)
                 .is_some_and(|actual| !excluded.contains(&Value::Bool(*actual)))
         });
-        if passes && !passing.iter().any(|(_, held)| *held == table) {
-            passing.push((candidate, table));
+        if passes && !passing.iter().any(|(_, _, held)| *held == table) {
+            passing.push((index, candidate, table));
         }
     }
     let mut passing = passing.into_iter();
-    let Some((first, first_table)) = passing.next() else {
+    let Some((first_index, first, first_table)) = passing.next() else {
         return if space.truncated() {
+            let reason = unrealised_truncation_reason(space);
             (
-                Check::with_reason(Unknown, RealisabilityEvidence, TRUNCATED),
-                Check::with_reason(Unknown, None, TRUNCATED),
+                Check::with_reason(Unknown, RealisabilityEvidence, reason.clone()),
+                Check::with_reason(Unknown, None, reason),
             )
         } else {
             (
@@ -1147,7 +1148,7 @@ fn check_candidates(
     };
 
     // CandidateSpace already keeps exactly one smallest representative per visited table.
-    let sufficiency = if let Some((second, second_table)) = passing.next() {
+    let sufficiency = if let Some((_, second, second_table)) = passing.next() {
         let example = domain
             .iter()
             .cloned()
@@ -1167,6 +1168,22 @@ fn check_candidates(
             })
             .expect("distinct candidate tables must differ on a domain input");
         Check::new(Violated, Some(example))
+    } else if space.truncated()
+        && space.completed_size() > 0
+        && first_index < space.stable_candidate_count()
+    {
+        // The open size may still hide another passer, so uniqueness
+        // stays unknown. The representative from the finished sizes is
+        // kept: it will not be displaced by a later expression of an
+        // earlier size.
+        Check::with_reason(
+            Unknown,
+            Some(SufficiencyEvidence::Unique(Representative {
+                body: render_expr(first, signature.params()),
+                truth_table: first_table,
+            })),
+            kept_representative_reason(space),
+        )
     } else if space.truncated() {
         Check::with_reason(Unknown, None, TRUNCATED)
     } else {
@@ -1179,6 +1196,34 @@ fn check_candidates(
         )
     };
     (Check::new(Satisfied, RealisabilityEvidence), sufficiency)
+}
+
+/// Reason when no visited candidate passes and a later size was cut.
+///
+/// A cut inside size 1 has no finished size, so the historical
+/// truncation sentence stays.
+fn unrealised_truncation_reason(space: &CandidateSpace) -> String {
+    let Some(open) = space
+        .truncated_size()
+        .filter(|_| space.completed_size() > 0)
+    else {
+        return TRUNCATED.to_owned();
+    };
+    let completed = space.completed_size();
+    format!(
+        "Completed expression sizes 1 through {completed} do not realise the tests. Size {open} was demoted because the candidate exploration limit was reached before that size finished."
+    )
+}
+
+/// Reason when the only passer sits in a finished size and a later size was cut.
+fn kept_representative_reason(space: &CandidateSpace) -> String {
+    let completed = space.completed_size();
+    let open = space
+        .truncated_size()
+        .unwrap_or(completed.saturating_add(1));
+    format!(
+        "A unique representative was found in completed expression sizes 1 through {completed}. Size {open} was demoted because the candidate exploration limit was reached before that size finished, so uniqueness over the whole bound is unknown."
+    )
 }
 
 /// The valued counterpart of [`check_candidates`]: behaviors are output columns of values, compared against the same expectations.

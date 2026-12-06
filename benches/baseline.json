@@ -14,5 +14,17 @@
   "project mode, phase30 fixture (insert)": {
     "median_ms": 2.899276,
     "min_ms": 2.692556
+  },
+  "S1: 47-variant enum bool function (file)": {
+    "median_ms": 2.528827,
+    "min_ms": 2.360484
+  },
+  "S2: four cut integers, 40 tests (file)": {
+    "median_ms": 4.000546,
+    "min_ms": 3.792864
+  },
+  "S3: string-key state, 24 traces (file)": {
+    "median_ms": 3.396279,
+    "min_ms": 3.009098
   }
 }

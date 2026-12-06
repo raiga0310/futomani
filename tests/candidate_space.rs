@@ -28,6 +28,13 @@ fn default_exploration_completes_with_pinned_counts() {
         assert!(!space.truncated(), "arity {arity} must not truncate");
         assert_eq!(space.generated_count(), visited, "arity {arity} visited");
         assert_eq!(space.candidates().len(), tables, "arity {arity} tables");
+        assert_eq!(space.completed_size(), 7, "arity {arity} completed size");
+        assert_eq!(space.truncated_size(), None, "arity {arity} open size");
+        assert_eq!(
+            space.stable_candidate_count(),
+            tables,
+            "arity {arity} stable candidates"
+        );
     }
 }
 
@@ -249,4 +256,22 @@ fn interval_rows_above_the_cap_are_not_enumerated() {
     assert_eq!(space.generated_count(), 0);
     assert!(space.candidates().is_empty(), "{:?}", space.candidates());
     assert_eq!(space.domain_size(), 289);
+    assert_eq!(space.completed_size(), 0);
+    assert_eq!(space.truncated_size(), None);
+    assert_eq!(space.stable_candidate_count(), 0);
+}
+
+/// Four Booleans at eight nodes hit the `100_000` cap inside size 8.
+/// Sizes 1 through 7 are exactly the default space. Size 8 adds no
+/// new truth table before the cap, so it is the only demoted layer.
+#[test]
+fn four_bools_at_eight_nodes_demote_only_the_open_size() {
+    let space = generate(4, 8, 100_000);
+    assert!(space.truncated());
+    assert!(!space.over_cap());
+    assert_eq!(space.generated_count(), 100_000);
+    assert_eq!(space.completed_size(), 7);
+    assert_eq!(space.truncated_size(), Some(8));
+    assert_eq!(space.stable_candidate_count(), 366);
+    assert_eq!(space.candidates().len(), 366);
 }

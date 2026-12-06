@@ -446,7 +446,14 @@ struct ProductCell {
 
 struct Model {
     axes: Vec<Axis>,
+    /// Equivalence class of each cell on each axis. Variant cells the
+    /// body does not name share one class; every other cell is its own.
+    classes: Vec<Vec<usize>>,
     cells: Vec<ProductCell>,
+    /// Times the body was evaluated while building cell behaviors.
+    /// Equivalent variants share the representative's evaluation.
+    #[cfg(test)]
+    behavior_evaluations: usize,
 }
 
 struct Collected {
@@ -469,6 +476,9 @@ struct Collected {
     index_flips: BTreeMap<(usize, u32), Vec<i128>>,
     /// Non-integer elements compared at a literal index.
     index_finite: BTreeSet<(usize, u32)>,
+    /// Enum variants named by an equality atom, per parameter.
+    /// Variants absent from this set are behaviorally identical.
+    variants: BTreeMap<usize, BTreeSet<String>>,
 }
 
 fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
@@ -487,6 +497,7 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         payload_finite: BTreeSet::new(),
         index_flips: BTreeMap::new(),
         index_finite: BTreeSet::new(),
+        variants: BTreeMap::new(),
     };
     if let Some(precondition) = signature.precondition() {
         collect_expr(precondition, &mut collected);
@@ -497,8 +508,16 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
     }
     let plans = depend::index_plans(signature, body).map_err(limit_from_depend)?;
     let axes = build_axes(signature, &collected, &plans)?;
-    let cells = product(signature, body, &axes)?;
-    Ok(Model { axes, cells })
+    let classes = axis_classes(&axes, &collected.variants);
+    let mut cache = BehaviorCache::new();
+    let cells = product(signature, body, &axes, &classes, &mut cache)?;
+    Ok(Model {
+        axes,
+        classes,
+        cells,
+        #[cfg(test)]
+        behavior_evaluations: cache.evaluations,
+    })
 }
 
 fn limit_from_depend(limit: depend::DependLimit) -> Limit {
@@ -615,7 +634,8 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
         | Expr::PayloadIs { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => collect_observed(expr, collected),
-        Expr::Lit(_) | Expr::Var(_) | Expr::Is(_, _) => {}
+        Expr::Is(index, value) => record_variant_atom(collected, *index, value),
+        Expr::Lit(_) | Expr::Var(_) => {}
         Expr::Not(inner) => collect_expr(inner, collected),
         Expr::And(left, right) | Expr::Or(left, right) => {
             collect_expr(left, collected);
@@ -688,6 +708,18 @@ fn collect_observed(expr: &Expr, collected: &mut Collected) {
         | Expr::And(_, _)
         | Expr::Or(_, _) => {}
     }
+}
+
+/// Records `param == Enum::Variant`. Unnamed variants stay one class.
+fn record_variant_atom(collected: &mut Collected, index: usize, value: &Value) {
+    let Value::Variant(path) = value else {
+        return;
+    };
+    collected
+        .variants
+        .entry(index)
+        .or_default()
+        .insert(path.clone());
 }
 
 fn cmp_flips(op: CmpOp, value: i128) -> Vec<i128> {
@@ -851,6 +883,43 @@ fn render_char_interval(name: &str, interval: Interval) -> String {
             _ => format!("{name} (any)"),
         },
     }
+}
+
+/// Class id of each cell. Enum variants no atom names share one id.
+fn axis_classes(axes: &[Axis], mentioned: &BTreeMap<usize, BTreeSet<String>>) -> Vec<Vec<usize>> {
+    axes.iter()
+        .map(|axis| classes_of_axis(axis, mentioned))
+        .collect()
+}
+
+fn classes_of_axis(axis: &Axis, mentioned: &BTreeMap<usize, BTreeSet<String>>) -> Vec<usize> {
+    let AxisSource::Param(param) = axis.source else {
+        return (0..axis.cells.len()).collect();
+    };
+    let variant_axis = axis
+        .cells
+        .iter()
+        .any(|cell| matches!(cell.representative, Value::Variant(_)));
+    if !variant_axis {
+        return (0..axis.cells.len()).collect();
+    }
+    let named = mentioned.get(&param);
+    let mut shared = None;
+    let mut classes = Vec::with_capacity(axis.cells.len());
+    for (index, cell) in axis.cells.iter().enumerate() {
+        let Value::Variant(path) = &cell.representative else {
+            classes.push(index);
+            continue;
+        };
+        if named.is_some_and(|set| set.contains(path)) {
+            classes.push(index);
+            continue;
+        }
+        let class = shared.unwrap_or(index);
+        shared = Some(class);
+        classes.push(class);
+    }
+    classes
 }
 
 fn discrete_axis(index: usize, name: &str, values: Vec<Value>) -> Axis {
@@ -2271,9 +2340,15 @@ fn enum_payload_value(ty: Option<&Ty>, index: u8, value: &Value) -> Value {
     }
 }
 
-fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<ProductCell>, Limit> {
+fn product(
+    signature: &Signature,
+    body: &Body,
+    axes: &[Axis],
+    classes: &[Vec<usize>],
+    cache: &mut BehaviorCache,
+) -> Result<Vec<ProductCell>, Limit> {
     if axes.iter().any(|axis| axis.guard.is_some()) {
-        return dependent_product(signature, body, axes);
+        return dependent_product(signature, body, axes, classes, cache);
     }
     let sliced = signature
         .param_types()
@@ -2281,7 +2356,7 @@ fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<Prod
         .any(|ty| matches!(ty, Ty::Slice { .. }))
         || !signature.absorbed.is_empty();
     if sliced {
-        return project_product(signature, body, axes);
+        return project_product(signature, body, axes, classes, cache);
     }
     let mut count: usize = 1;
     for axis in axes {
@@ -2318,7 +2393,14 @@ fn product(signature: &Signature, body: &Body, axes: &[Axis]) -> Result<Vec<Prod
         {
             continue;
         }
-        let behavior = behavior_at(body, &representative, signature.params());
+        let behavior = cached_behavior(
+            cache,
+            classes,
+            &axis_index,
+            body,
+            &representative,
+            signature.params(),
+        );
         let label = if labels.is_empty() {
             "the only point".to_owned()
         } else {
@@ -2338,6 +2420,8 @@ fn project_product(
     signature: &Signature,
     body: &Body,
     axes: &[Axis],
+    classes: &[Vec<usize>],
+    cache: &mut BehaviorCache,
 ) -> Result<Vec<ProductCell>, Limit> {
     let mut count: usize = 1;
     for axis in axes {
@@ -2372,7 +2456,14 @@ fn project_product(
         {
             continue;
         }
-        let behavior = behavior_at(body, &representative, signature.params());
+        let behavior = cached_behavior(
+            cache,
+            classes,
+            &axis_index,
+            body,
+            &representative,
+            signature.params(),
+        );
         cells.push(ProductCell {
             label: cell_labels(axes, &axis_index).join(", "),
             representative,
@@ -2387,10 +2478,20 @@ fn dependent_product(
     signature: &Signature,
     body: &Body,
     axes: &[Axis],
+    classes: &[Vec<usize>],
+    cache: &mut BehaviorCache,
 ) -> Result<Vec<ProductCell>, Limit> {
     let mut cells = Vec::new();
     let mut choices = Vec::new();
-    walk_sum(signature, body, axes, &mut choices, &mut cells)?;
+    walk_sum(
+        signature,
+        body,
+        axes,
+        classes,
+        cache,
+        &mut choices,
+        &mut cells,
+    )?;
     Ok(cells)
 }
 
@@ -2398,6 +2499,8 @@ fn walk_sum(
     signature: &Signature,
     body: &Body,
     axes: &[Axis],
+    classes: &[Vec<usize>],
+    cache: &mut BehaviorCache,
     choices: &mut Vec<usize>,
     cells: &mut Vec<ProductCell>,
 ) -> Result<(), Limit> {
@@ -2415,7 +2518,14 @@ fn walk_sum(
         {
             return Ok(());
         }
-        let behavior = behavior_at(body, &representative, signature.params());
+        let behavior = cached_behavior(
+            cache,
+            classes,
+            choices,
+            body,
+            &representative,
+            signature.params(),
+        );
         cells.push(ProductCell {
             label: cell_labels(axes, choices).join(", "),
             representative,
@@ -2435,13 +2545,13 @@ fn walk_sum(
     });
     if !live {
         choices.push(INACTIVE);
-        walk_sum(signature, body, axes, choices, cells)?;
+        walk_sum(signature, body, axes, classes, cache, choices, cells)?;
         choices.pop();
         return Ok(());
     }
     for index in 0..factor.cells.len() {
         choices.push(index);
-        walk_sum(signature, body, axes, choices, cells)?;
+        walk_sum(signature, body, axes, classes, cache, choices, cells)?;
         choices.pop();
     }
     Ok(())
@@ -2778,6 +2888,65 @@ fn behavior_at(body: &Body, inputs: &[Value], params: &[String]) -> Behavior {
         Body::Bool(expr) => Behavior::Constant(Value::Bool(eval(expr, inputs))),
         Body::Valued(expr) => value_behavior(expr, inputs, params),
     }
+}
+
+/// Behaviors already computed for an equivalence class.
+///
+/// A product stays within [`CELL_CAP`], so a linear lookup is enough.
+struct BehaviorCache {
+    entries: Vec<(Vec<usize>, Behavior)>,
+    #[cfg(test)]
+    evaluations: usize,
+}
+
+impl BehaviorCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            #[cfg(test)]
+            evaluations: 0,
+        }
+    }
+}
+
+/// Class id per axis. An inactive dependent axis stays [`INACTIVE`].
+fn class_key(classes: &[Vec<usize>], axis_index: &[usize]) -> Vec<usize> {
+    axis_index
+        .iter()
+        .enumerate()
+        .map(|(position, chosen)| {
+            if *chosen == INACTIVE {
+                INACTIVE
+            } else {
+                classes
+                    .get(position)
+                    .and_then(|row| row.get(*chosen).copied())
+                    .unwrap_or(*chosen)
+            }
+        })
+        .collect()
+}
+
+/// Evaluates `body` once per equivalence class and reuses that behavior.
+fn cached_behavior(
+    cache: &mut BehaviorCache,
+    classes: &[Vec<usize>],
+    axis_index: &[usize],
+    body: &Body,
+    inputs: &[Value],
+    params: &[String],
+) -> Behavior {
+    let key = class_key(classes, axis_index);
+    if let Some((_, behavior)) = cache.entries.iter().find(|(held, _)| *held == key) {
+        return behavior.clone();
+    }
+    let behavior = behavior_at(body, inputs, params);
+    #[cfg(test)]
+    {
+        cache.evaluations = cache.evaluations.saturating_add(1);
+    }
+    cache.entries.push((key, behavior.clone()));
+    behavior
 }
 
 fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Behavior {
@@ -3123,16 +3292,60 @@ fn cell_suggestion(
 }
 
 /// The `Unwitnessed cell` / `Suggested input` pairs.
+///
+/// Cells in one equivalence class share a pair. A class of one cell
+/// keeps the historical two lines. A larger class names its first cell
+/// and lists the rest. Witnesses stay per cell, so a witnessed member
+/// is absent from the list and does not cover the others.
 fn unwitnessed_lines(model: &Model, cells: &[DecompositionCell]) -> Vec<String> {
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (index, (cell, report)) in model.cells.iter().zip(cells).enumerate() {
+        if report.suggestion.is_none() {
+            continue;
+        }
+        let key = class_key(&model.classes, &cell.axis_index);
+        if let Some((_, members)) = groups.iter_mut().find(|(held, _)| *held == key) {
+            members.push(index);
+        } else {
+            groups.push((key, vec![index]));
+        }
+    }
     let mut lines = Vec::new();
-    for (cell, report) in model.cells.iter().zip(cells) {
-        let Some(suggestion) = &report.suggestion else {
+    for (_, members) in groups {
+        let Some(first_index) = members.first().copied() else {
             continue;
         };
-        lines.push(format!("Unwitnessed cell: {}", cell.label));
+        let (Some(cell), Some(suggestion)) = (
+            model.cells.get(first_index),
+            cells
+                .get(first_index)
+                .and_then(|report| report.suggestion.as_deref()),
+        ) else {
+            continue;
+        };
+        if members.len() == 1 {
+            lines.push(format!("Unwitnessed cell: {}", cell.label));
+        } else {
+            let count = members.len();
+            let labels = joined_labels(model, &members);
+            lines.push(format!(
+                "Unwitnessed cell: {} ({count} equivalent variants: {labels})",
+                cell.label
+            ));
+        }
         lines.push(format!("Suggested input: {suggestion}"));
     }
     lines
+}
+
+fn joined_labels(model: &Model, members: &[usize]) -> String {
+    let mut labels = Vec::new();
+    for index in members {
+        if let Some(cell) = model.cells.get(*index) {
+            labels.push(cell.label.as_str());
+        }
+    }
+    labels.join(", ")
 }
 
 fn locate(model: &Model, inputs: &[Value]) -> Option<usize> {
@@ -4120,9 +4333,13 @@ fn synthetic_element_model(
             })
         })
         .collect();
+    let classes = vec![(0..axis.cells.len()).collect::<Vec<_>>()];
     Model {
         axes: vec![axis],
+        classes,
         cells: product_cells,
+        #[cfg(test)]
+        behavior_evaluations: 0,
     }
 }
 
@@ -4361,5 +4578,21 @@ mod tests {
         assert_eq!(intervals[1].lo, Some(13));
         assert_eq!(intervals[1].hi, Some(19));
         assert_eq!(intervals[2].lo, Some(20));
+    }
+
+    #[test]
+    fn undistinguished_enum_variants_share_one_evaluation() {
+        let source =
+            include_str!("../tests/fixtures/phase41-wishlist/undistinguished-variants/impl.rs");
+        let implementation = crate::frontend::parse_implementation(source, "is_operator")
+            .expect("the phase 41 fixture parses");
+        let body = implementation
+            .body
+            .as_ref()
+            .expect("the fixture body lowers");
+        let model = build_model(&implementation.signature, body)
+            .unwrap_or_else(|limit| panic!("the decomposition builds: {}", limit.detail()));
+        assert_eq!(model.cells.len(), 47);
+        assert_eq!(model.behavior_evaluations, 3);
     }
 }

@@ -4,6 +4,30 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.44.0 — 2026-12-06
+
+- Enum variants that no equality atom names share one behavior
+  evaluation. Witnesses stay per variant, so a witnessed member does
+  not cover the others. The unwitnessed report keeps one line per
+  class: a single cell keeps the old wording, and a larger class names
+  its first cell, the count, and every label in the class. A named
+  variant the tests miss stays on its own line. `is_operator` over the
+  47-variant `Token` enum is still 47 cells. The body is evaluated 3
+  times while building those cells, instead of once per cell. A1, A2,
+  B2, and C stay Satisfied. B1 stays Violated.
+- `--class-sufficiency` records the expression size a candidate cap
+  cuts. Sizes that finished are a completed subspace. When the only
+  passing candidate is in that subspace, sufficiency stays Unknown and
+  the report keeps the representative, naming the demoted size. A cut
+  inside the first size still drops the representative. Two visited
+  passers are still Violated. Enumeration order is unchanged, so the
+  pinned witness strings and visited counts stay put. Splitting the
+  search by fixing atoms was not done, because that reorder would move
+  those pins. The valued generator still demotes its whole space.
+- File-mode stress, best of 15: a 47-variant enum 2.36 ms, four cut
+  integers with 40 tests 3.79 ms, and 24 string-key traces 3.01 ms.
+  None exceeds 100 ms, so this version does not add parallelism.
+
 ## 0.43.0 — 2026-12-06
 
 - Method diagnosis accepts string keys and string values on the one

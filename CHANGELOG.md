@@ -4,6 +4,32 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.45.0 — 2026-12-07
+
+- A tuple variant may carry one to four fields. Each field is an
+  integer, `bool`, `char`, `&str`, or `String`. A field the body binds
+  and reads is an axis under that variant. A single field keeps the
+  name `{param}.{variant}`. Further fields are `{param}.{variant}.{index}`.
+- A string field uses the existing string lattice: one cell per literal
+  the body compares against, plus one other cell. Test strings that are
+  not body literals fall in the other cell. `is_fast` witnesses `Run`
+  against `"fast"`, `Run` against every other string, and `Stop`, so
+  every check is Satisfied.
+- Two fields compared with each other (`a == b`) split equal from not
+  equal, under the same variant guard. `is_balanced` is four cells.
+  `Empty` is unwitnessed, so B1 is Violated. A2, B2, and C are Satisfied.
+- `is_home` (`n == 0 && s == "home"`) is not all Satisfied. Equality on
+  an integer is three intervals, and a string comparison is two cells.
+  The tests leave `n < 0` with either string, and `n >= 1` with a string
+  other than `"home"`, unwitnessed. B1 is Violated. B2 is Satisfied.
+  The same three cells are unwitnessed for `fn is_home(n: i32, s: String)`.
+  `Empty` itself is witnessed.
+- A returned enum uses the same value. `make` returns `Ev::Pair(x, x)`
+  or `Ev::Empty`, and `label` returns `Cmd::Run("fast")` or `Cmd::Stop`.
+  Both are fully determined.
+- Five or more fields, `f64`, a nested enum, and struct variants stay
+  unsupported, each with its own reason.
+
 ## 0.44.0 — 2026-12-06
 
 - Enum variants that no equality atom names share one behavior

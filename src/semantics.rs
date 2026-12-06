@@ -95,6 +95,7 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
         | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => eval_observed(expr, inputs),
         Expr::Not(child) => !eval(child, inputs),
@@ -139,6 +140,18 @@ fn eval_observed(expr: &Expr, inputs: &[Value]) -> bool {
         }
         Expr::PayloadIs { param, side, value } => {
             payload_value(inputs, *param, *side).is_some_and(|payload| payload == value)
+        }
+        Expr::PayloadSame {
+            param,
+            left,
+            right,
+            negate,
+        } => {
+            // Both missing is not equality: a different tag carries neither field.
+            let equal = payload_value(inputs, *param, *left)
+                .zip(payload_value(inputs, *param, *right))
+                .is_some_and(|(left_value, right_value)| left_value == right_value);
+            if *negate { !equal } else { equal }
         }
         Expr::IndexCmp {
             param,
@@ -245,14 +258,23 @@ fn payload_int(inputs: &[Value], param: usize, side: PayloadSide) -> Option<i128
             PayloadSide::Some,
             Value::OptionInt(Some(payload)) | Value::NestInt(Some(Some(payload))),
         ) => Some(*payload),
-        (PayloadSide::Ok, Value::Ok(payload))
-        | (PayloadSide::Err, Value::Err(payload))
-        | (PayloadSide::Enum(_), Value::WithPayload { payload, .. }) => match payload.as_ref() {
-            Value::Int(payload) => Some(*payload),
-            Value::Char(ch) => Some(crate::ir::code_point(*ch)),
-            _ => None,
-        },
-        (PayloadSide::Enum(_) | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => None,
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+            match payload.as_ref() {
+                Value::Int(payload) => Some(*payload),
+                Value::Char(ch) => Some(crate::ir::code_point(*ch)),
+                _ => None,
+            }
+        }
+        (PayloadSide::Enum { field, .. }, Value::WithPayload { payloads, .. }) => {
+            match payloads.get(usize::from(field))? {
+                Value::Int(payload) => Some(*payload),
+                Value::Char(ch) => Some(crate::ir::code_point(*ch)),
+                _ => None,
+            }
+        }
+        (PayloadSide::Enum { .. } | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => {
+            None
+        }
     }
 }
 
@@ -269,10 +291,15 @@ fn payload_value(inputs: &[Value], param: usize, side: PayloadSide) -> Option<&V
         );
     };
     match (side, value) {
-        (PayloadSide::Ok, Value::Ok(payload))
-        | (PayloadSide::Err, Value::Err(payload))
-        | (PayloadSide::Enum(_), Value::WithPayload { payload, .. }) => Some(payload),
-        (PayloadSide::Enum(_) | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => None,
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+            Some(payload)
+        }
+        (PayloadSide::Enum { field, .. }, Value::WithPayload { payloads, .. }) => {
+            payloads.get(usize::from(field))
+        }
+        (PayloadSide::Enum { .. } | PayloadSide::Some | PayloadSide::Ok | PayloadSide::Err, _) => {
+            None
+        }
     }
 }
 
@@ -445,10 +472,16 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
             payload_ty,
             payload,
         } => Ok(ctor.apply(payload_ty, try_eval_value(payload, inputs)?)),
-        ValueExpr::EnumCtor { path, payload } => Ok(Value::WithPayload {
-            path: path.clone(),
-            payload: Box::new(try_eval_value(payload, inputs)?),
-        }),
+        ValueExpr::EnumCtor { path, payloads } => {
+            let mut values = Vec::with_capacity(payloads.len());
+            for payload in payloads {
+                values.push(try_eval_value(payload, inputs)?);
+            }
+            Ok(Value::WithPayload {
+                path: path.clone(),
+                payloads: values,
+            })
+        }
     }
 }
 

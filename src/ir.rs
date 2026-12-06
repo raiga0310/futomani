@@ -8,13 +8,21 @@ use serde::Serialize;
 /// cell of a finite axis, so the cell count stays linear in the variant count.
 pub(crate) const MAX_ENUM_VARIANTS: usize = 64;
 
+/// Most fields one tuple variant may carry.
+///
+/// Each bound field is its own axis under that variant, so the product
+/// stays small. Five or more fields are refused rather than guessed.
+pub(crate) const MAX_TUPLE_PAYLOAD_FIELDS: usize = 4;
+
 /// One variant of a [`Ty::Enum`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumVariant {
     /// Variant name, without the enum qualifier.
     pub name: String,
-    /// Scalar payload of a one-field tuple variant. Absent for a unit variant.
-    pub payload: Option<Ty>,
+    /// Tuple payload fields, in source order. Empty for a unit variant.
+    ///
+    /// Each field is an integer, `bool`, `char`, `&str`, or `String`.
+    pub payload: Vec<Ty>,
 }
 
 impl EnumVariant {
@@ -23,7 +31,7 @@ impl EnumVariant {
     pub fn unit(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            payload: None,
+            payload: Vec::new(),
         }
     }
 
@@ -31,6 +39,15 @@ impl EnumVariant {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the variant carries no payload.
+    ///
+    /// Not `const`: `Vec::is_empty` is only const from Rust 1.87, and the
+    /// crate's MSRV is 1.85.
+    #[must_use]
+    pub fn is_unit(&self) -> bool {
+        self.payload.is_empty()
     }
 }
 
@@ -43,9 +60,9 @@ pub enum Ty {
     Option(Box<Ty>),
     /// A user-defined enum, variants in declaration order.
     ///
-    /// A variant is a symbol on the variant axis. A scalar tuple payload,
-    /// when the body reads it, is a separate axis that is live only inside
-    /// that variant. Discriminant values are not stored: they are not axes.
+    /// A variant is a symbol on the variant axis. Each tuple field the body
+    /// reads is a separate axis that is live only inside that variant.
+    /// Discriminant values are not stored: they are not axes.
     Enum {
         /// The enum's name as declared.
         name: String,
@@ -947,13 +964,15 @@ impl Ty {
             (Self::Enum { name, variants }, Value::Variant(path)) => variants
                 .iter()
                 .any(|variant| *path == format!("{name}::{}", variant.name)),
-            (Self::Enum { name, variants }, Value::WithPayload { path, payload }) => {
+            (Self::Enum { name, variants }, Value::WithPayload { path, payloads }) => {
                 variants.iter().any(|variant| {
                     *path == format!("{name}::{}", variant.name)
+                        && variant.payload.len() == payloads.len()
                         && variant
                             .payload
-                            .as_ref()
-                            .is_some_and(|ty| payload_in_carrier(ty, payload))
+                            .iter()
+                            .zip(payloads)
+                            .all(|(ty, value)| payload_in_carrier(ty, value))
                 })
             }
             (Self::Int { domain, .. }, Value::Int(value)) => domain.contains(*value),
@@ -1167,12 +1186,12 @@ pub enum Value {
     /// Also the symbol of a payload variant. Matching treats it as every
     /// payload of that variant. It is not a concrete payload.
     Variant(String),
-    /// A tuple variant and its scalar payload, rendered as `Enum::Variant(payload)`.
+    /// A tuple variant and its payloads, rendered as `Enum::Variant(a, b)`.
     WithPayload {
         /// `Enum::Variant`.
         path: String,
-        /// The payload.
-        payload: Box<Value>,
+        /// Payload fields in source order.
+        payloads: Vec<Value>,
     },
     /// An integer argument within its parameter's domain.
     Int(i128),
@@ -1222,7 +1241,14 @@ impl Value {
             Self::NestInt(Some(None)) => "Some(None)".to_owned(),
             Self::NestInt(Some(Some(value))) => format!("Some(Some({value}))"),
             Self::Variant(path) => path.clone(),
-            Self::WithPayload { path, payload } => format!("{path}({})", payload.render()),
+            Self::WithPayload { path, payloads } => {
+                let inner = payloads
+                    .iter()
+                    .map(Self::render)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{path}({inner})")
+            }
             Self::Int(value) => value.to_string(),
             Self::Char(value) => format!("{value:?}"),
             Self::Float(point) => point.literal(),
@@ -1247,12 +1273,12 @@ impl Value {
                 path == other
             }
             (
-                Self::WithPayload { path, payload },
+                Self::WithPayload { path, payloads },
                 Self::WithPayload {
                     path: other,
-                    payload: got,
+                    payloads: got,
                 },
-            ) => path == other && payload == got,
+            ) => path == other && payloads == got,
             (Self::Variant(_) | Self::WithPayload { .. }, _) => false,
             _ => self == actual,
         }
@@ -1563,7 +1589,7 @@ pub enum Expr {
         /// Literal payload.
         value: i128,
     },
-    /// Equality with a finite payload (`bool`, `Option<bool>`, an enum, or `()`).
+    /// Equality with a finite payload (`bool`, `char`, a string, an enum, or `()`).
     PayloadIs {
         /// Parameter index in signature order.
         param: usize,
@@ -1571,6 +1597,19 @@ pub enum Expr {
         side: PayloadSide,
         /// Literal payload.
         value: Value,
+    },
+    /// Equality of two payloads of the same parameter.
+    ///
+    /// False when either value is not that tag. `!=` sets [`Self::PayloadSame::negate`].
+    PayloadSame {
+        /// Parameter index in signature order.
+        param: usize,
+        /// Left payload.
+        left: PayloadSide,
+        /// Right payload.
+        right: PayloadSide,
+        /// Whether the source wrote `!=`.
+        negate: bool,
     },
     /// `xs[index]` compared with an integer literal.
     IndexCmp {
@@ -1669,8 +1708,13 @@ pub enum PayloadSide {
     Ok,
     /// The `Err` payload of a `Result`.
     Err,
-    /// The payload of the enum variant at this declaration index.
-    Enum(u8),
+    /// One field of the enum variant at this declaration index.
+    Enum {
+        /// Variant index in declaration order.
+        variant: u8,
+        /// Field index inside that variant.
+        field: u8,
+    },
 }
 
 /// An ordering comparison between an integer parameter and a literal.
@@ -1737,6 +1781,7 @@ pub fn node_count(expr: &Expr) -> usize {
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
         | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => 3,
         // Parameter, modulus, remainder operator, residue, equality.
@@ -1796,6 +1841,7 @@ fn write_expr(out: &mut String, expr: &Expr, params: &[String]) {
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
         | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => write_projection(out, expr, params),
         Expr::Not(child) => {
@@ -1910,6 +1956,12 @@ fn write_projection(out: &mut String, expr: &Expr, params: &[String]) {
             let head = format!("{} payload", payload_label(params, *param, *side));
             write_eq(out, &head, &value.render());
         }
+        Expr::PayloadSame {
+            param,
+            left,
+            right,
+            negate,
+        } => write_payload_same(out, params, *param, *left, *right, *negate),
         Expr::IndexCmp {
             param,
             index,
@@ -1938,13 +1990,31 @@ fn write_projection(out: &mut String, expr: &Expr, params: &[String]) {
     }
 }
 
+fn write_payload_same(
+    out: &mut String,
+    params: &[String],
+    param: usize,
+    left: PayloadSide,
+    right: PayloadSide,
+    negate: bool,
+) {
+    let left_label = format!("{} payload", payload_label(params, param, left));
+    let right_label = format!("{} payload", payload_label(params, param, right));
+    let op = if negate { "!=" } else { "==" };
+    out.push_str(&left_label);
+    out.push(' ');
+    out.push_str(op);
+    out.push(' ');
+    out.push_str(&right_label);
+}
+
 fn payload_label(params: &[String], param: usize, side: PayloadSide) -> String {
     let name = param_name(params, param);
     let tag = match side {
         PayloadSide::Some => "Some".to_owned(),
         PayloadSide::Ok => "Ok".to_owned(),
         PayloadSide::Err => "Err".to_owned(),
-        PayloadSide::Enum(index) => format!("variant {index}"),
+        PayloadSide::Enum { variant, field } => format!("variant {variant} field {field}"),
     };
     format!("{name} {tag}")
 }
@@ -2145,15 +2215,16 @@ pub enum ValueExpr {
         /// The payload expression.
         payload: Box<ValueExpr>,
     },
-    /// `Enum::Variant(payload)` when the payload is not a constant.
+    /// `Enum::Variant(payloads)` when a payload is not a constant.
     ///
-    /// A constant payload is stored as [`ValueExpr::Const`] of [`Value::WithPayload`].
-    /// A unit variant is [`ValueExpr::Const`] of [`Value::Variant`].
+    /// A constructor whose every payload is constant is stored as
+    /// [`ValueExpr::Const`] of [`Value::WithPayload`]. A unit variant is
+    /// [`ValueExpr::Const`] of [`Value::Variant`].
     EnumCtor {
         /// `Enum::Variant`.
         path: String,
-        /// The payload expression.
-        payload: Box<ValueExpr>,
+        /// Payload expressions in source order.
+        payloads: Vec<ValueExpr>,
     },
 }
 
@@ -2182,9 +2253,10 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
         ValueExpr::Record { fields, .. } => fields.iter().fold(1, |count, (_, field)| {
             count.saturating_add(value_node_count(field))
         }),
-        ValueExpr::Ctor { payload, .. } | ValueExpr::EnumCtor { payload, .. } => {
-            value_node_count(payload).saturating_add(1)
-        }
+        ValueExpr::Ctor { payload, .. } => value_node_count(payload).saturating_add(1),
+        ValueExpr::EnumCtor { payloads, .. } => payloads.iter().fold(1, |count, payload| {
+            count.saturating_add(value_node_count(payload))
+        }),
     }
 }
 
@@ -2234,8 +2306,13 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
         ValueExpr::Ctor { ctor, payload, .. } => {
             format!("{}({})", ctor.name(), render_value_expr(payload, params))
         }
-        ValueExpr::EnumCtor { path, payload } => {
-            format!("{path}({})", render_value_expr(payload, params))
+        ValueExpr::EnumCtor { path, payloads } => {
+            let inner = payloads
+                .iter()
+                .map(|payload| render_value_expr(payload, params))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{path}({inner})")
         }
     }
 }

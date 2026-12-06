@@ -163,8 +163,11 @@ fn walk_value(expr: &ValueExpr, env: &BTreeMap<usize, i128>, reads: &mut Vec<Ind
                 walk_value(field, env, reads);
             }
         }
-        ValueExpr::Ctor { payload, .. } | ValueExpr::EnumCtor { payload, .. } => {
-            walk_value(payload, env, reads);
+        ValueExpr::Ctor { payload, .. } => walk_value(payload, env, reads),
+        ValueExpr::EnumCtor { payloads, .. } => {
+            for payload in payloads {
+                walk_value(payload, env, reads);
+            }
         }
         ValueExpr::Const(_) | ValueExpr::Param(_) | ValueExpr::Arith(_) => {}
     }
@@ -204,7 +207,8 @@ fn walk_expr(expr: &Expr, env: &BTreeMap<usize, i128>, reads: &mut Vec<IndexRead
         | Expr::Tag { .. }
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
-        | Expr::PayloadIs { .. } => {}
+        | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. } => {}
     }
 }
 
@@ -233,6 +237,7 @@ fn lower_bounds(expr: &Expr) -> BTreeMap<usize, i128> {
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
         | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => BTreeMap::new(),
     }
@@ -264,6 +269,7 @@ fn negated_lower(expr: &Expr) -> BTreeMap<usize, i128> {
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
         | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => BTreeMap::new(),
     }

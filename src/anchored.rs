@@ -395,10 +395,16 @@ enum AxisSource {
         slice: usize,
         key: usize,
     },
-    /// Integer or finite payload, live only under `guard`.
+    /// Integer, string, or finite payload, live only under `guard`.
     Payload {
         param: usize,
         side: PayloadSide,
+    },
+    /// Equality of two fields of one parameter, live only under `guard`.
+    PayloadRel {
+        param: usize,
+        left: PayloadSide,
+        right: PayloadSide,
     },
     /// Literal slice index, live only on length cells that contain it.
     Index {
@@ -413,6 +419,7 @@ enum AxisSource {
 }
 
 /// An earlier axis's cells on which this axis is part of the sum.
+#[derive(Clone)]
 struct AxisGuard {
     /// Index into the axis list. The guarded axis is built later.
     axis: usize,
@@ -470,8 +477,15 @@ struct Collected {
     tags: BTreeSet<(usize, TagKind)>,
     /// Integer cuts on a payload, keyed by parameter and side.
     payload_flips: BTreeMap<(usize, PayloadSide), Vec<i128>>,
-    /// Finite payloads the body reads.
+    /// Finite payloads the body reads (`bool`, `char` through equality, an enum).
     payload_finite: BTreeSet<(usize, PayloadSide)>,
+    /// String literals a payload is compared with. The lattice is those
+    /// literals plus one other cell, the same lattice as a string parameter.
+    payload_strings: BTreeMap<(usize, PayloadSide), Vec<String>>,
+    /// Payloads the body reads, including a field compared only with another field.
+    payload_read: BTreeSet<(usize, PayloadSide)>,
+    /// Equality of two payloads of one parameter. Sides are ordered.
+    payload_relations: Vec<(usize, PayloadSide, PayloadSide)>,
     /// Integer cuts on a literal slice index.
     index_flips: BTreeMap<(usize, u32), Vec<i128>>,
     /// Non-integer elements compared at a literal index.
@@ -495,6 +509,9 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         tags: BTreeSet::new(),
         payload_flips: BTreeMap::new(),
         payload_finite: BTreeSet::new(),
+        payload_strings: BTreeMap::new(),
+        payload_read: BTreeSet::new(),
+        payload_relations: Vec::new(),
         index_flips: BTreeMap::new(),
         index_finite: BTreeSet::new(),
         variants: BTreeMap::new(),
@@ -545,8 +562,11 @@ fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
                 collect_value(field, collected);
             }
         }
-        ValueExpr::Ctor { payload, .. } | ValueExpr::EnumCtor { payload, .. } => {
-            collect_value(payload, collected);
+        ValueExpr::Ctor { payload, .. } => collect_value(payload, collected),
+        ValueExpr::EnumCtor { payloads, .. } => {
+            for payload in payloads {
+                collect_value(payload, collected);
+            }
         }
     }
 }
@@ -632,6 +652,7 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
         | Expr::PayloadCmp { .. }
         | Expr::PayloadEq { .. }
         | Expr::PayloadIs { .. }
+        | Expr::PayloadSame { .. }
         | Expr::IndexCmp { .. }
         | Expr::IndexEq { .. } => collect_observed(expr, collected),
         Expr::Is(index, value) => record_variant_atom(collected, *index, value),
@@ -655,18 +676,44 @@ fn collect_observed(expr: &Expr, collected: &mut Collected) {
             op,
             value,
         } => {
+            collected.payload_read.insert((*param, *side));
             let flips = collected.payload_flips.entry((*param, *side)).or_default();
             flips.extend(cmp_flips(*op, *value));
         }
         Expr::PayloadEq { param, side, value } => {
+            collected.payload_read.insert((*param, *side));
             let flips = collected.payload_flips.entry((*param, *side)).or_default();
             flips.push(*value);
             if let Some(next) = value.checked_add(1) {
                 flips.push(next);
             }
         }
-        Expr::PayloadIs { param, side, .. } => {
-            collected.payload_finite.insert((*param, *side));
+        Expr::PayloadIs { param, side, value } => {
+            collected.payload_read.insert((*param, *side));
+            if let Value::Str(literal) = value {
+                collected
+                    .payload_strings
+                    .entry((*param, *side))
+                    .or_default()
+                    .push(literal.clone());
+            } else {
+                collected.payload_finite.insert((*param, *side));
+            }
+        }
+        Expr::PayloadSame {
+            param, left, right, ..
+        } => {
+            collected.payload_read.insert((*param, *left));
+            collected.payload_read.insert((*param, *right));
+            let (left, right) = if *left <= *right {
+                (*left, *right)
+            } else {
+                (*right, *left)
+            };
+            let relation = (*param, left, right);
+            if !collected.payload_relations.contains(&relation) {
+                collected.payload_relations.push(relation);
+            }
         }
         Expr::IndexCmp {
             param,
@@ -941,24 +988,29 @@ fn discrete_axis(index: usize, name: &str, values: Vec<Value>) -> Axis {
     }
 }
 
-fn string_axis(index: usize, name: &str, mut literals: Vec<String>) -> Axis {
+fn string_axis(index: usize, name: &str, literals: Vec<String>) -> Axis {
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Param(index),
+        cells: string_cells(name, literals),
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: None,
+    }
+}
+
+/// One cell per body literal, plus one cell for every other string.
+fn string_cells(name: &str, mut literals: Vec<String>) -> Vec<AxisCell> {
     let mut seen = BTreeSet::new();
     literals.retain(|literal| seen.insert(literal.clone()));
     if literals.is_empty() {
-        return Axis {
-            name: name.to_owned(),
-            source: AxisSource::Param(index),
-            cells: vec![AxisCell {
-                label: format!("{name} (any)"),
-                representative: Value::Str(String::from("other")),
-                kind: AxisKind::StringOther {
-                    excluded: Vec::new(),
-                },
-            }],
-            rem_atoms: Vec::new(),
-            span: None,
-            guard: None,
-        };
+        return vec![AxisCell {
+            label: format!("{name} (any)"),
+            representative: Value::Str(String::from("other")),
+            kind: AxisKind::StringOther {
+                excluded: Vec::new(),
+            },
+        }];
     }
     let mut cells: Vec<AxisCell> = literals
         .iter()
@@ -974,14 +1026,7 @@ fn string_axis(index: usize, name: &str, mut literals: Vec<String>) -> Axis {
         representative: Value::Str(representative),
         kind: AxisKind::StringOther { excluded: literals },
     });
-    Axis {
-        name: name.to_owned(),
-        source: AxisSource::Param(index),
-        cells,
-        rem_atoms: Vec::new(),
-        span: None,
-        guard: None,
-    }
+    cells
 }
 
 fn float_axis(
@@ -2027,21 +2072,29 @@ fn sum_observed(collected: &Collected, index: usize) -> bool {
             .payload_finite
             .iter()
             .any(|(param, _)| *param == index)
+        || collected
+            .payload_strings
+            .keys()
+            .any(|(param, _)| *param == index)
+        || collected
+            .payload_read
+            .iter()
+            .any(|(param, _)| *param == index)
 }
 
-/// A payload axis is added only for variants whose payload the body reads.
+/// A payload axis is added only for fields the body reads.
 fn enum_payload_observed(ty: &Ty, index: usize, collected: &Collected) -> bool {
     let Ty::Enum { variants, .. } = ty else {
         return false;
     };
     variants.iter().enumerate().any(|(ordinal, variant)| {
-        variant.payload.is_some()
-            && u8::try_from(ordinal)
-                .is_ok_and(|side| payload_observed(collected, index, PayloadSide::Enum(side)))
+        variant.payload.iter().enumerate().any(|(field, _)| {
+            enum_side(ordinal, field).is_some_and(|side| payload_observed(collected, index, side))
+        })
     })
 }
 
-/// The variant axis, plus one guarded payload axis for each observed scalar payload.
+/// The variant axis, one guarded axis per observed field, then field-equality axes.
 fn build_enum_axes(
     origin: usize,
     index: usize,
@@ -2056,31 +2109,151 @@ fn build_enum_axes(
     };
     let mut axes = vec![discrete_axis(index, name, ty.values())];
     for (ordinal, variant) in variants.iter().enumerate() {
-        let Some(payload) = &variant.payload else {
-            continue;
-        };
         let Ok(side_index) = u8::try_from(ordinal) else {
             continue;
         };
-        let side = PayloadSide::Enum(side_index);
-        if !payload_observed(collected, index, side) {
+        for (field, payload) in variant.payload.iter().enumerate() {
+            let Ok(field_index) = u8::try_from(field) else {
+                continue;
+            };
+            let side = PayloadSide::Enum {
+                variant: side_index,
+                field: field_index,
+            };
+            if !payload_observed(collected, index, side) {
+                continue;
+            }
+            let axis_name = payload_axis_name(name, &variant.name, variant.payload.len(), field);
+            let guard = AxisGuard {
+                axis: origin,
+                cells: vec![ordinal],
+            };
+            let payload_axis = if payload.is_int() {
+                integer_payload_axis(index, &axis_name, payload, side, guard, collected)?
+            } else if payload.is_char() {
+                char_payload_axis(index, &axis_name, side, guard, collected)?
+            } else if payload.is_str_carrier() {
+                string_payload_axis(index, &axis_name, side, guard, collected)
+            } else {
+                finite_payload_axis(index, &axis_name, payload, side, guard)
+            };
+            axes.push(payload_axis);
+        }
+    }
+    for &(param, left, right) in &collected.payload_relations {
+        if param != index {
             continue;
         }
-        let axis_name = format!("{name}.{}", variant.name);
-        let guard = AxisGuard {
-            axis: origin,
-            cells: vec![ordinal],
+        let Some(relation) = payload_relation_axis(name, variants, origin, param, left, right)
+        else {
+            continue;
         };
-        let payload_axis = if payload.is_int() {
-            integer_payload_axis(index, &axis_name, payload, side, guard, collected)?
-        } else if payload.is_char() {
-            char_payload_axis(index, &axis_name, side, guard, collected)?
-        } else {
-            finite_payload_axis(index, &axis_name, payload, side, guard)
-        };
-        axes.push(payload_axis);
+        axes.push(relation);
     }
     Ok(axes)
+}
+
+fn enum_side(ordinal: usize, field: usize) -> Option<PayloadSide> {
+    Some(PayloadSide::Enum {
+        variant: u8::try_from(ordinal).ok()?,
+        field: u8::try_from(field).ok()?,
+    })
+}
+
+/// A single field keeps `{param}.{variant}`. Later fields are numbered.
+fn payload_axis_name(param: &str, variant: &str, fields: usize, field: usize) -> String {
+    if fields == 1 {
+        format!("{param}.{variant}")
+    } else {
+        format!("{param}.{variant}.{field}")
+    }
+}
+
+fn string_payload_axis(
+    index: usize,
+    name: &str,
+    side: PayloadSide,
+    guard: AxisGuard,
+    collected: &Collected,
+) -> Axis {
+    let literals = collected
+        .payload_strings
+        .get(&(index, side))
+        .cloned()
+        .unwrap_or_default();
+    Axis {
+        name: name.to_owned(),
+        source: AxisSource::Payload { param: index, side },
+        cells: string_cells(name, literals),
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: Some(guard),
+    }
+}
+
+/// Equal versus not equal, live only inside the variant that owns both fields.
+fn payload_relation_axis(
+    param_name: &str,
+    variants: &[crate::ir::EnumVariant],
+    origin: usize,
+    param: usize,
+    left: PayloadSide,
+    right: PayloadSide,
+) -> Option<Axis> {
+    let PayloadSide::Enum {
+        variant,
+        field: left_field,
+    } = left
+    else {
+        return None;
+    };
+    let PayloadSide::Enum {
+        variant: right_variant,
+        field: right_field,
+    } = right
+    else {
+        return None;
+    };
+    if variant != right_variant {
+        return None;
+    }
+    let declared = variants.get(usize::from(variant))?;
+    let left_name = payload_axis_name(
+        param_name,
+        &declared.name,
+        declared.payload.len(),
+        usize::from(left_field),
+    );
+    let right_name = payload_axis_name(
+        param_name,
+        &declared.name,
+        declared.payload.len(),
+        usize::from(right_field),
+    );
+    let equal = format!("{left_name} == {right_name}");
+    let differ = format!("{left_name} != {right_name}");
+    Some(Axis {
+        name: equal.clone(),
+        source: AxisSource::PayloadRel { param, left, right },
+        cells: vec![
+            AxisCell {
+                label: differ,
+                representative: Value::Bool(false),
+                kind: AxisKind::Discrete,
+            },
+            AxisCell {
+                label: equal,
+                representative: Value::Bool(true),
+                kind: AxisKind::Discrete,
+            },
+        ],
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: Some(AxisGuard {
+            axis: origin,
+            cells: vec![usize::from(variant)],
+        }),
+    })
 }
 
 /// `char` payload on the code-point axis, live only inside its variant.
@@ -2135,6 +2308,8 @@ fn char_payload_axis(
 fn payload_observed(collected: &Collected, index: usize, side: PayloadSide) -> bool {
     collected.payload_flips.contains_key(&(index, side))
         || collected.payload_finite.contains(&(index, side))
+        || collected.payload_strings.contains_key(&(index, side))
+        || collected.payload_read.contains(&(index, side))
 }
 
 fn whole_axis(index: usize, name: &str, ty: &Ty) -> Axis {
@@ -2315,28 +2490,147 @@ fn wrap_payload_for(ty: Option<&Ty>, side: PayloadSide, value: &Value) -> Value 
         },
         PayloadSide::Ok => Value::Ok(Box::new(value.clone())),
         PayloadSide::Err => Value::Err(Box::new(value.clone())),
-        PayloadSide::Enum(index) => enum_payload_value(ty, index, value),
+        PayloadSide::Enum { variant, field } => fresh_enum_payload(ty, variant, field, value),
     }
 }
 
-/// Wraps a payload representative as `Enum::Variant(payload)`.
-fn enum_payload_value(ty: Option<&Ty>, index: u8, value: &Value) -> Value {
-    let Some(Ty::Enum { name, variants }) = ty else {
+/// Writes one field of an enum value, keeping sibling fields already chosen.
+fn place_payload(slot: &mut Option<Value>, ty: Option<&Ty>, side: PayloadSide, value: &Value) {
+    let PayloadSide::Enum { variant, field } = side else {
+        *slot = Some(wrap_payload_for(ty, side, value));
+        return;
+    };
+    let Some((path, defaults)) = enum_shell(ty, variant) else {
+        *slot = Some(value.clone());
+        return;
+    };
+    let mut payloads = match slot.take() {
+        Some(Value::WithPayload {
+            path: held,
+            payloads,
+        }) if held == path && payloads.len() == defaults.len() => payloads,
+        _ => defaults,
+    };
+    let stored = store_field(ty, variant, field, value);
+    if let Some(place) = payloads.get_mut(usize::from(field)) {
+        *place = stored;
+    }
+    *slot = Some(Value::WithPayload { path, payloads });
+}
+
+/// A fresh tuple variant whose `field` holds `value` and the others hold defaults.
+fn fresh_enum_payload(ty: Option<&Ty>, variant: u8, field: u8, value: &Value) -> Value {
+    let Some((path, mut payloads)) = enum_shell(ty, variant) else {
         return value.clone();
     };
-    let Some(variant) = variants.get(usize::from(index)) else {
-        return value.clone();
+    let stored = store_field(ty, variant, field, value);
+    if let Some(place) = payloads.get_mut(usize::from(field)) {
+        *place = stored;
+    }
+    Value::WithPayload { path, payloads }
+}
+
+fn enum_shell(ty: Option<&Ty>, variant: u8) -> Option<(String, Vec<Value>)> {
+    let Ty::Enum { name, variants } = ty? else {
+        return None;
     };
-    let path = format!("{name}::{}", variant.name);
-    let stored = match (variant.payload.as_ref(), value) {
+    let declared = variants.get(usize::from(variant))?;
+    let path = format!("{name}::{}", declared.name);
+    let payloads = declared.payload.iter().map(default_payload).collect();
+    Some((path, payloads))
+}
+
+fn store_field(ty: Option<&Ty>, variant: u8, field: u8, value: &Value) -> Value {
+    let field_ty = enum_field_ty(ty, variant, field);
+    match (field_ty, value) {
         (Some(Ty::Char), Value::Int(code)) => {
             crate::ir::scalar_char(*code).map_or_else(|| value.clone(), Value::Char)
         }
         _ => value.clone(),
+    }
+}
+
+fn enum_field_ty(ty: Option<&Ty>, variant: u8, field: u8) -> Option<&Ty> {
+    let Ty::Enum { variants, .. } = ty? else {
+        return None;
     };
-    Value::WithPayload {
-        path,
-        payload: Box::new(stored),
+    variants
+        .get(usize::from(variant))?
+        .payload
+        .get(usize::from(field))
+}
+
+/// Moves the right-hand field so the two fields agree with `want_equal`.
+///
+/// Field axes of an unbounded integer both represent `0`, so the not-equal
+/// cell would otherwise be labeled with two equal fields.
+fn adjust_payload_relation(
+    slot: &mut Option<Value>,
+    left: PayloadSide,
+    right: PayloadSide,
+    want_equal: bool,
+) {
+    let (
+        PayloadSide::Enum {
+            field: left_field, ..
+        },
+        PayloadSide::Enum {
+            field: right_field, ..
+        },
+    ) = (left, right)
+    else {
+        return;
+    };
+    let Some(Value::WithPayload { payloads, .. }) = slot else {
+        return;
+    };
+    let Some(left_value) = payloads.get(usize::from(left_field)).cloned() else {
+        return;
+    };
+    let Some(right_value) = payloads.get(usize::from(right_field)).cloned() else {
+        return;
+    };
+    if (left_value == right_value) == want_equal {
+        return;
+    }
+    let Some(adjusted) = distinct_value(&right_value) else {
+        return;
+    };
+    if let Some(place) = payloads.get_mut(usize::from(right_field)) {
+        *place = adjusted;
+    }
+}
+
+/// A nearby value different from `current`. Stays inside an open integer cell.
+fn distinct_value(current: &Value) -> Option<Value> {
+    match current {
+        Value::Int(number) => {
+            let next = number.checked_add(1).or_else(|| number.checked_sub(1))?;
+            Some(Value::Int(next))
+        }
+        Value::Bool(flag) => Some(Value::Bool(!flag)),
+        Value::Char(ch) => {
+            let code = crate::ir::code_point(*ch);
+            let next = code.checked_add(1).or_else(|| code.checked_sub(1))?;
+            crate::ir::scalar_char(next).map(Value::Char)
+        }
+        Value::Str(text) => {
+            let mut next = text.clone();
+            next.push('_');
+            Some(Value::Str(next))
+        }
+        Value::Option(_)
+        | Value::Variant(_)
+        | Value::WithPayload { .. }
+        | Value::Slice(_)
+        | Value::OptionInt(_)
+        | Value::Ok(_)
+        | Value::Err(_)
+        | Value::Unit
+        | Value::Float(_)
+        | Value::Fin(_)
+        | Value::NestInt(_)
+        | Value::Record { .. } => None,
     }
 }
 
@@ -2611,11 +2905,18 @@ fn realize(
             }
             AxisSource::Payload { param, side } => {
                 if let Some(slot) = slots.get_mut(*param) {
-                    *slot = Some(wrap_payload_for(
+                    place_payload(
+                        slot,
                         signature.param_types().get(*param),
                         *side,
                         &cell.representative,
-                    ));
+                    );
+                }
+            }
+            AxisSource::PayloadRel { param, left, right } => {
+                if let Some(slot) = slots.get_mut(*param) {
+                    let want_equal = matches!(cell.representative, Value::Bool(true));
+                    adjust_payload_relation(slot, *left, *right, want_equal);
                 }
             }
             AxisSource::Length(_)
@@ -2717,6 +3018,7 @@ fn projection_of(axes: &[Axis], axis_index: &[usize], param: usize) -> SliceProj
             | AxisSource::Quant { .. }
             | AxisSource::Relation { .. }
             | AxisSource::Payload { .. }
+            | AxisSource::PayloadRel { .. }
             | AxisSource::Index { .. }
             | AxisSource::Inner { .. } => {}
         }
@@ -2978,13 +3280,31 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
             Behavior::Constant(value) => Behavior::Constant(ctor.apply(payload_ty, value)),
             Behavior::Varying(text) => Behavior::Varying(format!("{}({text})", ctor.name())),
         },
-        ValueExpr::EnumCtor { path, payload } => match value_behavior(payload, inputs, params) {
-            Behavior::Constant(value) => Behavior::Constant(Value::WithPayload {
-                path: path.clone(),
-                payload: Box::new(value),
-            }),
-            Behavior::Varying(text) => Behavior::Varying(format!("{path}({text})")),
-        },
+        ValueExpr::EnumCtor { path, payloads } => {
+            let mut rendered = Vec::with_capacity(payloads.len());
+            let mut values = Vec::with_capacity(payloads.len());
+            let mut constant = true;
+            for payload in payloads {
+                match value_behavior(payload, inputs, params) {
+                    Behavior::Constant(value) => {
+                        rendered.push(value.render());
+                        values.push(value);
+                    }
+                    Behavior::Varying(text) => {
+                        constant = false;
+                        rendered.push(text);
+                    }
+                }
+            }
+            if constant {
+                Behavior::Constant(Value::WithPayload {
+                    path: path.clone(),
+                    payloads: values,
+                })
+            } else {
+                Behavior::Varying(format!("{path}({})", rendered.join(", ")))
+            }
+        }
     }
 }
 
@@ -3400,6 +3720,12 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
     match &axis.source {
         AxisSource::Param(index) => inputs.get(*index).cloned(),
         AxisSource::Payload { param, side } => payload_projection(inputs.get(*param)?, *side),
+        AxisSource::PayloadRel { param, left, right } => {
+            let value = inputs.get(*param)?;
+            let left_value = payload_projection(value, *left)?;
+            let right_value = payload_projection(value, *right)?;
+            Some(Value::Bool(left_value == right_value))
+        }
         AxisSource::Inner { param } => match inputs.get(*param)? {
             Value::NestInt(Some(inner)) => Some(Value::OptionInt(*inner)),
             Value::Bool(_)
@@ -3466,10 +3792,11 @@ fn payload_projection(value: &Value, side: PayloadSide) -> Option<Value> {
             PayloadSide::Some,
             Value::OptionInt(Some(number)) | Value::NestInt(Some(Some(number))),
         ) => Some(Value::Int(*number)),
-        (PayloadSide::Ok, Value::Ok(payload))
-        | (PayloadSide::Err, Value::Err(payload))
-        | (PayloadSide::Enum(_), Value::WithPayload { payload, .. }) => {
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
             Some(payload.as_ref().clone())
+        }
+        (PayloadSide::Enum { field, .. }, Value::WithPayload { payloads, .. }) => {
+            payloads.get(usize::from(field)).cloned()
         }
         _ => None,
     }
@@ -3561,7 +3888,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
         | AxisSource::Sorted(_)
         | AxisSource::Contains { .. }
         | AxisSource::Quant { .. }
-        | AxisSource::Relation { .. } => None,
+        | AxisSource::Relation { .. }
+        | AxisSource::PayloadRel { .. } => None,
     }
 }
 
@@ -3906,7 +4234,16 @@ fn suggestion_text(signature: &Signature, boundary: &Boundary, age: i128) -> Opt
         SuggestWrite::Payload { param, side } => {
             let mut inputs = boundary.template.clone();
             let slot = inputs.get_mut(*param)?;
-            *slot = wrap_payload_for(signature.param_types().get(*param), *side, &Value::Int(age));
+            let mut held = Some(std::mem::replace(slot, Value::Unit));
+            place_payload(
+                &mut held,
+                signature.param_types().get(*param),
+                *side,
+                &Value::Int(age),
+            );
+            if let Some(next) = held {
+                *slot = next;
+            }
             Some(call_text(signature, &inputs))
         }
         SuggestWrite::Index { param, index } => {
@@ -4112,7 +4449,8 @@ fn suggest_write(model: &Model, axis: &Axis, template: &[Value]) -> Option<Sugge
         | AxisSource::Sorted(_)
         | AxisSource::Contains { .. }
         | AxisSource::Quant { .. }
-        | AxisSource::Relation { .. } => None,
+        | AxisSource::Relation { .. }
+        | AxisSource::PayloadRel { .. } => None,
     }
 }
 

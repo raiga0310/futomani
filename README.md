@@ -347,7 +347,7 @@ name every value.
 | `Option<bool>`, `Option<integer>` | ✓ | |
 | `Option` of an enum, `()`, or `bool` | ✓ | Finite payloads; nesting up to three layers |
 | `Result<T, E>` | ✓ | Payloads are `bool`, an integer, `Option<bool>`, a declared enum, or `()` |
-| Enum declared in the same file | ✓ | One to 64 variants. A unit variant may carry an integer-literal discriminant; the value is not an axis. One tuple field of an integer, `bool`, or `char` is an axis only inside that variant, and only when the body binds it. Struct variants, `&str` / `String` payloads, nested payloads, multi-field tuples, non-literal discriminants, and generics are ✗ |
+| Enum declared in the same file | ✓ | One to 64 variants. A unit variant may carry an integer-literal discriminant; the value is not an axis. A tuple variant has one to four fields, each an integer, `bool`, `char`, `&str`, or `String`. A field is an axis only inside that variant, and only when the body binds and reads it. A string field uses the string lattice: the body's comparison literals, plus one other cell. Comparing two fields of the same variant splits equal from not equal. Struct variants, nested or declared payloads, `Box`, `f64`, five or more fields, non-literal discriminants, and generics are ✗ |
 | Named-field struct declared in the same file | ✓ | Expands to one axis per field path. Tuple structs and unit structs are ✗ |
 | Tuple of scalars | ✓ | Tuples may nest |
 | `&T` | ✓ | Peeled to the referent. `&mut` and nested references are ✗ |

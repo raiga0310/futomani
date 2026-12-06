@@ -302,15 +302,9 @@ fn an_associated_zero_arg_function_is_satisfied() {
 }
 
 #[test]
-fn string_and_struct_payloads_name_their_reasons() {
-    let string_payload =
-        parse_implementation("enum E { A(&str) } fn f(e: E) -> bool { true }", "f");
-    let FrontendError::Unsupported(reason) =
-        string_payload.expect_err("a &str payload must be rejected")
-    else {
-        panic!("&str payload must be unsupported");
-    };
-    assert!(reason.contains("&str or String"), "{reason}");
+fn string_payloads_parse_and_struct_variants_name_their_reason() {
+    parse_implementation("enum E { A(&str) } fn f(e: E) -> bool { true }", "f")
+        .expect("a &str payload is a string field");
     let struct_variant =
         parse_implementation("enum E { A { x: i32 } } fn f(e: E) -> bool { true }", "f");
     let FrontendError::Unsupported(reason) =

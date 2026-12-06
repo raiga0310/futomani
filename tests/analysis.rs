@@ -445,12 +445,10 @@ fn enum_declaration_restrictions_are_enforced() {
         "enum E { A { x: i32 } } fn f(e: E) -> bool { true }",
         // A non-literal discriminant stays out.
         "enum E { A = 1 + 2, B } fn f(e: E) -> bool { true }",
-        // String payloads stay out.
-        "enum E { A(&str) } fn f(e: E) -> bool { true }",
-        "enum E { A(String) } fn f(e: E) -> bool { true }",
-        // Nested and multi-field payloads stay out.
+        // Nested payloads, floats, and five or more fields stay out.
         "enum E { A(Vec<i32>) } fn f(e: E) -> bool { true }",
-        "enum E { A(i32, bool) } fn f(e: E) -> bool { true }",
+        "enum E { A(f64) } fn f(e: E) -> bool { true }",
+        "enum E { A(i32, i32, i32, i32, i32) } fn f(e: E) -> bool { true }",
         // Sixty-five variants is past the cap of 64.
         wide.as_str(),
     ] {
@@ -468,6 +466,9 @@ fn enum_declaration_restrictions_are_enforced() {
 fn widened_enum_shapes_and_zero_arity_are_accepted() {
     for source in [
         "enum E { A(u8) } fn f(e: E) -> bool { true }",
+        "enum E { A(&str) } fn f(e: E) -> bool { true }",
+        "enum E { A(String) } fn f(e: E) -> bool { true }",
+        "enum E { A(i32, bool) } fn f(e: E) -> bool { true }",
         "enum E { A, B, C, D, F, G, H, I, J } fn f(e: E) -> bool { true }",
         "enum E { A = 1, B = -2 } fn f(e: E) -> bool { true }",
         "fn f() -> bool { true }",

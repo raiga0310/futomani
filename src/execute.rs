@@ -690,7 +690,7 @@ fn parse_output(text: &str, return_ty: &Ty) -> Option<Value> {
         },
         Ty::Enum { name, variants } => variants
             .iter()
-            .any(|variant| variant.payload.is_none() && text == format!("{name}::{}", variant.name))
+            .any(|variant| variant.is_unit() && text == format!("{name}::{}", variant.name))
             .then(|| Value::Variant(text.to_owned())),
         Ty::Char => parse_char_output(text),
         Ty::String | Ty::Str => parse_string_output(text),
@@ -858,7 +858,7 @@ fn enum_expr(expr: &syn::Expr, name: &str, variants: &[EnumVariant]) -> Option<V
     let variant = variant.ident.to_string();
     variants
         .iter()
-        .any(|declared| declared.payload.is_none() && declared.name == variant)
+        .any(|declared| declared.is_unit() && declared.name == variant)
         .then(|| Value::Variant(format!("{name}::{variant}")))
 }
 
@@ -1077,7 +1077,7 @@ fn render_call(call: &str, signature: &Signature, inputs: &[Value]) -> Result<St
             "match {call} {{ None => \"None\".to_string(), Some(value) => format!(\"Some({{value}})\"), }}"
         ),
         Ty::Enum { name, variants } => {
-            if variants.iter().any(|variant| variant.payload.is_some()) {
+            if variants.iter().any(|variant| !variant.is_unit()) {
                 return Err("enum variants with a payload have no harness output form".to_owned());
             }
             let arms = variants
@@ -1163,7 +1163,7 @@ fn record_field_expr(field: &str, ty: &Ty) -> Result<String, String> {
             "match value.{field} {{ None => \"None\".to_string(), Some(inner) => format!(\"Some({{inner}})\"), }}"
         )),
         Ty::Enum { name, variants } => {
-            if variants.iter().any(|variant| variant.payload.is_some()) {
+            if variants.iter().any(|variant| !variant.is_unit()) {
                 return Err(format!(
                     "field `{field}` of a returned struct has no harness output form"
                 ));

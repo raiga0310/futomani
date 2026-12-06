@@ -4,6 +4,28 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.39.0 — 2026-12-06
+
+- Associated functions with no receiver, inside a non-generic inherent
+  impl whose self type is a single path segment, are diagnosed on the
+  same pipeline as free functions (signature, body, and checks A1, A2,
+  B, and C). `Self` in the signature and the body is read as that self
+  type when the type is a struct or enum declared in the same file. A
+  signature that mentions `Self` while the type lives in another file
+  stays unsupported; a signature that does not mention `Self` is
+  diagnosed anyway. Trait impls, generic impl blocks, and methods that
+  take `self` stay out, as do functions with no parameters (the
+  one-to-four parameter rule is unchanged).
+- Discovery order, in file mode and project mode, is a free function,
+  then a readable state method, then the associated function. When
+  several types define the name, the error asks for `--type`. `--type`
+  also selects an associated function when the named type is not a
+  readable state method. Several files defining the same function still
+  ask for file mode.
+- An `impl` block no longer makes a free function in the same file
+  unavailable. Impl items are skipped by the free-function scan, the
+  way `use` items are.
+
 ## 0.38.0 — 2026-12-04
 
 - Remainder-class suggestions are anchored at zero and state the

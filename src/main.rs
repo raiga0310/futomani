@@ -16,8 +16,9 @@ use futomani::{
     contract::{ParsedTests, SkippedTest, TestCase},
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{
-        FrontendError, parse_embedded_module_tests, parse_embedded_tests, parse_instantiated,
-        parse_tests, parse_tests_and_embedded_modules, return_constants,
+        FrontendError, associated_types, parse_embedded_module_tests, parse_embedded_tests,
+        parse_instantiated, parse_instantiated_assoc, parse_tests,
+        parse_tests_and_embedded_modules, return_constants,
     },
     ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
@@ -46,7 +47,11 @@ struct AnalyzeArgs {
     tests: Option<PathBuf>,
     #[arg(long)]
     function: String,
-    /// Diagnose a method of this type (a stateful store holding one map) instead of a free function.
+    /// Choose the type for a state method or an associated function.
+    ///
+    /// A readable state method of this type takes priority. When the
+    /// name is not a state method, an associated function of this type
+    /// is diagnosed instead.
     #[arg(long = "type")]
     type_name: Option<String>,
     #[arg(long, default_value_t = 7)]
@@ -213,28 +218,79 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
     };
     let implementation_source = read(implementation_path)?;
     let tests_source = read(tests_path)?;
-    if let Some(result) = route_state(args, &implementation_source, &tests_source) {
-        return result;
+    // `--type` tries a state method first and falls back to an
+    // associated function when the named type is not a state type.
+    if let Some(type_name) = &args.type_name {
+        return route_typed_file(
+            args,
+            type_name,
+            implementation_path,
+            tests_path,
+            &implementation_source,
+            &tests_source,
+        );
     }
-    diagnose_files(
-        args,
-        &SourceSet {
-            embedded_module_only: false,
-            combined_module_tests: false,
-            implementation_path: Some(implementation_path.clone()),
-            implementation_label: implementation_path.display().to_string(),
-            tests_label: tests_path.display().to_string(),
-            implementation: implementation_source.clone(),
-            test_texts: vec![tests_source],
-            embedded_sources: vec![implementation_source],
-        },
-        true,
-    )
+    // Without `--type`: a free function, then one readable state
+    // method, then one associated function.
+    if futomani::state::has_free_function(&implementation_source, &args.function) {
+        return diagnose_files(
+            args,
+            &file_set(
+                implementation_path,
+                tests_path,
+                &implementation_source,
+                &tests_source,
+                DiagnosisEntry::FreeFunction,
+            ),
+            true,
+        );
+    }
+    if futomani::state::parse_state_implementation(&implementation_source, None, &args.function)
+        .is_ok()
+    {
+        return run_state(args, None, &implementation_source, &tests_source);
+    }
+    match associated_types(&implementation_source, &args.function).as_slice() {
+        [] => diagnose_files(
+            args,
+            &file_set(
+                implementation_path,
+                tests_path,
+                &implementation_source,
+                &tests_source,
+                DiagnosisEntry::FreeFunction,
+            ),
+            true,
+        ),
+        [only] => diagnose_files(
+            args,
+            &file_set(
+                implementation_path,
+                tests_path,
+                &implementation_source,
+                &tests_source,
+                DiagnosisEntry::Associated {
+                    type_name: Some(only.clone()),
+                },
+            ),
+            true,
+        ),
+        several => Err(ambiguous_associated(&args.function, several).into()),
+    }
+}
+
+/// Which pipeline reads the implementation text.
+enum DiagnosisEntry {
+    /// A top-level function.
+    FreeFunction,
+    /// An associated function. `type_name` chooses the impl when the caller already resolved it.
+    Associated { type_name: Option<String> },
 }
 
 /// The sources one diagnosis runs over: a single implementation text
 /// plus every text tests are read from.
 struct SourceSet {
+    entry: DiagnosisEntry,
     embedded_module_only: bool,
     /// Project mode reads each test text's module-embedded tests in
     /// the same parse, so `embedded_sources` stays empty there.
@@ -303,7 +359,17 @@ fn diagnose_files(
     allow_execute: bool,
 ) -> Result<(), Box<dyn Error>> {
     let tests_joined = set.test_texts.join("\n");
-    let mut parsed = parse_instantiated(&set.implementation, &tests_joined, &args.function);
+    let mut parsed = match &set.entry {
+        DiagnosisEntry::FreeFunction => {
+            parse_instantiated(&set.implementation, &tests_joined, &args.function)
+        }
+        DiagnosisEntry::Associated { type_name } => parse_instantiated_assoc(
+            &set.implementation,
+            &tests_joined,
+            &args.function,
+            type_name.as_deref(),
+        ),
+    };
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
 
@@ -471,26 +537,65 @@ fn report_state_unavailable(
     Ok(())
 }
 
-/// Routes to method diagnosis when `--type` is given, or when the
-/// target name belongs to no free function and exactly one state type
-/// in the file offers it as a readable method.
-fn route_state(
+/// File mode with `--type`: a readable state method of that type, or
+/// the associated function of that type when the type is not a state
+/// type. Anything else keeps the state route's unavailable report.
+fn route_typed_file(
     args: &AnalyzeArgs,
+    type_name: &str,
+    implementation_path: &std::path::Path,
+    tests_path: &std::path::Path,
     implementation_source: &str,
     tests_source: &str,
-) -> Option<Result<(), Box<dyn Error>>> {
-    if args.type_name.is_some() {
-        return Some(run_state(
-            args,
-            args.type_name.as_deref(),
-            implementation_source,
-            tests_source,
-        ));
+) -> Result<(), Box<dyn Error>> {
+    if futomani::state::parse_state_implementation(
+        implementation_source,
+        Some(type_name),
+        &args.function,
+    )
+    .is_ok()
+    {
+        return run_state(args, Some(type_name), implementation_source, tests_source);
     }
-    let discoverable = !futomani::state::has_free_function(implementation_source, &args.function)
-        && futomani::state::parse_state_implementation(implementation_source, None, &args.function)
-            .is_ok();
-    discoverable.then(|| run_state(args, None, implementation_source, tests_source))
+    if associated_types(implementation_source, &args.function)
+        .iter()
+        .any(|name| name == type_name)
+    {
+        return diagnose_files(
+            args,
+            &file_set(
+                implementation_path,
+                tests_path,
+                implementation_source,
+                tests_source,
+                DiagnosisEntry::Associated {
+                    type_name: Some(type_name.to_owned()),
+                },
+            ),
+            true,
+        );
+    }
+    run_state(args, Some(type_name), implementation_source, tests_source)
+}
+
+fn file_set(
+    implementation_path: &std::path::Path,
+    tests_path: &std::path::Path,
+    implementation: &str,
+    tests: &str,
+    entry: DiagnosisEntry,
+) -> SourceSet {
+    SourceSet {
+        entry,
+        embedded_module_only: false,
+        combined_module_tests: false,
+        implementation_path: Some(implementation_path.to_path_buf()),
+        implementation_label: implementation_path.display().to_string(),
+        tests_label: tests_path.display().to_string(),
+        implementation: implementation.to_owned(),
+        test_texts: vec![tests.to_owned()],
+        embedded_sources: vec![implementation.to_owned()],
+    }
 }
 
 /// Routes method diagnosis across a whole project: with `--type`,
@@ -510,52 +615,8 @@ fn route_state_project(
         .iter()
         .filter(|file| file.source.contains(&args.function))
         .collect();
-    let trace_sources = |type_name: &str| -> Vec<&str> {
-        project
-            .files
-            .iter()
-            .filter(|file| file.source.contains(type_name))
-            .map(|file| file.source.as_str())
-            .collect()
-    };
     if let Some(type_name) = &args.type_name {
-        note_state_flags(args);
-        let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
-        let mut struct_error: Option<String> = None;
-        for file in &mentioning {
-            match futomani::state::parse_state_implementation(
-                &file.source,
-                Some(type_name),
-                &args.function,
-            ) {
-                Ok(parsed) => candidates.push(parsed),
-                Err(error) => {
-                    if file.source.contains(&format!("struct {type_name}")) {
-                        struct_error = Some(error.to_string());
-                    }
-                }
-            }
-        }
-        return Some(match candidates.as_slice() {
-            [(imp, target)] => {
-                report_state(args, imp, *target, "", &trace_sources(&imp.type_name))
-            }
-            [] => report_state_unavailable(
-                args,
-                &format!("{type_name}::{}", args.function),
-                &struct_error.unwrap_or_else(|| {
-                    format!(
-                        "no file defines state type `{type_name}` with a readable method `{}`",
-                        args.function
-                    )
-                }),
-            ),
-            _ => Err(format!(
-                "state type `{type_name}` with method `{}` is defined in several files; use file mode to pick one",
-                args.function
-            )
-            .into()),
-        });
+        return Some(route_typed_project(args, project, type_name, &mentioning));
     }
     if free_function_claims {
         return None;
@@ -586,7 +647,7 @@ fn route_state_project(
                 imp,
                 *target,
                 "",
-                &trace_sources(&imp.type_name),
+                &trace_sources(project, &imp.type_name),
             ))
         }
         [] => None,
@@ -601,6 +662,75 @@ fn route_state_project(
         )
         .into())),
     }
+}
+
+/// Project mode with `--type`: a readable state method of that type,
+/// or the associated function when the type is not a state type.
+fn route_typed_project(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    type_name: &str,
+    mentioning: &[&futomani::project::ProjectFile],
+) -> Result<(), Box<dyn Error>> {
+    let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
+    let mut struct_error: Option<String> = None;
+    for file in mentioning {
+        match futomani::state::parse_state_implementation(
+            &file.source,
+            Some(type_name),
+            &args.function,
+        ) {
+            Ok(parsed) => candidates.push(parsed),
+            Err(error) => {
+                if file.source.contains(&format!("struct {type_name}")) {
+                    struct_error = Some(error.to_string());
+                }
+            }
+        }
+    }
+    match candidates.as_slice() {
+        [(imp, target)] => {
+            note_state_flags(args);
+            report_state(
+                args,
+                imp,
+                *target,
+                "",
+                &trace_sources(project, &imp.type_name),
+            )
+        }
+        [] => {
+            if let Some(result) = project_associated_result(args, project, Some(type_name)) {
+                result
+            } else {
+                note_state_flags(args);
+                let reason = struct_error.unwrap_or_else(|| {
+                    format!(
+                        "no file defines state type `{type_name}` with a readable method `{}`",
+                        args.function
+                    )
+                });
+                report_state_unavailable(args, &format!("{type_name}::{}", args.function), &reason)
+            }
+        }
+        _ => {
+            note_state_flags(args);
+            Err(format!(
+                "state type `{type_name}` with method `{}` is defined in several files; use file mode to pick one",
+                args.function
+            )
+            .into())
+        }
+    }
+}
+
+fn trace_sources<'a>(project: &'a futomani::project::Project, type_name: &str) -> Vec<&'a str> {
+    project
+        .files
+        .iter()
+        .filter(|file| file.source.contains(type_name))
+        .map(|file| file.source.as_str())
+        .collect()
 }
 
 /// Prints the flags note shared by every method-diagnosis route.
@@ -645,6 +775,7 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
             diagnose_files(
                 args,
                 &SourceSet {
+                    entry: DiagnosisEntry::FreeFunction,
                     embedded_module_only: true,
                     combined_module_tests: true,
                     implementation_path: None,
@@ -658,6 +789,9 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
             )
         }
         [] => {
+            if let Some(result) = project_associated_result(args, &project, None) {
+                return result;
+            }
             let report = UnsupportedReport::new(
                 &args.function,
                 None,
@@ -687,4 +821,107 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
         )
         .into()),
     }
+}
+
+fn ambiguous_associated(function: &str, types: &[String]) -> String {
+    format!(
+        "associated function `{function}` is defined on several types ({}); pass --type to choose",
+        types.join(", ")
+    )
+}
+
+struct AssocSite<'a> {
+    file: &'a futomani::project::ProjectFile,
+    type_name: String,
+}
+
+fn project_associated<'a>(
+    args: &AnalyzeArgs,
+    project: &'a futomani::project::Project,
+    type_filter: Option<&str>,
+) -> Vec<AssocSite<'a>> {
+    let mut sites = Vec::new();
+    for file in &project.files {
+        if !file.source.contains(&args.function) {
+            continue;
+        }
+        for type_name in associated_types(&file.source, &args.function) {
+            if type_filter.is_some_and(|wanted| wanted != type_name) {
+                continue;
+            }
+            sites.push(AssocSite { file, type_name });
+        }
+    }
+    sites
+}
+
+/// One associated-function diagnosis, or an ambiguity error.
+/// `None` when no file defines a matching function.
+fn project_associated_result(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    type_filter: Option<&str>,
+) -> Option<Result<(), Box<dyn Error>>> {
+    let sites = project_associated(args, project, type_filter);
+    if sites.is_empty() {
+        return None;
+    }
+    Some(diagnose_associated_sites(args, project, &sites))
+}
+
+fn diagnose_associated_sites(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    sites: &[AssocSite<'_>],
+) -> Result<(), Box<dyn Error>> {
+    let [site] = sites else {
+        return Err(associated_site_ambiguity(&args.function, sites).into());
+    };
+    let mentioning: Vec<String> = project
+        .files
+        .iter()
+        .filter(|file| file.source.contains(&args.function))
+        .map(|file| file.source.clone())
+        .collect();
+    diagnose_files(
+        args,
+        &SourceSet {
+            entry: DiagnosisEntry::Associated {
+                type_name: Some(site.type_name.clone()),
+            },
+            embedded_module_only: true,
+            combined_module_tests: true,
+            implementation_path: None,
+            implementation_label: site.file.path.display().to_string(),
+            tests_label: "the project".to_string(),
+            implementation: futomani::project::function_view(&site.file.source),
+            test_texts: mentioning,
+            embedded_sources: Vec::new(),
+        },
+        false,
+    )
+}
+
+fn associated_site_ambiguity(function: &str, sites: &[AssocSite<'_>]) -> String {
+    let mut types = Vec::new();
+    for site in sites {
+        if !types.iter().any(|seen: &String| seen == &site.type_name) {
+            types.push(site.type_name.clone());
+        }
+    }
+    if types.len() > 1 {
+        return ambiguous_associated(function, &types);
+    }
+    let type_name = types.first().map_or(function, String::as_str);
+    let mut files = Vec::new();
+    for site in sites {
+        let path = site.file.path.display().to_string();
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    format!(
+        "associated function `{function}` of type `{type_name}` is defined in several files ({}); use file mode to pick one",
+        files.join(", ")
+    )
 }

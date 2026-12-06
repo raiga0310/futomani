@@ -183,6 +183,25 @@ read in a small vocabulary of map operations (`insert`, `get`,
 over their observations. `--execute` and `--class-sufficiency` do not
 apply to method diagnosis.
 
+### Associated functions
+
+An associated function with no receiver, in a non-generic inherent
+impl, is diagnosed on the same pipeline as a free function. This
+works in file mode and in project mode. Discovery order is a free
+function, then a readable state method, then the associated function.
+`Self` in the signature and the body is read as the impl's self type
+when that type is a struct or enum declared in the same file. A
+signature that mentions `Self` while the type is declared elsewhere
+is unsupported; a signature that does not mention `Self` is still
+diagnosed. Trait impls, generic impl blocks, and methods that take
+`self` are not read this way. When several types define the name,
+pass `--type` to choose. `--type` also selects an associated function
+when the name is not a state method of that type.
+
+A test call counts when it is a path call whose last segment is the
+function name (`Type::name(...)` or `name(...)`). A method call
+(`value.name(...)`) does not.
+
 ### Class sufficiency (opt-in)
 
 `--class-sufficiency` adds a separate section, クラス十分性. The heading
@@ -357,8 +376,11 @@ name every value.
 | Macro-generated tests, `while` loops, iterator adapters | Skipped | Reported as skipped with a reason, never as a failure |
 
 
-The frontend accepts a plain function with one to four named
-parameters. A struct parameter expands into one analysis axis per
+The frontend accepts a plain function, or an associated function
+with no receiver in a non-generic inherent impl, with one to four
+named parameters. A function with no parameters stays outside that
+range. `Self` in an associated function is read as the self type
+before the signature and the body are lowered. A struct parameter expands into one analysis axis per
 field path (`p.x`, and `p.inner.x` when a field is itself a struct);
 those axes may number more than four — the declared argument count
 is what the one-to-four limit counts — and the signature line stays

@@ -1,0 +1,9 @@
+pub struct Counter {
+    pub n: i32,
+}
+
+impl Counter {
+    pub fn get(&self) -> i32 {
+        self.n
+    }
+}

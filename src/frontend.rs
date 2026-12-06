@@ -443,9 +443,9 @@ impl ParsedImplementation {
 ///
 /// Returns [`FrontendError::Parse`] for malformed Rust, or [`FrontendError::Unsupported`]
 /// for excessive nesting, a file attribute other than inner documentation or a
-/// crate-level lint level, items other than functions, `use` items, enum
-/// declarations, and named-field struct declarations, an absent or ambiguous target, or an
-/// unsupported target declaration or signature.
+/// crate-level lint level, items other than functions, `use` items, `impl`
+/// blocks, enum declarations, and named-field struct declarations, an absent or
+/// ambiguous target, or an unsupported target declaration or signature.
 pub fn parse_implementation(
     source: &str,
     target: &str,
@@ -524,6 +524,69 @@ pub fn parse_instantiated(
             instantiate(function, tests, implementation, &names, &enums, &structs)
         }
     }
+}
+
+/// Lower `target` as an associated function of an inherent impl, instantiating type parameters from `tests` when it declares any.
+///
+/// The function has no receiver. Its impl is not a trait impl, declares no generics of its own, and names its self type with a single path segment. `Self` in the signature and the body is read as that self type. `type_filter` chooses the self type when several types define `target`.
+///
+/// A function-level type parameter uses the same instantiation as [`parse_instantiated`]. An impl-level type parameter is not instantiated.
+///
+/// # Errors
+///
+/// Returns the same failures as [`parse_instantiated`] for the lowered function. Also fails when no such function matches, when several types match and `type_filter` does not choose one, or when the signature names `Self` and the self type is not a struct or enum declared in the same file.
+pub fn parse_instantiated_assoc(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Result<Instantiated, FrontendError> {
+    let file = parse_file(implementation)?;
+    let enums = file_enums(&file)?;
+    let structs = file_structs(&file, &enums)?;
+    let function = select_associated(&file, target, type_filter)?;
+    let lowered = match lower_function_with(&function, &enums, &structs) {
+        Ok(parsed) => {
+            return Ok(Instantiated {
+                implementation: parsed,
+                instantiation: None,
+            });
+        }
+        Err(error) => error,
+    };
+    match classify_generics(&function.sig) {
+        GenericsClass::Plain => Err(lowered),
+        GenericsClass::Rejected(error) => Err(error),
+        GenericsClass::WhereOnly => {
+            let mut function = function;
+            function.sig.generics = syn::Generics::default();
+            Ok(Instantiated {
+                implementation: lower_function_with(&function, &enums, &structs)?,
+                instantiation: None,
+            })
+        }
+        GenericsClass::Params(names) => {
+            instantiate(&function, tests, implementation, &names, &enums, &structs)
+        }
+    }
+}
+
+/// Self-type names, in source order, of inherent impls that define `target` as an associated function with no receiver.
+///
+/// Trait impls, generic impls, and impls whose self type is not a single path segment are omitted. A source that does not parse yields an empty list.
+#[must_use]
+pub fn associated_types(source: &str, target: &str) -> Vec<String> {
+    let Ok(file) = parse_file(source) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (type_name, _) in assoc_refs(&file, target) {
+        let name = type_name.to_string();
+        if !names.iter().any(|seen: &String| same_name(seen, &name)) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn find_target<'a>(file: &'a syn::File, target: &str) -> Result<&'a ItemFn, FrontendError> {
@@ -2082,6 +2145,184 @@ fn render_generic_arg(arg: &GenericArgument) -> String {
     }
 }
 
+fn select_associated(
+    file: &syn::File,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Result<ItemFn, FrontendError> {
+    let matches: Vec<(&syn::Ident, &syn::ImplItemFn)> = assoc_refs(file, target)
+        .into_iter()
+        .filter(|(type_name, _)| {
+            type_filter.is_none_or(|wanted| same_name(&type_name.to_string(), wanted))
+        })
+        .collect();
+    match matches.as_slice() {
+        [(type_name, function)] => prepare_associated(file, type_name, function),
+        [] => Err(unsupported(format!(
+            "expected exactly one definition of `{target}`"
+        ))),
+        several => {
+            let mut names = Vec::new();
+            for (type_name, _) in several {
+                let name = type_name.to_string();
+                if !names.iter().any(|seen: &String| same_name(seen, &name)) {
+                    names.push(name);
+                }
+            }
+            if names.len() > 1 {
+                Err(unsupported(format!(
+                    "associated function `{target}` is defined on several types ({}); pass --type to choose",
+                    names.join(", ")
+                )))
+            } else {
+                Err(unsupported(format!(
+                    "expected exactly one definition of `{target}`"
+                )))
+            }
+        }
+    }
+}
+
+fn assoc_refs<'a>(file: &'a syn::File, target: &str) -> Vec<(&'a syn::Ident, &'a syn::ImplItemFn)> {
+    let mut found = Vec::new();
+    for item in &file.items {
+        let Item::Impl(imp) = item else {
+            continue;
+        };
+        let Some(type_name) = inherent_self_ident(imp) else {
+            continue;
+        };
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(function) = impl_item else {
+                continue;
+            };
+            if has_receiver(&function.sig) || !same_name(&function.sig.ident.to_string(), target) {
+                continue;
+            }
+            found.push((type_name, function));
+        }
+    }
+    found
+}
+
+/// An inherent impl whose self type is one path segment and which declares no generics of its own.
+fn inherent_self_ident(imp: &syn::ItemImpl) -> Option<&syn::Ident> {
+    if imp.trait_.is_some() || impl_has_generics(imp) {
+        return None;
+    }
+    let Type::Path(path) = imp.self_ty.as_ref() else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.leading_colon.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.first()?;
+    if !matches!(segment.arguments, PathArguments::None) {
+        return None;
+    }
+    Some(&segment.ident)
+}
+
+fn impl_has_generics(imp: &syn::ItemImpl) -> bool {
+    !imp.generics.params.is_empty()
+        || imp.generics.where_clause.is_some()
+        || imp.generics.lt_token.is_some()
+}
+
+fn has_receiver(signature: &syn::Signature) -> bool {
+    signature
+        .inputs
+        .iter()
+        .any(|input| matches!(input, FnArg::Receiver(_)))
+}
+
+fn file_declares_type(file: &syn::File, name: &syn::Ident) -> bool {
+    file.items.iter().any(|item| match item {
+        Item::Struct(declaration) => declaration.ident == *name,
+        Item::Enum(declaration) => declaration.ident == *name,
+        _ => false,
+    })
+}
+
+fn prepare_associated(
+    file: &syn::File,
+    type_name: &syn::Ident,
+    function: &syn::ImplItemFn,
+) -> Result<ItemFn, FrontendError> {
+    if !file_declares_type(file, type_name) && signature_mentions_self(&function.sig) {
+        return Err(unsupported(format!(
+            "`Self` in the signature of `{}` is read only when `{type_name}` is a struct or enum declared in the same file",
+            function.sig.ident
+        )));
+    }
+    let mut function = assoc_item_to_fn(function);
+    RewriteSelf { type_name }.visit_item_fn_mut(&mut function);
+    Ok(function)
+}
+
+fn assoc_item_to_fn(function: &syn::ImplItemFn) -> ItemFn {
+    ItemFn {
+        attrs: function.attrs.clone(),
+        vis: function.vis.clone(),
+        sig: function.sig.clone(),
+        block: Box::new(function.block.clone()),
+    }
+}
+
+/// Reads `Self` in one associated function as the impl's self type.
+struct RewriteSelf<'a> {
+    type_name: &'a syn::Ident,
+}
+
+impl VisitMut for RewriteSelf<'_> {
+    fn visit_path_mut(&mut self, path: &mut syn::Path) {
+        if path.leading_colon.is_none()
+            && let Some(first) = path.segments.first_mut()
+            && first.ident == "Self"
+        {
+            first.ident = self.type_name.clone();
+        }
+        syn::visit_mut::visit_path_mut(self, path);
+    }
+}
+
+fn signature_mentions_self(signature: &syn::Signature) -> bool {
+    let in_inputs = signature.inputs.iter().any(|arg| match arg {
+        FnArg::Typed(arg) => type_mentions_self(&arg.ty),
+        FnArg::Receiver(_) => false,
+    });
+    if in_inputs {
+        return true;
+    }
+    match &signature.output {
+        ReturnType::Type(_, ty) => type_mentions_self(ty),
+        ReturnType::Default => false,
+    }
+}
+
+fn type_mentions_self(ty: &Type) -> bool {
+    struct FindSelf {
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for FindSelf {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            if path.leading_colon.is_none()
+                && path
+                    .segments
+                    .first()
+                    .is_some_and(|segment| segment.ident == "Self")
+            {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut find = FindSelf { found: false };
+    find.visit_type(ty);
+    find.found
+}
+
 fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
     file.items
         .iter()
@@ -2089,8 +2330,12 @@ fn file_functions(file: &syn::File) -> Result<Vec<&ItemFn>, FrontendError> {
             Item::Fn(function) => Some(Ok(function)),
             // Enums and structs are collected separately. A use item
             // declares neither a function nor a type, and the names it
-            // introduces are not resolved.
-            Item::Enum(_) | Item::Struct(_) | Item::Use(_) => None,
+            // introduces are not resolved. An impl block is likewise
+            // not a free function: associated functions are read by
+            // `parse_instantiated_assoc`, and skipping the block here
+            // keeps a free function diagnosable in a file that also
+            // has impls.
+            Item::Enum(_) | Item::Struct(_) | Item::Use(_) | Item::Impl(_) => None,
             // A #[cfg(test)] module is test code, not part of the
             // implementation: it never hides a second definition of
             // the target, and parse_embedded_tests reads it separately.

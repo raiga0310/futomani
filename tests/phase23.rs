@@ -4,7 +4,9 @@
 //! A `use` item is ignored and does not resolve a type name. Inner
 //! documentation and `allow` / `warn` / `deny` / `forbid` are ignored.
 //! Any other inner attribute keeps the historical file-attribute reason.
-//! `impl`, `const`, `static`, `trait`, and `mod` stay rejected.
+//! `const`, `static`, `trait`, and `mod` stay rejected. An `impl`
+//! block is skipped, like a `use` item: Phase 36 reads associated
+//! functions from it, and a free function beside an impl still parses.
 
 use std::{
     fs,
@@ -377,12 +379,10 @@ fn is_red(c: Color) -> bool {
 fn other_top_level_items_stay_rejected() {
     let reason = "expected only top-level functions, enum declarations, and struct declarations";
     for source in [
-        "impl Drop for () {}\nfn f(a: bool) -> bool { a }\n",
         "const N: i64 = 1;\nfn f(a: bool) -> bool { a }\n",
         "static N: i64 = 1;\nfn f(a: bool) -> bool { a }\n",
         "trait T {}\nfn f(a: bool) -> bool { a }\n",
         "mod m {}\nfn f(a: bool) -> bool { a }\n",
-        "use std::cmp::Ordering;\nimpl Drop for () {}\nfn f(a: bool) -> bool { a }\n",
     ] {
         let error = parse_implementation(source, "f").unwrap_err().to_string();
         assert!(error.contains(reason), "{source}: {error}");
@@ -407,6 +407,22 @@ fn g(a: bool) -> bool { a }
         error.contains("expected a file containing exactly one function"),
         "{error}"
     );
+}
+
+#[test]
+fn impl_blocks_are_skipped_like_use_items() {
+    // Phase 36 reverses the earlier pin on purpose. An impl is not a
+    // free function, and it must not make the free function beside it
+    // unavailable.
+    for source in [
+        "impl Drop for () {}\nfn f(a: bool) -> bool { a }\n",
+        "use std::cmp::Ordering;\nimpl Drop for () {}\nfn f(a: bool) -> bool { a }\n",
+        "struct S { v: bool }\nimpl S { fn g(a: bool) -> bool { a } }\nfn f(a: bool) -> bool { a }\n",
+    ] {
+        let parsed =
+            parse_implementation(source, "f").unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert!(parsed.body.is_ok(), "{source}: {:?}", parsed.body);
+    }
 }
 
 #[test]

@@ -253,9 +253,10 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The view of one file that a free-function diagnosis reads: its
-/// top-level functions, struct and enum declarations, sliced from
-/// the original text. Module declarations and other items the
+/// The view of one file that a free-function or associated-function
+/// diagnosis reads: its top-level functions, struct and enum
+/// declarations, and inherent impl blocks, sliced from the original
+/// text. Trait impls, module declarations, and other items the
 /// implementation reader does not accept are left out.
 #[must_use]
 pub fn function_view(source: &str) -> String {
@@ -265,10 +266,12 @@ pub fn function_view(source: &str) -> String {
     };
     let mut view = String::new();
     for item in &file.items {
-        if matches!(
-            item,
-            syn::Item::Fn(_) | syn::Item::Struct(_) | syn::Item::Enum(_)
-        ) {
+        let include = match item {
+            syn::Item::Fn(_) | syn::Item::Struct(_) | syn::Item::Enum(_) => true,
+            syn::Item::Impl(imp) => imp.trait_.is_none(),
+            _ => false,
+        };
+        if include {
             let range = item.span().byte_range();
             if let Some(text) = source.get(range) {
                 view.push_str(text);

@@ -25,6 +25,13 @@
 //! representative trace per cell. A field the body does not read is
 //! not a cell. A scalar guard that does not consult the map does not
 //! multiply the key cells on that side.
+//! A return written as a shape of the scalar fields and the arguments
+//! — the field, the field plus or minus a literal, the field plus an
+//! argument, or other arithmetic over those — is judged by that shape.
+//! Samples in one cell may therefore return different numbers when
+//! their pre-states differ. A Boolean comparison stays a feature cut.
+//! When the comparison reads a field after an update, the cut is
+//! rewritten onto the pre-state so it agrees with simulation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1105,6 +1112,96 @@ pub fn has_free_function(source: &str, name: &str) -> bool {
         .any(|item| matches!(item, Item::Fn(function) if function.sig.ident == name))
 }
 
+/// Whether `method_name` is an `&mut self` or by-value method of a state type.
+///
+/// A state type here has every field in the component vocabulary and at
+/// least one constructor. The state route keeps that method when the
+/// body cannot be read, so the report names the body instead of the
+/// `&self` route's receiver boundary. A type with fields but no
+/// constructor stays on that boundary.
+#[must_use]
+pub fn mutable_state_target(source: &str, type_name: Option<&str>, method_name: &str) -> bool {
+    let Ok(file) = syn::parse_file(source) else {
+        return false;
+    };
+    file.items.iter().any(|item| {
+        let Item::Struct(strukt) = item else {
+            return false;
+        };
+        let name = strukt.ident.to_string();
+        if type_name.is_some_and(|wanted| wanted != name) {
+            return false;
+        }
+        if !method_is_mutable_or_value(&file, &name, method_name) {
+            return false;
+        }
+        let Ok(named) = named_state_fields(&strukt.fields, &name) else {
+            return false;
+        };
+        let Ok((maps, scalars)) = split_state_fields(&file, &named.named, &name) else {
+            return false;
+        };
+        has_state_constructor(&file, &name, &maps, &scalars)
+    })
+}
+
+/// `&mut self` or `self` by value, not shared `&self`.
+fn method_is_mutable_or_value(file: &syn::File, type_name: &str, method_name: &str) -> bool {
+    file.items.iter().any(|item| {
+        let Item::Impl(imp) = item else {
+            return false;
+        };
+        if imp.trait_.is_some() || !is_self_type(&imp.self_ty, type_name) {
+            return false;
+        }
+        imp.items.iter().any(|impl_item| {
+            let ImplItem::Fn(method) = impl_item else {
+                return false;
+            };
+            if method.sig.ident != method_name {
+                return false;
+            }
+            let Some(syn::FnArg::Receiver(receiver)) = method.sig.inputs.first() else {
+                return false;
+            };
+            receiver.mutability.is_some() || receiver.reference.is_none()
+        })
+    })
+}
+
+fn has_state_constructor(
+    file: &syn::File,
+    type_name: &str,
+    maps: &[MapComponent],
+    scalars: &[ScalarField],
+) -> bool {
+    file.items.iter().any(|item| {
+        let Item::Impl(imp) = item else {
+            return false;
+        };
+        if imp.trait_.is_some() || !is_self_type(&imp.self_ty, type_name) {
+            return false;
+        }
+        imp.items.iter().any(|impl_item| {
+            let ImplItem::Fn(method) = impl_item else {
+                return false;
+            };
+            let has_receiver = method
+                .sig
+                .inputs
+                .iter()
+                .any(|input| matches!(input, syn::FnArg::Receiver(_)));
+            if has_receiver {
+                return false;
+            }
+            matches!(
+                parse_constructor(method, maps, scalars, type_name),
+                Ok(Some(_))
+            )
+        })
+    })
+}
+
 /// `Option<String>` is outside the free-function vocabulary, so the
 /// state return parser accepts a string payload before the shared
 /// type parser sees the wrapper.
@@ -2096,10 +2193,53 @@ fn finish_body(
                     result: StateResult::Observation(obs),
                 });
             }
+            if ctx.returns == StateReturn::Bool
+                && let Some(cond) = bool_comparison(tail, ctx)
+            {
+                let branched = StateBody::If {
+                    cond,
+                    then_body: Box::new(const_bool_body(true)),
+                    else_body: Box::new(const_bool_body(false)),
+                };
+                return Ok(if ops.is_empty() {
+                    branched
+                } else {
+                    StateBody::Seq {
+                        ops,
+                        rest: Box::new(branched),
+                    }
+                });
+            }
             let result = parse_state_result(tail, ctx)?;
             Ok(StateBody::Block { ops, result })
         }
     }
+}
+
+/// `true` or `false`, as a block a comparison return lowers into.
+fn const_bool_body(value: bool) -> StateBody {
+    StateBody::Block {
+        ops: Vec::new(),
+        result: StateResult::Const(Value::Bool(value)),
+    }
+}
+
+/// A Boolean comparison used as the method's return value.
+///
+/// A bare field or a Boolean literal stays a [`StateResult`]. Only an
+/// ordering or equality becomes a feature cut, which is how a Boolean
+/// `&mut` target was already split.
+fn bool_comparison(expr: &RustExpr, ctx: &MethodCtx) -> Option<StateCond> {
+    let RustExpr::Binary(binary) = strip_refs(expr) else {
+        return None;
+    };
+    if !matches!(
+        binary.op,
+        BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_)
+    ) {
+        return None;
+    }
+    parse_state_cond(expr, ctx).ok()
 }
 
 fn parse_state_result(expr: &RustExpr, ctx: &MethodCtx) -> Result<StateResult, FrontendError> {
@@ -4010,11 +4150,13 @@ fn body_reads_len(body: &StateBody, field: &str) -> bool {
 }
 
 fn features_of(imp: &StateImpl, body: &StateBody, sample: &Sample) -> Features {
-    walk_features(imp, body, sample, Vec::new(), &BTreeMap::new())
+    let env = BTreeMap::new();
+    walk_features(imp, body, sample, Vec::new(), &BTreeMap::new(), &env)
 }
 
 fn cell_set(imp: &StateImpl, body: &StateBody) -> Result<BTreeSet<Features>, String> {
-    cells_under(imp, body, Vec::new(), &BTreeMap::new())
+    let env = BTreeMap::new();
+    cells_under(imp, body, Vec::new(), &BTreeMap::new(), &env)
 }
 
 fn walk_features(
@@ -4023,27 +4165,30 @@ fn walk_features(
     sample: &Sample,
     prefix: Vec<FieldAtom>,
     forced: &BTreeMap<String, usize>,
+    env: &BTreeMap<String, ScalarExpr>,
 ) -> Features {
     match body {
         StateBody::Seq { ops, rest } => {
             let owned = extend_keys(forced, ops);
             let next = owned.as_ref().unwrap_or(forced);
-            walk_features(imp, rest, sample, prefix, next)
+            let env = extend_env(env, ops);
+            walk_features(imp, rest, sample, prefix, next, &env)
         }
         StateBody::If {
             cond,
             then_body,
             else_body,
         } => {
-            if let Some((yes, no)) = scalar_split(imp, cond) {
-                if eval_cond(cond, &sample.pre, &sample.args) {
+            let shifted = shift_cond(cond, env);
+            if let Some((yes, no)) = scalar_split(imp, &shifted) {
+                if eval_cond(&shifted, &sample.pre, &sample.args) {
                     let mut next = prefix;
                     next.push(yes);
-                    walk_features(imp, then_body, sample, next, forced)
+                    walk_features(imp, then_body, sample, next, forced, env)
                 } else {
                     let mut next = prefix;
                     next.push(no);
-                    walk_features(imp, else_body, sample, next, forced)
+                    walk_features(imp, else_body, sample, next, forced, env)
                 }
             } else {
                 region_feature(imp, body, sample, prefix, forced)
@@ -4058,25 +4203,28 @@ fn cells_under(
     body: &StateBody,
     prefix: Vec<FieldAtom>,
     forced: &BTreeMap<String, usize>,
+    env: &BTreeMap<String, ScalarExpr>,
 ) -> Result<BTreeSet<Features>, String> {
     match body {
         StateBody::Seq { ops, rest } => {
             let owned = extend_keys(forced, ops);
             let next = owned.as_ref().unwrap_or(forced);
-            cells_under(imp, rest, prefix, next)
+            let env = extend_env(env, ops);
+            cells_under(imp, rest, prefix, next, &env)
         }
         StateBody::If {
             cond,
             then_body,
             else_body,
         } => {
-            if let Some((yes, no)) = scalar_split(imp, cond) {
+            let shifted = shift_cond(cond, env);
+            if let Some((yes, no)) = scalar_split(imp, &shifted) {
                 let mut then_prefix = prefix.clone();
                 then_prefix.push(yes);
                 let mut else_prefix = prefix;
                 else_prefix.push(no);
-                let mut cells = cells_under(imp, then_body, then_prefix, forced)?;
-                cells.extend(cells_under(imp, else_body, else_prefix, forced)?);
+                let mut cells = cells_under(imp, then_body, then_prefix, forced, env)?;
+                cells.extend(cells_under(imp, else_body, else_prefix, forced, env)?);
                 guard_cap(imp, cells)
             } else {
                 region_cells(imp, body, &prefix, forced)
@@ -4588,10 +4736,29 @@ fn describe_atom(atom: &FieldAtom) -> String {
     }
 }
 
+/// How a group of samples with different raw returns is judged.
+enum ReturnVerdict {
+    /// Every asserted return matches the pre-state shape.
+    Explained,
+    /// The return is not a shape. Distinguish these pre-state fields.
+    Refine(BTreeSet<String>),
+    /// Compare the raw returns, as before.
+    Raw,
+}
+
 /// Runs the state checks for the target method over the read traces.
 #[must_use]
-fn consistency_check(imp: &StateImpl, set: &TraceSet, sample_features: &[Features]) -> StateCheck {
-    // A1: same features and arguments, different asserted outcomes.
+fn consistency_check(
+    imp: &StateImpl,
+    method: &StateMethod,
+    set: &TraceSet,
+    sample_features: &[Features],
+) -> StateCheck {
+    // A1: same features and arguments. A return that is a shape of the
+    // pre-state is consistent when each sample matches that shape, so
+    // different numbers from different pre-states are not a contradiction.
+    // A return whose shape cannot be read is distinguished by the
+    // concrete pre-state of the fields it depends on.
     let mut groups: BTreeMap<(Features, Vec<Value>), Vec<&Sample>> = BTreeMap::new();
     for (sample, features) in set.samples.iter().zip(sample_features.iter()) {
         groups
@@ -4601,15 +4768,18 @@ fn consistency_check(imp: &StateImpl, set: &TraceSet, sample_features: &[Feature
     }
     let mut a1_lines = Vec::new();
     for ((features, args), group) in &groups {
-        let returns: BTreeSet<&Value> = group.iter().filter_map(|s| s.asserted.as_ref()).collect();
-        if returns.len() > 1 {
+        if returns_conflict(method, group) {
+            let returns: BTreeSet<&Value> = group
+                .iter()
+                .filter_map(|sample| sample.asserted.as_ref())
+                .collect();
             a1_lines.push(format!(
                 "samples with {} and arguments ({}) assert different returns: {}",
                 describe_cell(features),
                 render_args(args),
                 returns
                     .iter()
-                    .map(|v| v.render())
+                    .map(|value| value.render())
                     .collect::<Vec<_>>()
                     .join(" vs ")
             ));
@@ -4623,11 +4793,12 @@ fn consistency_check(imp: &StateImpl, set: &TraceSet, sample_features: &[Feature
             }
         }
         for ((obs_method, obs_args), expected) in &post {
-            if expected.len() > 1 {
+            if expected.len() > 1 && !post_matches_shape(imp, method, group, *obs_method, obs_args)
+            {
                 let obs_name = imp
                     .methods
                     .get(*obs_method)
-                    .map_or("?", |method| method.name.as_str());
+                    .map_or("?", |observed| observed.name.as_str());
                 a1_lines.push(format!(
                     "samples with {} assert different post-observations for {obs_name}({})",
                     describe_cell(features),
@@ -4644,6 +4815,442 @@ fn consistency_check(imp: &StateImpl, set: &TraceSet, sample_features: &[Feature
         },
         a1_lines,
     )
+}
+
+fn returns_conflict(method: &StateMethod, group: &[&Sample]) -> bool {
+    let returns: BTreeSet<&Value> = group
+        .iter()
+        .filter_map(|sample| sample.asserted.as_ref())
+        .collect();
+    if returns.len() <= 1 {
+        return false;
+    }
+    match return_verdict(method, group) {
+        ReturnVerdict::Explained => false,
+        ReturnVerdict::Refine(fields) => refined_returns_conflict(group, &fields),
+        ReturnVerdict::Raw => true,
+    }
+}
+
+fn return_verdict(method: &StateMethod, group: &[&Sample]) -> ReturnVerdict {
+    let asserted: Vec<&Sample> = group
+        .iter()
+        .copied()
+        .filter(|sample| sample.asserted.is_some())
+        .collect();
+    if asserted.is_empty() {
+        return ReturnVerdict::Raw;
+    }
+    let mut unread = false;
+    let mut matched = true;
+    for sample in &asserted {
+        let Some(expected) = sample.asserted.as_ref() else {
+            continue;
+        };
+        match shape_along(&method.body, &sample.pre, &sample.args) {
+            Some(shape) => {
+                let agrees =
+                    eval_scalar(&shape, &sample.pre, &sample.args).ok().as_ref() == Some(expected);
+                matched &= agrees;
+            }
+            None => unread = true,
+        }
+    }
+    if !unread && matched {
+        return ReturnVerdict::Explained;
+    }
+    if unread && matched {
+        // Every readable sample matches, and the unreadable ones are
+        // separated by the fields their return depends on.
+        if let Some(fields) = scalar_result_fields(&method.body)
+            && !fields.is_empty()
+        {
+            return ReturnVerdict::Refine(fields);
+        }
+    }
+    if unread
+        && let Some(fields) = scalar_result_fields(&method.body)
+        && !fields.is_empty()
+        && asserted
+            .iter()
+            .all(|sample| shape_along(&method.body, &sample.pre, &sample.args).is_none())
+    {
+        return ReturnVerdict::Refine(fields);
+    }
+    ReturnVerdict::Raw
+}
+
+fn refined_returns_conflict(group: &[&Sample], fields: &BTreeSet<String>) -> bool {
+    let mut buckets: BTreeMap<Vec<(String, Option<Value>)>, BTreeSet<&Value>> = BTreeMap::new();
+    for sample in group {
+        let Some(asserted) = sample.asserted.as_ref() else {
+            continue;
+        };
+        let key = field_key(&sample.pre, fields);
+        buckets.entry(key).or_default().insert(asserted);
+    }
+    buckets.values().any(|values| values.len() > 1)
+}
+
+fn field_key(store: &Store, fields: &BTreeSet<String>) -> Vec<(String, Option<Value>)> {
+    fields
+        .iter()
+        .map(|name| (name.clone(), store.scalars.get(name).cloned()))
+        .collect()
+}
+
+/// Whether differing post-observations are each the observer's shape
+/// evaluated on the state the target left.
+fn post_matches_shape(
+    imp: &StateImpl,
+    target: &StateMethod,
+    group: &[&Sample],
+    obs_index: usize,
+    obs_args: &[Value],
+) -> bool {
+    let Some(observed) = imp.methods.get(obs_index) else {
+        return false;
+    };
+    let relevant: Vec<&Sample> = group
+        .iter()
+        .copied()
+        .filter(|sample| {
+            sample
+                .post
+                .iter()
+                .any(|obs| obs.method == obs_index && obs.args == obs_args)
+        })
+        .collect();
+    if relevant.is_empty() {
+        return true;
+    }
+    relevant.iter().all(|sample| {
+        let Some(expected) = sample
+            .post
+            .iter()
+            .find(|obs| obs.method == obs_index && obs.args == obs_args)
+            .map(|obs| &obs.expected)
+        else {
+            return false;
+        };
+        let mut post = sample.pre.clone();
+        if simulate(&target.body, &mut post, &sample.args).is_err() {
+            return false;
+        }
+        let Some(shape) = shape_along(&observed.body, &post, obs_args) else {
+            return false;
+        };
+        eval_scalar(&shape, &post, obs_args).ok().as_ref() == Some(expected)
+    })
+}
+
+/// The return expression in terms of the state `shape_along` is given.
+///
+/// Field names in the result refer to that state, before this body's
+/// own updates. `None` when the return is not a scalar shape (a map
+/// operation, an observation, or a value this vocabulary does not write
+/// as arithmetic over fields and arguments).
+fn shape_along(body: &StateBody, state: &Store, args: &[Value]) -> Option<ScalarExpr> {
+    shape_under(body, state, args, &BTreeMap::new())
+}
+
+fn shape_under(
+    body: &StateBody,
+    state: &Store,
+    args: &[Value],
+    env: &BTreeMap<String, ScalarExpr>,
+) -> Option<ScalarExpr> {
+    match body {
+        StateBody::Block { ops, result } => {
+            let env = extend_env(env, ops);
+            shape_of_result(result, &env, args)
+        }
+        StateBody::Seq { ops, rest } => {
+            let env = extend_env(env, ops);
+            let mut concrete = state.clone();
+            for op in ops {
+                apply_op(op, &mut concrete, args).ok()?;
+            }
+            shape_under(rest, &concrete, args, &env)
+        }
+        StateBody::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let branch = if eval_cond(cond, state, args) {
+                then_body
+            } else {
+                else_body
+            };
+            shape_under(branch, state, args, env)
+        }
+    }
+}
+
+fn shape_of_result(
+    result: &StateResult,
+    env: &BTreeMap<String, ScalarExpr>,
+    args: &[Value],
+) -> Option<ScalarExpr> {
+    match result {
+        StateResult::Const(value) => const_shape(value),
+        StateResult::Param(index) => param_shape(*index, args),
+        StateResult::Arith(arith) => Some(ScalarExpr::Int(arith.clone())),
+        StateResult::Field(name) => Some(
+            env.get(name)
+                .cloned()
+                .unwrap_or_else(|| ScalarExpr::Field(name.clone())),
+        ),
+        StateResult::OpResult | StateResult::SomeArith(_) | StateResult::Observation(_) => None,
+    }
+}
+
+fn const_shape(value: &Value) -> Option<ScalarExpr> {
+    match value {
+        Value::Int(number) => Some(ScalarExpr::Int(Arith::Lit(*number))),
+        Value::Bool(flag) => Some(ScalarExpr::Bool(*flag)),
+        Value::Char(ch) => Some(ScalarExpr::Char(*ch)),
+        Value::Str(text) => Some(ScalarExpr::StrLit(text.clone())),
+        Value::Option(_)
+        | Value::Variant(_)
+        | Value::WithPayload { .. }
+        | Value::Slice(_)
+        | Value::OptionInt(_)
+        | Value::Ok(_)
+        | Value::Err(_)
+        | Value::Unit
+        | Value::Float(_)
+        | Value::Fin(_)
+        | Value::NestInt(_)
+        | Value::Record { .. }
+        | Value::Panic => None,
+    }
+}
+
+fn param_shape(index: usize, args: &[Value]) -> Option<ScalarExpr> {
+    match args.get(index) {
+        Some(Value::Str(_)) => Some(ScalarExpr::StrParam(index)),
+        Some(Value::Int(_)) | None => Some(ScalarExpr::Int(Arith::Param(index))),
+        Some(_) => None,
+    }
+}
+
+/// Scalar fields a return depends on, when every branch returns a scalar.
+///
+/// `None` when a branch returns a map operation or an observation, so
+/// those samples keep the raw comparison.
+fn scalar_result_fields(body: &StateBody) -> Option<BTreeSet<String>> {
+    let mut fields = BTreeSet::new();
+    let mut saw_scalar = false;
+    let mut saw_opaque = false;
+    collect_result_fields(body, &mut fields, &mut saw_scalar, &mut saw_opaque);
+    if saw_opaque || !saw_scalar {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
+fn collect_result_fields(
+    body: &StateBody,
+    fields: &mut BTreeSet<String>,
+    saw_scalar: &mut bool,
+    saw_opaque: &mut bool,
+) {
+    match body {
+        StateBody::Block { ops, result } => match result {
+            StateResult::OpResult | StateResult::Observation(_) | StateResult::SomeArith(_) => {
+                *saw_opaque = true;
+            }
+            StateResult::Const(_) | StateResult::Param(_) | StateResult::Arith(_) => {
+                *saw_scalar = true;
+            }
+            StateResult::Field(name) => {
+                *saw_scalar = true;
+                fields.insert(name.clone());
+                if let Some(value) = ops.iter().rev().find_map(|op| match op {
+                    MapOp::SetField {
+                        name: written,
+                        value,
+                    } if written == name => Some(value),
+                    MapOp::Insert { .. }
+                    | MapOp::Remove { .. }
+                    | MapOp::Clear { .. }
+                    | MapOp::SetField { .. } => None,
+                }) {
+                    push_expr_fields(value, fields);
+                }
+            }
+        },
+        StateBody::Seq { ops, rest } => {
+            let before = fields.len();
+            collect_result_fields(rest, fields, saw_scalar, saw_opaque);
+            if fields.len() > before {
+                for op in ops {
+                    if let MapOp::SetField { name, value } = op
+                        && fields.contains(name)
+                    {
+                        push_expr_fields(value, fields);
+                    }
+                }
+            }
+        }
+        StateBody::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_result_fields(then_body, fields, saw_scalar, saw_opaque);
+            collect_result_fields(else_body, fields, saw_scalar, saw_opaque);
+        }
+    }
+}
+
+fn push_expr_fields(expr: &ScalarExpr, fields: &mut BTreeSet<String>) {
+    match expr {
+        ScalarExpr::Field(name) => {
+            fields.insert(name.clone());
+        }
+        ScalarExpr::Neg(inner) | ScalarExpr::Not(inner) => push_expr_fields(inner, fields),
+        ScalarExpr::Calc(_, left, right) => {
+            push_expr_fields(left, fields);
+            push_expr_fields(right, fields);
+        }
+        ScalarExpr::Int(_)
+        | ScalarExpr::StrLit(_)
+        | ScalarExpr::StrParam(_)
+        | ScalarExpr::Bool(_)
+        | ScalarExpr::Char(_) => {}
+    }
+}
+
+/// Substitutes scalar updates so a later read sees the written expression.
+fn extend_env(env: &BTreeMap<String, ScalarExpr>, ops: &[MapOp]) -> BTreeMap<String, ScalarExpr> {
+    let mut env = env.clone();
+    for op in ops {
+        let MapOp::SetField { name, value } = op else {
+            continue;
+        };
+        let written = subst_scalar(value, &env);
+        env.insert(name.clone(), written);
+    }
+    env
+}
+
+fn subst_scalar(expr: &ScalarExpr, env: &BTreeMap<String, ScalarExpr>) -> ScalarExpr {
+    match expr {
+        ScalarExpr::Field(name) => env
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ScalarExpr::Field(name.clone())),
+        ScalarExpr::Neg(inner) => ScalarExpr::Neg(Box::new(subst_scalar(inner, env))),
+        ScalarExpr::Not(inner) => ScalarExpr::Not(Box::new(subst_scalar(inner, env))),
+        ScalarExpr::Calc(op, left, right) => ScalarExpr::Calc(
+            *op,
+            Box::new(subst_scalar(left, env)),
+            Box::new(subst_scalar(right, env)),
+        ),
+        ScalarExpr::Int(_)
+        | ScalarExpr::StrLit(_)
+        | ScalarExpr::StrParam(_)
+        | ScalarExpr::Bool(_)
+        | ScalarExpr::Char(_) => expr.clone(),
+    }
+}
+
+/// Rewrites a condition through the scalar updates that precede it.
+///
+/// The condition in the body is about the state after those updates.
+/// Feature cells are about the pre-state, so `count += 1; count >= 10`
+/// becomes `count >= 9`. An update that is not `field ± literal` is
+/// left as written.
+fn shift_cond(cond: &StateCond, env: &BTreeMap<String, ScalarExpr>) -> StateCond {
+    match cond {
+        StateCond::Field { name, op, literal } => {
+            shift_field_cond(name, *op, literal, env).unwrap_or_else(|| cond.clone())
+        }
+        StateCond::Not(inner) => StateCond::Not(Box::new(shift_cond(inner, env))),
+        StateCond::And(left, right) => StateCond::And(
+            Box::new(shift_cond(left, env)),
+            Box::new(shift_cond(right, env)),
+        ),
+        StateCond::Or(left, right) => StateCond::Or(
+            Box::new(shift_cond(left, env)),
+            Box::new(shift_cond(right, env)),
+        ),
+        StateCond::Contains { .. }
+        | StateCond::ObsEq(..)
+        | StateCond::LenCmp { .. }
+        | StateCond::FieldParam { .. }
+        | StateCond::Param(_)
+        | StateCond::Lit(_) => cond.clone(),
+    }
+}
+
+fn shift_field_cond(
+    name: &str,
+    op: FieldOp,
+    literal: &Value,
+    env: &BTreeMap<String, ScalarExpr>,
+) -> Option<StateCond> {
+    let expr = env
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| ScalarExpr::Field(name.to_string()));
+    let Value::Int(bound) = literal else {
+        let ScalarExpr::Field(field) = expr else {
+            return None;
+        };
+        return Some(StateCond::Field {
+            name: field,
+            op,
+            literal: literal.clone(),
+        });
+    };
+    let (field, offset) = field_offset(&expr)?;
+    let shifted = bound.checked_sub(offset)?;
+    Some(StateCond::Field {
+        name: field,
+        op,
+        literal: Value::Int(shifted),
+    })
+}
+
+/// `field + offset`, where `offset` is a sum of integer literals.
+///
+/// Addition and subtraction of a literal are strictly monotone, so a
+/// comparison against a literal slides by the same offset.
+fn field_offset(expr: &ScalarExpr) -> Option<(String, i128)> {
+    match expr {
+        ScalarExpr::Field(name) => Some((name.clone(), 0)),
+        ScalarExpr::Calc(ArithOp::Add, left, right) => {
+            let (field, offset, other) = match (field_offset(left), field_offset(right)) {
+                (Some((field, offset)), None) => (field, offset, right.as_ref()),
+                (None, Some((field, offset))) => (field, offset, left.as_ref()),
+                _ => return None,
+            };
+            let ScalarExpr::Int(Arith::Lit(literal)) = other else {
+                return None;
+            };
+            Some((field, offset.checked_add(*literal)?))
+        }
+        ScalarExpr::Calc(ArithOp::Sub, left, right) => {
+            let (field, offset) = field_offset(left)?;
+            let ScalarExpr::Int(Arith::Lit(literal)) = right.as_ref() else {
+                return None;
+            };
+            Some((field, offset.checked_sub(*literal)?))
+        }
+        ScalarExpr::Int(_)
+        | ScalarExpr::StrLit(_)
+        | ScalarExpr::StrParam(_)
+        | ScalarExpr::Bool(_)
+        | ScalarExpr::Char(_)
+        | ScalarExpr::Calc(_, _, _)
+        | ScalarExpr::Neg(_)
+        | ScalarExpr::Not(_) => None,
+    }
 }
 
 fn partition_check(
@@ -4756,7 +5363,7 @@ pub fn analyze_state(imp: &StateImpl, method: &StateMethod, set: &TraceSet) -> S
         .map(|sample| features_of(imp, &method.body, sample))
         .collect();
 
-    let consistency = consistency_check(imp, set, &sample_features);
+    let consistency = consistency_check(imp, method, set, &sample_features);
 
     // A2: setup assertions against the states the setups build.
     let anchored_feasibility = if !set.setup_failures.is_empty() {
@@ -5053,10 +5660,35 @@ fn constructor_proposal(imp: &StateImpl, atoms: &[FieldAtom]) -> Option<String> 
 
 /// A zero-argument setup call which, repeated from a parameterless
 /// constructor, lands in the cell. The search stops at the unroll cap.
+///
+/// Another method is preferred, so an existing `incr` × 10 proposal
+/// stays. The target itself is the repeater only when nothing else
+/// reaches the cell.
 fn repeated_setup(imp: &StateImpl, target: &StateMethod, atoms: &[FieldAtom]) -> Option<String> {
     if atoms.is_empty() || atoms.iter().any(|atom| atom.param.is_some()) {
         return None;
     }
+    let (spec, candidate, times) = search_repeater(imp, target, atoms, false)
+        .or_else(|| search_repeater(imp, target, atoms, true))?;
+    Some(format!(
+        "construct `{}::{}()`, then call `{}()` × {times} so that {}",
+        imp.type_name,
+        spec.name,
+        candidate.name,
+        describe_atoms(atoms)
+    ))
+}
+
+/// Shortest repetition that lands in `atoms`.
+///
+/// `include_target` selects only the method under diagnosis. Otherwise
+/// that method is skipped.
+fn search_repeater<'a>(
+    imp: &'a StateImpl,
+    target: &StateMethod,
+    atoms: &[FieldAtom],
+    include_target: bool,
+) -> Option<(&'a CtorSpec, &'a StateMethod, usize)> {
     let mut best: Option<(&CtorSpec, &StateMethod, usize)> = None;
     for spec in &imp.ctor_specs {
         if !spec.params.is_empty() {
@@ -5066,8 +5698,10 @@ fn repeated_setup(imp: &StateImpl, target: &StateMethod, atoms: &[FieldAtom]) ->
             continue;
         };
         for candidate in &imp.methods {
-            if candidate.name == target.name
-                || !candidate.params.is_empty()
+            if (candidate.name == target.name) != include_target {
+                continue;
+            }
+            if !candidate.params.is_empty()
                 || !candidate.has_receiver
                 || !method_mutates(&candidate.body)
             {
@@ -5090,14 +5724,7 @@ fn repeated_setup(imp: &StateImpl, target: &StateMethod, atoms: &[FieldAtom]) ->
             }
         }
     }
-    let (spec, candidate, times) = best?;
-    Some(format!(
-        "construct `{}::{}()`, then call `{}()` × {times} so that {}",
-        imp.type_name,
-        spec.name,
-        candidate.name,
-        describe_atoms(atoms)
-    ))
+    best
 }
 
 fn store_from_spec(imp: &StateImpl, spec: &CtorSpec) -> Option<Store> {

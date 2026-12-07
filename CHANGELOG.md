@@ -4,6 +4,51 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.59.0 — 2026-12-07
+
+- A state method whose return is a shape of scalar fields and arguments
+  is judged by that shape. The shape is the field itself, the field
+  plus or minus a literal, the field plus an argument, or other
+  arithmetic in the anchor value vocabulary. Samples in one cell may
+  return different numbers when their pre-states differ. A1 stays
+  Satisfied when each asserted return matches the shape. A return that
+  is not a shape is distinguished by the concrete pre-state of the
+  scalar fields it depends on, instead of being called inconsistent
+  inside one cell. A map operation is not a shape, so a map
+  contradiction stays A1 Violated.
+- A Boolean comparison returned from a state method is still a feature
+  cut. When that comparison reads a field after an update of
+  `field ± literal`, the cut is rewritten onto the pre-state so the
+  cell agrees with simulation. `count += 1; count >= 10` is the cell
+  `count >= 9`. A bare Boolean field stays on the existing field cut.
+- A post-observation is consistent when each expected value matches
+  the observer method's return shape on the state the target left.
+- The repeated-setup proposal may call the target itself when no other
+  zero-argument mutator reaches the cell. An existing `incr` × 10
+  proposal is unchanged.
+- A type whose fields all fit the component vocabulary, and that has a
+  constructor, stays on the state route when its `&mut self` or
+  by-value method cannot be read. The report names the state parser's
+  reason. A type with no constructor, no fields, or a field outside
+  that vocabulary keeps the previous boundary.
+- `counter-incr` / `Counter::incr` is 1 cell, 3 samples, 1 trace.
+  Every check is Satisfied. The returns 1, 2, and 3 are not an A1
+  violation.
+- `gate-bump-unwitnessed` / `Gate::bump` is 2 cells, 3 samples,
+  1 trace. The unwitnessed cell is `count >= 9`, so Partition is
+  Violated. The proposal is
+  `construct `Gate::new()`, then call `bump()` × 9 so that count >= 9; then call bump(..) and observe its return value and the fields of Gate afterwards`.
+  A1, A2, and C are Satisfied. The source compares against 10 after
+  the increment, so the pre-state witness is × 9. × 10 is not claimed.
+- `accumulator` / `Acc::add` is 1 cell, 3 samples, 2 traces. Every
+  check is Satisfied. Two `add(1)` calls that return 1 then 2 are
+  also Satisfied.
+- `Named::renames` is a spec change. One trace asserts both 0 and 1,
+  which Phase 46 recorded as A1 Violated. The return is the field, so
+  both match the pre-state and A1 is Satisfied. The Phase 46 test
+  does not pin that status. State pins from Phases 28–55 were not
+  moved.
+
 ## 0.58.0 — 2026-12-07
 
 - A panic whose condition is a vocabulary atom is a cell result,

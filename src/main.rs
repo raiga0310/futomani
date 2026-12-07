@@ -846,23 +846,42 @@ fn route_typed_file(
     implementation_source: &str,
     tests_source: &str,
 ) -> RunResult {
-    if let Ok((imp, target)) = futomani::state::parse_state_implementation(
+    match futomani::state::parse_state_implementation(
         implementation_source,
         Some(type_name),
         &args.function,
     ) {
-        if let Some(set) = file_method_fallback(
-            args,
-            &imp,
-            target,
-            implementation_path,
-            tests_path,
-            implementation_source,
-            tests_source,
-        ) {
-            return diagnose_files(args, &set, true, None);
+        Ok((imp, target)) => {
+            if let Some(set) = file_method_fallback(
+                args,
+                &imp,
+                target,
+                implementation_path,
+                tests_path,
+                implementation_source,
+                tests_source,
+            ) {
+                return diagnose_files(args, &set, true, None);
+            }
+            return run_state(args, Some(type_name), implementation_source, tests_source);
         }
-        return run_state(args, Some(type_name), implementation_source, tests_source);
+        Err(error)
+            if futomani::state::mutable_state_target(
+                implementation_source,
+                Some(type_name),
+                &args.function,
+            ) =>
+        {
+            // The body failed, but the type is still a state type. Name
+            // that failure instead of the receiver boundary.
+            note_state_flags(args);
+            return report_state_unavailable(
+                args,
+                &format!("{type_name}::{}", args.function),
+                &error.to_string(),
+            );
+        }
+        Err(_) => {}
     }
     if associated_types(implementation_source, &args.function)
         .iter()
@@ -958,23 +977,37 @@ fn route_state_file(
     implementation_source: &str,
     tests_source: &str,
 ) -> Option<RunResult> {
-    let Ok((imp, target)) =
-        futomani::state::parse_state_implementation(implementation_source, None, &args.function)
-    else {
-        return None;
-    };
-    if let Some(set) = file_method_fallback(
-        args,
-        &imp,
-        target,
-        implementation_path,
-        tests_path,
-        implementation_source,
-        tests_source,
-    ) {
-        return Some(diagnose_files(args, &set, true, None));
+    match futomani::state::parse_state_implementation(implementation_source, None, &args.function) {
+        Ok((imp, target)) => {
+            if let Some(set) = file_method_fallback(
+                args,
+                &imp,
+                target,
+                implementation_path,
+                tests_path,
+                implementation_source,
+                tests_source,
+            ) {
+                return Some(diagnose_files(args, &set, true, None));
+            }
+            Some(run_state(args, None, implementation_source, tests_source))
+        }
+        Err(error)
+            if futomani::state::mutable_state_target(
+                implementation_source,
+                None,
+                &args.function,
+            ) =>
+        {
+            note_state_flags(args);
+            Some(report_state_unavailable(
+                args,
+                &args.function,
+                &error.to_string(),
+            ))
+        }
+        Err(_) => None,
     }
-    Some(run_state(args, None, implementation_source, tests_source))
 }
 
 /// File mode: the `&self` set when an empty state read should use that route.
@@ -1085,21 +1118,29 @@ fn route_state_project(
         usize,
         &futomani::project::ProjectFile,
     )> = Vec::new();
+    let mut blocked_state: Option<String> = None;
     for file in &mentioning {
-        if let Ok((imp, target)) =
-            futomani::state::parse_state_implementation(&file.source, None, &args.function)
-        {
-            if candidates
-                .iter()
-                .any(|(existing, _, _)| existing.type_name == imp.type_name)
-            {
-                return Some(Err(format!(
-                    "state type `{}` is defined in several files; use file mode to pick one",
-                    imp.type_name
-                )
-                .into()));
+        match futomani::state::parse_state_implementation(&file.source, None, &args.function) {
+            Ok((imp, target)) => {
+                if candidates
+                    .iter()
+                    .any(|(existing, _, _)| existing.type_name == imp.type_name)
+                {
+                    return Some(Err(format!(
+                        "state type `{}` is defined in several files; use file mode to pick one",
+                        imp.type_name
+                    )
+                    .into()));
+                }
+                candidates.push((imp, target, *file));
             }
-            candidates.push((imp, target, *file));
+            Err(error) => {
+                if blocked_state.is_none()
+                    && futomani::state::mutable_state_target(&file.source, None, &args.function)
+                {
+                    blocked_state = Some(error.to_string());
+                }
+            }
         }
     }
     match candidates.as_slice() {
@@ -1116,7 +1157,10 @@ fn route_state_project(
                 &trace_sources(project, &imp.type_name),
             ))
         }
-        [] => None,
+        [] => blocked_state.map(|reason| {
+            note_state_flags(args);
+            report_state_unavailable(args, &args.function, &reason)
+        }),
         several => Some(Err(format!(
             "method `{}` is readable on several state types ({}); pass --type to choose",
             args.function,
@@ -1144,6 +1188,7 @@ fn route_typed_project(
         &futomani::project::ProjectFile,
     )> = Vec::new();
     let mut struct_error: Option<String> = None;
+    let mut blocked_state: Option<String> = None;
     for file in mentioning {
         match futomani::state::parse_state_implementation(
             &file.source,
@@ -1152,8 +1197,18 @@ fn route_typed_project(
         ) {
             Ok((imp, target)) => candidates.push((imp, target, file)),
             Err(error) => {
+                let message = error.to_string();
+                if blocked_state.is_none()
+                    && futomani::state::mutable_state_target(
+                        &file.source,
+                        Some(type_name),
+                        &args.function,
+                    )
+                {
+                    blocked_state = Some(message.clone());
+                }
                 if file.source.contains(&format!("struct {type_name}")) {
-                    struct_error = Some(error.to_string());
+                    struct_error = Some(message);
                 }
             }
         }
@@ -1173,6 +1228,14 @@ fn route_typed_project(
             )
         }
         [] => {
+            if let Some(reason) = blocked_state {
+                note_state_flags(args);
+                return report_state_unavailable(
+                    args,
+                    &format!("{type_name}::{}", args.function),
+                    &reason,
+                );
+            }
             if let Some(result) = project_associated_result(args, project, Some(type_name)) {
                 result
             } else if let Some(result) = project_method_result(args, project, Some(type_name)) {

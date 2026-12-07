@@ -147,7 +147,8 @@ fn integer_or_char(value: &Value) -> Option<i128> {
         | Value::Fin(_)
         | Value::NestInt(_)
         | Value::Float(_)
-        | Value::Record { .. } => None,
+        | Value::Record { .. }
+        | Value::Panic => None,
     }
 }
 
@@ -508,6 +509,46 @@ pub fn try_eval_value(expr: &ValueExpr, inputs: &[Value]) -> Result<Value, Strin
                 payloads: values,
             })
         }
+        ValueExpr::Panic => Ok(Value::Panic),
+        ValueExpr::Payload { param, side, .. } => project_payload(inputs, *param, *side),
+        ValueExpr::Unread(reason) => Err(reason.clone()),
+    }
+}
+
+/// The payload named by `side` at `param`.
+///
+/// # Errors
+///
+/// Returns an error when the value at `param` does not carry that payload.
+///
+/// # Panics
+///
+/// Panics if `param` is outside `inputs`.
+fn project_payload(inputs: &[Value], param: usize, side: PayloadSide) -> Result<Value, String> {
+    let Some(value) = inputs.get(param) else {
+        panic!(
+            "variable index {param} must be below input count {}",
+            inputs.len()
+        );
+    };
+    match (side, value) {
+        (
+            PayloadSide::Some,
+            Value::OptionInt(Some(number)) | Value::NestInt(Some(Some(number))),
+        ) => Ok(Value::Int(*number)),
+        (PayloadSide::Some, Value::Option(Some(bit))) => Ok(Value::Bool(*bit)),
+        (PayloadSide::Some, Value::Fin(Some(payload))) => Ok(payload.as_ref().clone()),
+        (PayloadSide::Ok, Value::Ok(payload)) | (PayloadSide::Err, Value::Err(payload)) => {
+            Ok(payload.as_ref().clone())
+        }
+        (PayloadSide::Enum { field, nest, .. }, value @ Value::WithPayload { .. }) => {
+            crate::ir::enum_field_value(value, field, nest)
+                .cloned()
+                .ok_or_else(|| format!("enum payload of parameter {param} is absent at this input"))
+        }
+        _ => Err(format!(
+            "parameter {param} does not carry the payload at this input"
+        )),
     }
 }
 

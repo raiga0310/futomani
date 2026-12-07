@@ -864,7 +864,8 @@ fn value_rank(value: &Value) -> (u128, u8, i128) {
         | Value::Fin(_)
         | Value::NestInt(_)
         | Value::Float(_)
-        | Value::Record { .. } => (u128::MAX, 1, 0),
+        | Value::Record { .. }
+        | Value::Panic => (u128::MAX, 1, 0),
     }
 }
 

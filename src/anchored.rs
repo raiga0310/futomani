@@ -147,6 +147,8 @@ pub(crate) struct Diagnosis {
     pub type_determination: Option<RawCheck>,
     pub coordinate_determination: Option<RawCheck>,
     pub partition_determination: Option<RawCheck>,
+    /// A value test sits in a panics cell, or a panic witness sits in a value cell.
+    pub kind_mismatch: Option<String>,
 }
 
 /// Sentence printed with every partition verdict, including a pass.
@@ -210,6 +212,13 @@ pub(crate) fn diagnose(
         }
     };
     let mut diagnosis = judge(signature, &model, tests, gate, bool_return, scope);
+    diagnosis.kind_mismatch = kind_mismatch_reason(signature, &model, tests);
+    if let Some(reason) = unread_value(body) {
+        diagnosis.decomposition.complete = false;
+        diagnosis.decomposition.notes.push(format!(
+            "a panic cell was kept, but the value shape was not read: {reason}"
+        ));
+    }
     if index_plans_exclude(signature, body) {
         diagnosis
             .decomposition
@@ -223,6 +232,35 @@ pub(crate) fn diagnose(
             .extend(overflow_notes(signature, body, &model));
     }
     diagnosis
+}
+
+/// The first branch whose value shape was not read.
+///
+/// A panic split can succeed while the other branch cannot. That branch
+/// stays in the cell product, and the decomposition is marked incomplete.
+fn unread_value(body: &Body) -> Option<&str> {
+    let Body::Valued(expr) = body else {
+        return None;
+    };
+    unread_expr(expr)
+}
+
+fn unread_expr(expr: &ValueExpr) -> Option<&str> {
+    match expr {
+        ValueExpr::Unread(reason) => Some(reason.as_str()),
+        ValueExpr::If(_, then_branch, else_branch) => {
+            unread_expr(then_branch).or_else(|| unread_expr(else_branch))
+        }
+        ValueExpr::Seq(elements) => elements.iter().find_map(unread_expr),
+        ValueExpr::Record { fields, .. } => fields.iter().find_map(|(_, field)| unread_expr(field)),
+        ValueExpr::Ctor { payload, .. } => unread_expr(payload),
+        ValueExpr::EnumCtor { payloads, .. } => payloads.iter().find_map(unread_expr),
+        ValueExpr::Const(_)
+        | ValueExpr::Param(_)
+        | ValueExpr::Arith(_)
+        | ValueExpr::Panic
+        | ValueExpr::Payload { .. } => None,
+    }
 }
 
 /// Notes for source arithmetic that can leave its operand type inside a cell.
@@ -304,7 +342,11 @@ fn collect_live_overflows(
     found: &mut Vec<String>,
 ) {
     match expr {
-        ValueExpr::Const(_) | ValueExpr::Param(_) => {}
+        ValueExpr::Const(_)
+        | ValueExpr::Param(_)
+        | ValueExpr::Panic
+        | ValueExpr::Payload { .. }
+        | ValueExpr::Unread(_) => {}
         ValueExpr::Arith(arith) => collect_arith_overflows(arith, signature, ranges, found),
         ValueExpr::If(condition, then_branch, else_branch) => {
             let branch = if eval(condition, inputs) {
@@ -552,6 +594,7 @@ fn branched(
             type_determination: Some(other.clone()),
             coordinate_determination: Some(other),
             partition_determination: None,
+            kind_mismatch: None,
         }
     } else {
         let mut partition = other;
@@ -562,6 +605,7 @@ fn branched(
             type_determination: None,
             coordinate_determination: None,
             partition_determination: Some(partition),
+            kind_mismatch: None,
         }
     }
 }
@@ -766,6 +810,8 @@ struct Axis {
 enum Behavior {
     Constant(Value),
     Varying(String),
+    /// The cell's result is `panics`.
+    Panics,
 }
 
 struct ProductCell {
@@ -874,7 +920,12 @@ fn limit_from_depend(limit: depend::DependLimit) -> Limit {
 
 fn collect_value(expr: &ValueExpr, collected: &mut Collected) {
     match expr {
-        ValueExpr::Const(_) | ValueExpr::Param(_) | ValueExpr::Arith(_) => {}
+        ValueExpr::Const(_)
+        | ValueExpr::Param(_)
+        | ValueExpr::Arith(_)
+        | ValueExpr::Panic
+        | ValueExpr::Payload { .. }
+        | ValueExpr::Unread(_) => {}
         ValueExpr::If(condition, then_branch, else_branch) => {
             collect_expr(condition, collected);
             collect_value(then_branch, collected);
@@ -3663,7 +3714,8 @@ fn distinct_value(current: &Value) -> Option<Value> {
         | Value::Float(_)
         | Value::Fin(_)
         | Value::NestInt(_)
-        | Value::Record { .. } => None,
+        | Value::Record { .. }
+        | Value::Panic => None,
     }
 }
 
@@ -4328,11 +4380,13 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
         } => match value_behavior(payload, inputs, params) {
             Behavior::Constant(value) => Behavior::Constant(ctor.apply(payload_ty, value)),
             Behavior::Varying(text) => Behavior::Varying(format!("{}({text})", ctor.name())),
+            Behavior::Panics => Behavior::Panics,
         },
         ValueExpr::EnumCtor { path, payloads } => {
             let mut rendered = Vec::with_capacity(payloads.len());
             let mut values = Vec::with_capacity(payloads.len());
             let mut constant = true;
+            let mut panics = false;
             for payload in payloads {
                 match value_behavior(payload, inputs, params) {
                     Behavior::Constant(value) => {
@@ -4343,9 +4397,12 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
                         constant = false;
                         rendered.push(text);
                     }
+                    Behavior::Panics => panics = true,
                 }
             }
-            if constant {
+            if panics {
+                Behavior::Panics
+            } else if constant {
                 Behavior::Constant(Value::WithPayload {
                     path: path.clone(),
                     payloads: values,
@@ -4354,6 +4411,9 @@ fn value_behavior(expr: &ValueExpr, inputs: &[Value], params: &[String]) -> Beha
                 Behavior::Varying(format!("{path}({})", rendered.join(", ")))
             }
         }
+        ValueExpr::Panic => Behavior::Panics,
+        ValueExpr::Payload { shape, .. } => Behavior::Varying(shape.clone()),
+        ValueExpr::Unread(reason) => Behavior::Varying(reason.clone()),
     }
 }
 
@@ -4372,6 +4432,7 @@ fn seq_behavior(elements: &[ValueExpr], inputs: &[Value], params: &[String]) -> 
                 constant = false;
                 rendered.push(text);
             }
+            Behavior::Panics => return Behavior::Panics,
         }
     }
     if constant {
@@ -4402,6 +4463,7 @@ fn record_behavior(
                 constant = false;
                 rendered.push(render_part(field, &text, form));
             }
+            Behavior::Panics => return Behavior::Panics,
         }
     }
     if constant {
@@ -4460,7 +4522,7 @@ fn judge(
     scope: PartitionScope,
 ) -> Diagnosis {
     let placed = place_tests(model, tests);
-    let witnessed = witnessed_of(model.cells.len(), &placed);
+    let witnessed = witnessed_of(model, tests, &placed);
     if placed.iter().any(Option::is_none) {
         let decomposition = fixed_decomposition(signature, model, &witnessed, Suggestions::Omit);
         let check = RawCheck::unknown(
@@ -4507,6 +4569,7 @@ fn judge(
             type_determination: Some(type_determination),
             coordinate_determination: Some(coordinate_determination),
             partition_determination: None,
+            kind_mismatch: None,
         }
     } else {
         let partition = partition_check(
@@ -4523,6 +4586,7 @@ fn judge(
             type_determination: None,
             coordinate_determination: None,
             partition_determination: Some(partition),
+            kind_mismatch: None,
         }
     }
 }
@@ -4534,14 +4598,61 @@ fn place_tests(model: &Model, tests: &[TestCase]) -> Vec<Option<usize>> {
         .collect()
 }
 
-fn witnessed_of(cell_count: usize, placed: &[Option<usize>]) -> Vec<bool> {
-    let mut witnessed = vec![false; cell_count];
-    for index in placed.iter().flatten() {
+fn witnessed_of(model: &Model, tests: &[TestCase], placed: &[Option<usize>]) -> Vec<bool> {
+    let mut witnessed = vec![false; model.cells.len()];
+    for (test, index) in tests.iter().zip(placed) {
+        let Some(index) = index else {
+            continue;
+        };
+        let Some(cell) = model.cells.get(*index) else {
+            continue;
+        };
+        if !same_outcome(&cell.behavior, test) {
+            continue;
+        }
         if let Some(slot) = witnessed.get_mut(*index) {
             *slot = true;
         }
     }
     witnessed
+}
+
+/// Tests whose claimed result is the other kind from the cell they fall in.
+fn kind_mismatch_reason(
+    signature: &Signature,
+    model: &Model,
+    tests: &[TestCase],
+) -> Option<String> {
+    let mut mismatches = Vec::new();
+    for test in tests {
+        let Some(index) = locate(model, &test.inputs) else {
+            continue;
+        };
+        let Some(cell) = model.cells.get(index) else {
+            continue;
+        };
+        if same_outcome(&cell.behavior, test) {
+            continue;
+        }
+        let rendered = call_text(signature, &test.inputs);
+        if cell_panics(&cell.behavior) {
+            mismatches.push(format!(
+                "{rendered} asserts a value in a cell whose result is panics"
+            ));
+        } else {
+            mismatches.push(format!(
+                "{rendered} expects a panic in a cell that returns a value"
+            ));
+        }
+    }
+    if mismatches.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Some tests disagree with the cell's panic result: {}.",
+            mismatches.join("; ")
+        ))
+    }
 }
 
 fn located_tests<'a>(
@@ -4617,7 +4728,23 @@ fn behavior_label(behavior: &Behavior) -> String {
     match behavior {
         Behavior::Constant(value) => value.render(),
         Behavior::Varying(shape) => shape.clone(),
+        Behavior::Panics => "panics".to_owned(),
     }
+}
+
+/// Whether `test` is a `#[should_panic]` witness.
+fn expects_panic(test: &TestCase) -> bool {
+    matches!(test.expected, Value::Panic)
+}
+
+/// Whether the cell's result is `panics`.
+fn cell_panics(behavior: &Behavior) -> bool {
+    matches!(behavior, Behavior::Panics)
+}
+
+/// A witness counts only when it claims the cell's kind of result.
+fn same_outcome(behavior: &Behavior, test: &TestCase) -> bool {
+    cell_panics(behavior) == expects_panic(test)
 }
 
 fn cell_suggestion(
@@ -4631,6 +4758,9 @@ fn cell_suggestion(
         Suggestions::Unwitnessed if !witnessed => {
             use std::fmt::Write as _;
             let mut text = call_text(signature, &cell.representative);
+            if cell_panics(&cell.behavior) {
+                text = format!("#[should_panic] {text};");
+            }
             // A remainder class on an axis is a family, not a point:
             // state its progression next to the suggested member,
             // so the reader can pick a member of their own.
@@ -4845,7 +4975,8 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
             | Value::Fin(_)
             | Value::NestInt(_)
             | Value::Float(_)
-            | Value::Record { .. } => None,
+            | Value::Record { .. }
+            | Value::Panic => None,
         },
         AxisSource::Index { param, index } => {
             let Value::Slice(elements) = inputs.get(*param)? else {
@@ -4923,7 +5054,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Fin(_)
             | Value::NestInt(_)
             | Value::Float(_)
-            | Value::Record { .. } => None,
+            | Value::Record { .. }
+            | Value::Panic => None,
         },
         AxisSource::Payload { param, side } => {
             match payload_projection(inputs.get(*param)?, *side)? {
@@ -4942,7 +5074,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
                 | Value::Fin(_)
                 | Value::NestInt(_)
                 | Value::Float(_)
-                | Value::Record { .. } => None,
+                | Value::Record { .. }
+                | Value::Panic => None,
             }
         }
         AxisSource::Index { param, index } => {
@@ -4966,7 +5099,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
                 | Value::Fin(_)
                 | Value::NestInt(_)
                 | Value::Float(_)
-                | Value::Record { .. } => None,
+                | Value::Record { .. }
+                | Value::Panic => None,
             }
         }
         AxisSource::Length(index) => match inputs.get(*index)? {
@@ -4985,7 +5119,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
             | Value::Fin(_)
             | Value::NestInt(_)
             | Value::Float(_)
-            | Value::Record { .. } => None,
+            | Value::Record { .. }
+            | Value::Panic => None,
         },
         AxisSource::Inner { .. }
         | AxisSource::Sorted(_)
@@ -5029,7 +5164,8 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
                 | Value::Fin(_)
                 | Value::NestInt(_)
                 | Value::Float(_)
-                | Value::Record { .. } => return false,
+                | Value::Record { .. }
+                | Value::Panic => return false,
             };
             let Some(span) = axis.span else {
                 return false;
@@ -5154,7 +5290,7 @@ fn feasibility_check(model: &Model, located: &[(usize, &TestCase)], bool_return:
         }
         let mut allowance = Allowance::new();
         for (at, test) in located {
-            if *at == index {
+            if *at == index && same_outcome(&cell.behavior, test) {
                 allowance.observe(test, bool_return);
             }
         }
@@ -5209,6 +5345,8 @@ struct Boundary {
     hi: i128,
     template: Vec<Value>,
     write: SuggestWrite,
+    /// The suggested points sit in a cell whose result is `panics`.
+    panics: bool,
 }
 
 fn coordinate_check(
@@ -5281,7 +5419,14 @@ fn render_boundaries(signature: &Signature, boundaries: &[Boundary]) -> RawCheck
         let suggestions = suggest_ages(boundary.lo, boundary.hi, boundary.pivot);
         let rendered = suggestions
             .iter()
-            .filter_map(|age| suggestion_text(signature, boundary, *age))
+            .filter_map(|age| {
+                let text = suggestion_text(signature, boundary, *age)?;
+                Some(if boundary.panics {
+                    format!("#[should_panic] {text};")
+                } else {
+                    text
+                })
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if rendered.is_empty() {
@@ -5494,6 +5639,7 @@ fn one_zone_boundary(
     let mut acc: Option<(i128, i128)> = None;
     let mut pivot = None;
     let mut template = None;
+    let mut template_panics = false;
     let mut saw = false;
     for (left_at, left) in model.cells.iter().enumerate() {
         for (right_at, right) in model.cells.iter().enumerate() {
@@ -5532,6 +5678,7 @@ fn one_zone_boundary(
             if pivot.is_none() {
                 pivot = zone_right_bound(model, right, axis_at, var);
                 template = Some(right.representative.clone());
+                template_panics = cell_panics(&right.behavior);
             }
         }
     }
@@ -5557,6 +5704,7 @@ fn one_zone_boundary(
         hi,
         template,
         write: SuggestWrite::IntSlot(param),
+        panics: template_panics,
     })
 }
 
@@ -5670,6 +5818,7 @@ fn one_boundary(
     let mut acc: Option<(i128, i128)> = None;
     let mut pivot = None;
     let mut template = None;
+    let mut template_panics = false;
     let mut saw = false;
     for (left_at, left) in model.cells.iter().enumerate() {
         for (right_at, right) in model.cells.iter().enumerate() {
@@ -5709,6 +5858,7 @@ fn one_boundary(
             if pivot.is_none() {
                 pivot = right_bound(model, right, param);
                 template = Some(right.representative.clone());
+                template_panics = cell_panics(&right.behavior);
             }
         }
     }
@@ -5735,6 +5885,7 @@ fn one_boundary(
         hi,
         template,
         write,
+        panics: template_panics,
     })
 }
 
@@ -5812,7 +5963,7 @@ fn cell_is_clean(index: usize, behavior: &Behavior, located: &[(usize, &TestCase
     let mut allowance = Allowance::new();
     let mut saw = false;
     for (at, test) in located {
-        if *at != index {
+        if *at != index || !same_outcome(behavior, test) {
             continue;
         }
         saw = true;

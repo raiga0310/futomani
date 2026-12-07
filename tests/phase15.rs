@@ -743,7 +743,7 @@ fn other_slice_observations_are_extraction_limits() {
         ),
         (
             "fn f(xs: &[i32]) -> i32 { xs[0] }",
-            "a slice in a non-Boolean body is not read as a projection",
+            "index of `xs` has no static length; the out-of-bounds panic was not split into a cell",
         ),
     ];
     for (source, needle) in cases {

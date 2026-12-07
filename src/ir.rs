@@ -1231,6 +1231,8 @@ pub enum Value {
         /// Struct literal or tuple expression.
         form: RecordForm,
     },
+    /// The cell result `panics`. Rendered as the outcome word, not a Rust expression.
+    Panic,
 }
 
 impl Value {
@@ -1265,6 +1267,7 @@ impl Value {
             Self::Err(value) => format!("Err({})", value.render()),
             Self::Unit => "()".to_owned(),
             Self::Record { name, fields, form } => render_record_value(name, fields, *form),
+            Self::Panic => "panics".to_owned(),
         }
     }
 
@@ -1376,7 +1379,8 @@ impl Serialize for Value {
             | Self::Char(_)
             | Self::Fin(_)
             | Self::NestInt(_)
-            | Self::Record { .. } => serializer.serialize_str(&self.render()),
+            | Self::Record { .. }
+            | Self::Panic => serializer.serialize_str(&self.render()),
         }
     }
 }
@@ -2401,6 +2405,27 @@ pub enum ValueExpr {
         /// Payload expressions in source order.
         payloads: Vec<ValueExpr>,
     },
+    /// The expression panics. The cell that reaches this node has result `panics`.
+    Panic,
+    /// The payload of a sum parameter on `side`.
+    ///
+    /// Evaluation yields the inner value. Collection does not mark the
+    /// payload as read, so a tag split does not grow an integer payload axis.
+    /// `shape` is the text of the value cell (`x.unwrap()`, or the binder).
+    Payload {
+        /// Parameter index in signature order.
+        param: usize,
+        /// Which payload.
+        side: PayloadSide,
+        /// How the value cell is written.
+        shape: String,
+    },
+    /// A branch whose shape could not be read.
+    ///
+    /// Paired with [`ValueExpr::Panic`] when the panic split is known and
+    /// the other branch is not. The string is the extraction reason, and
+    /// it is the cell's label.
+    Unread(String),
 }
 
 /// A lowered function body: a Boolean expression for `bool`
@@ -2416,7 +2441,6 @@ pub enum Body {
 #[must_use]
 pub fn value_node_count(expr: &ValueExpr) -> usize {
     match expr {
-        ValueExpr::Const(_) | ValueExpr::Param(_) => 1,
         ValueExpr::If(condition, then_branch, else_branch) => node_count(condition)
             .saturating_add(value_node_count(then_branch))
             .saturating_add(value_node_count(else_branch))
@@ -2432,6 +2456,11 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
         ValueExpr::EnumCtor { payloads, .. } => payloads.iter().fold(1, |count, payload| {
             count.saturating_add(value_node_count(payload))
         }),
+        ValueExpr::Const(_)
+        | ValueExpr::Param(_)
+        | ValueExpr::Panic
+        | ValueExpr::Payload { .. }
+        | ValueExpr::Unread(_) => 1,
     }
 }
 
@@ -2489,6 +2518,9 @@ pub fn render_value_expr(expr: &ValueExpr, params: &[String]) -> String {
                 .join(", ");
             format!("{path}({inner})")
         }
+        ValueExpr::Panic => "panics".to_owned(),
+        ValueExpr::Payload { shape, .. } => shape.clone(),
+        ValueExpr::Unread(reason) => reason.clone(),
     }
 }
 

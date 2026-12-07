@@ -292,7 +292,10 @@ pub fn return_constants(
 fn collect_body_constants(expr: &ValueExpr, values: &mut Vec<Value>) {
     match expr {
         ValueExpr::Const(value) => values.push(value.clone()),
-        ValueExpr::Param(_) => {}
+        ValueExpr::Param(_)
+        | ValueExpr::Panic
+        | ValueExpr::Payload { .. }
+        | ValueExpr::Unread(_) => {}
         ValueExpr::If(_, then_branch, else_branch) => {
             collect_body_constants(then_branch, values);
             collect_body_constants(else_branch, values);
@@ -941,7 +944,7 @@ fn lower_prepared(
     // guards are read first, and the domains they determine are what
     // the signature is built with. There is no other source.
     let (guards, _) = split_guards(function)?;
-    let mut bool_atoms: Vec<RustExpr> = Vec::new();
+    let mut bool_atoms: Vec<TaggedAtom> = Vec::new();
     let mut guard_domains: Vec<(String, i128, i128)> = Vec::new();
     if !guards.is_empty() {
         let int_params = int_params_of(function);
@@ -950,7 +953,21 @@ fn lower_prepared(
         guard_domains = outcome.domains;
     }
     let (mut signature, body_literals) = lower_signature(function, decls, &guard_domains)?;
-    if let Some((first, rest)) = bool_atoms.split_first() {
+    let valued = !signature.return_ty().is_bool();
+    let mut panic_atoms = Vec::new();
+    let mut precondition_atoms = Vec::new();
+    for atom in bool_atoms {
+        // A partial `assert!` on a valued return is a panic cell.
+        // `debug_assert!` stays a precondition: it does not panic in
+        // release, and a closed `contains` range is a stated domain,
+        // not an atom, for either macro.
+        if valued && !atom.debug {
+            panic_atoms.push(atom.expr);
+        } else {
+            precondition_atoms.push(atom.expr);
+        }
+    }
+    if let Some((first, rest)) = precondition_atoms.split_first() {
         let lower = |atom: &RustExpr| {
             parse_condition(atom, &signature, true).map_err(|error| match error {
                 FrontendError::Unsupported(reason) => {
@@ -969,7 +986,12 @@ fn lower_prepared(
     let mut body = if signature.return_ty().is_bool() {
         lower_body(function, &signature).map(Body::Bool)
     } else {
-        lower_value_body(function, &signature).map(Body::Valued)
+        wrap_panic_asserts(
+            lower_value_body(function, &signature),
+            &panic_atoms,
+            &signature,
+        )
+        .map(Body::Valued)
     };
     if let Ok(Body::Bool(expr)) = &body {
         match relation_key(expr, signature.precondition.as_ref()) {
@@ -4645,6 +4667,36 @@ fn lower_value_body(function: &ItemFn, signature: &Signature) -> Result<ValueExp
     parse_value_expr(&expression, signature)
 }
 
+/// Wraps a valued body so each partial `assert!` panics on its negation.
+///
+/// When the tail itself cannot be read, the panic split is kept and the
+/// tail becomes an unread branch. The panic cell stays in the report.
+fn wrap_panic_asserts(
+    body: Result<ValueExpr, FrontendError>,
+    atoms: &[RustExpr],
+    signature: &Signature,
+) -> Result<ValueExpr, FrontendError> {
+    let mut expr = match body {
+        Ok(expr) => expr,
+        Err(error) if !atoms.is_empty() => ValueExpr::Unread(error.to_string()),
+        Err(error) => return Err(error),
+    };
+    for atom in atoms.iter().rev() {
+        let condition = parse_condition(atom, signature, true).map_err(|error| match error {
+            FrontendError::Unsupported(reason) => {
+                unsupported(format!("could not read the precondition guard: {reason}"))
+            }
+            FrontendError::Parse(_) => error,
+        })?;
+        expr = ValueExpr::If(
+            Box::new(negate_predicate(condition)),
+            Box::new(ValueExpr::Panic),
+            Box::new(expr),
+        );
+    }
+    Ok(expr)
+}
+
 /// Reads a function body as a tail expression, expanding its simple sequential `let` bindings first.
 fn body_tail(
     statements: &[Stmt],
@@ -4785,11 +4837,7 @@ fn parse_typed_value(
     {
         return parse_vec_value(expr, signature, expected);
     }
-    if rust_mentions_slice(expr, signature) {
-        return Err(unsupported(
-            "a slice in a non-Boolean body is not read as a projection",
-        ));
-    }
+    refuse_unprojected_slice(expr, signature)?;
     match expr {
         RustExpr::Paren(paren) if paren.attrs.is_empty() => {
             parse_typed_value(&paren.expr, signature, expected)
@@ -4857,7 +4905,10 @@ fn parse_typed_value(
             if expected.is_int()
                 && let Some(arith) = parse_arith(expr, signature, expected)?
             {
-                return Ok(ValueExpr::Arith(arith));
+                return arith_to_value(arith, signature);
+            }
+            if let Some(lowered) = panic_source_value(expr, signature, expected)? {
+                return Ok(lowered);
             }
             // A bool element may be any Boolean expression the body
             // already accepts. It is stored as `if cond { true } else
@@ -4870,10 +4921,521 @@ fn parse_typed_value(
                     Box::new(ValueExpr::Const(Value::Bool(false))),
                 ));
             }
-            Err(unsupported(
+            let error = unsupported(
                 "expected a literal, a parameter of the return type, arithmetic, an if expression, or a match expression in the function body",
-            ))
+            );
+            salvage_panic(expr, signature, error)
         }
+    }
+}
+
+/// Keeps a vocabulary panic split when the rest of the expression cannot be read.
+fn salvage_panic(
+    expr: &RustExpr,
+    signature: &Signature,
+    error: FrontendError,
+) -> Result<ValueExpr, FrontendError> {
+    let Some(condition) = vocabulary_panic_condition(expr, signature) else {
+        return Err(error);
+    };
+    Ok(ValueExpr::If(
+        Box::new(condition),
+        Box::new(ValueExpr::Panic),
+        Box::new(ValueExpr::Unread(error.to_string())),
+    ))
+}
+
+/// A match arm body, reading a payload binder as that payload.
+fn parse_bound_value(
+    expr: &RustExpr,
+    signature: &Signature,
+    binds: &[PayloadBind],
+) -> Result<ValueExpr, FrontendError> {
+    if let Some(bind) = bound_payload(expr, binds)
+        && bind.ty.same_type(signature.return_ty())
+    {
+        return Ok(ValueExpr::Payload {
+            param: bind.param,
+            side: bind.side,
+            shape: bind.name.clone(),
+        });
+    }
+    parse_value_expr(expr, signature)
+}
+
+/// The payload binder named by `expr`, when `expr` is that name and nothing else.
+fn bound_payload<'a>(expr: &RustExpr, binds: &'a [PayloadBind]) -> Option<&'a PayloadBind> {
+    let RustExpr::Path(path) = strip_expr(expr) else {
+        return None;
+    };
+    if !path.attrs.is_empty() || path.qself.is_some() {
+        return None;
+    }
+    let name = path.path.get_ident()?.to_string();
+    binds.iter().find(|bind| same_name(&bind.name, &name))
+}
+
+/// Lowers a panic source that is the whole expression.
+///
+/// `Ok(None)` means `expr` is not one of those sources. An error means
+/// the source was recognized and its condition is outside the vocabulary.
+fn panic_source_value(
+    expr: &RustExpr,
+    signature: &Signature,
+    expected: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    if unconditional_panic(expr) {
+        return Ok(Some(ValueExpr::Panic));
+    }
+    if let Some(lowered) = unwrap_value(expr, signature, expected)? {
+        return Ok(Some(lowered));
+    }
+    array_index_value(expr, signature)
+}
+
+fn unconditional_panic(expr: &RustExpr) -> bool {
+    let RustExpr::Macro(mac) = strip_expr(expr) else {
+        return false;
+    };
+    if !mac.attrs.is_empty() {
+        return false;
+    }
+    let Some(name) = mac.mac.path.get_ident() else {
+        return false;
+    };
+    matches!(
+        name.to_string().as_str(),
+        "panic" | "todo" | "unimplemented" | "unreachable"
+    )
+}
+
+/// `receiver.unwrap()` or `receiver.expect(...)` on a vocabulary sum.
+fn unwrap_value(
+    expr: &RustExpr,
+    signature: &Signature,
+    expected: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let Some((param, side, shape)) = unwrap_parts(expr, signature)? else {
+        return Ok(None);
+    };
+    let panic_tag = match side {
+        PayloadSide::Some => TagKind::None,
+        PayloadSide::Ok => TagKind::Err,
+        PayloadSide::Err | PayloadSide::Enum { .. } => {
+            return Err(unsupported(
+                "unwrap of a value outside the vocabulary; the panicking inputs were not split into a cell",
+            ));
+        }
+    };
+    let success = match signature.param_types().get(param) {
+        Some(Ty::Option(inner)) if inner.same_type(expected) => {
+            ValueExpr::Payload { param, side, shape }
+        }
+        Some(Ty::Result { ok, .. }) if ok.same_type(expected) => {
+            ValueExpr::Payload { param, side, shape }
+        }
+        _ => ValueExpr::Unread(
+            "unwrap payload is not the return type; the value shape was not read".to_owned(),
+        ),
+    };
+    Ok(Some(ValueExpr::If(
+        Box::new(Expr::Tag {
+            param,
+            kind: panic_tag,
+        }),
+        Box::new(ValueExpr::Panic),
+        Box::new(success),
+    )))
+}
+
+/// Parameter, payload side, and value-cell text of an unwrap or expect.
+///
+/// `Ok(None)` when `expr` is not an unwrap or expect.
+fn unwrap_parts(
+    expr: &RustExpr,
+    signature: &Signature,
+) -> Result<Option<(usize, PayloadSide, String)>, FrontendError> {
+    let RustExpr::MethodCall(call) = strip_expr(expr) else {
+        return Ok(None);
+    };
+    if !call.attrs.is_empty() || call.turbofish.is_some() {
+        return Ok(None);
+    }
+    let method = call.method.to_string();
+    let expect = method == "expect" && call.args.len() == 1;
+    let unwrap = method == "unwrap" && call.args.is_empty();
+    if !expect && !unwrap {
+        return Ok(None);
+    }
+    let Some(name) = axis_name(&call.receiver) else {
+        return Err(unsupported(
+            "unwrap of a value that is not a parameter; the panicking inputs were not split into a cell",
+        ));
+    };
+    let Some(param) = signature
+        .params()
+        .iter()
+        .position(|parameter| same_name(parameter, &name))
+    else {
+        return Err(unsupported(
+            "unwrap of a value that is not a parameter; the panicking inputs were not split into a cell",
+        ));
+    };
+    let side = match signature.param_types().get(param) {
+        Some(Ty::Option(inner)) if inner.is_int() || inner.is_bool() => PayloadSide::Some,
+        Some(Ty::Result { .. }) => PayloadSide::Ok,
+        _ => {
+            return Err(unsupported(
+                "unwrap of a type outside the vocabulary; the panicking inputs were not split into a cell",
+            ));
+        }
+    };
+    let shape = if expect {
+        format!("{name}.expect(...)")
+    } else {
+        format!("{name}.unwrap()")
+    };
+    Ok(Some((param, side, shape)))
+}
+
+/// `array[index]` when `array` was expanded to `array[0]` .. `array[N-1]`.
+fn array_index_value(
+    expr: &RustExpr,
+    signature: &Signature,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let RustExpr::Index(index) = strip_expr(expr) else {
+        return Ok(None);
+    };
+    if !index.attrs.is_empty() {
+        return Ok(None);
+    }
+    let Some(base) = array_base_name(&index.expr) else {
+        return Ok(None);
+    };
+    let Some(slots) = array_slots(signature, &base) else {
+        if slice_parameter(signature, &base) {
+            return Err(unsupported(format!(
+                "index of `{base}` has no static length; the out-of-bounds panic was not split into a cell"
+            )));
+        }
+        return Ok(None);
+    };
+    if let Some(literal) = literal_index(&index.index) {
+        let position = usize::try_from(literal).ok();
+        if let Some(position) = position
+            && let Some(slot) = slots.get(position)
+        {
+            return Ok(Some(ValueExpr::Param(*slot)));
+        }
+        return Ok(Some(ValueExpr::Panic));
+    }
+    let Some(name) = axis_name(&index.index) else {
+        return Err(unsupported(format!(
+            "index of `{base}` is not a parameter or a literal; the out-of-bounds panic was not split into a cell"
+        )));
+    };
+    let Some(param) = signature
+        .params()
+        .iter()
+        .position(|parameter| same_name(parameter, &name))
+    else {
+        return Err(unsupported(format!(
+            "index of `{base}` is not a parameter or a literal; the out-of-bounds panic was not split into a cell"
+        )));
+    };
+    let Some(ty) = signature.param_types().get(param) else {
+        return Ok(None);
+    };
+    if !ty.is_int() {
+        return Err(unsupported(format!(
+            "index of `{base}` is not an integer parameter; the out-of-bounds panic was not split into a cell"
+        )));
+    }
+    let signed = ty.anchor_span().is_some_and(|span| span.min < 0);
+    Ok(Some(index_choice(&slots, param, signed)))
+}
+
+fn array_base_name(expr: &RustExpr) -> Option<String> {
+    match strip_expr(expr) {
+        RustExpr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
+            path.path.get_ident().map(ToString::to_string)
+        }
+        RustExpr::Reference(reference) if reference.attrs.is_empty() => {
+            array_base_name(&reference.expr)
+        }
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => array_base_name(&paren.expr),
+        RustExpr::Unary(unary) if unary.attrs.is_empty() && matches!(unary.op, UnOp::Deref(_)) => {
+            array_base_name(&unary.expr)
+        }
+        _ => None,
+    }
+}
+
+/// Signature slots `base[0]` .. `base[N-1]`, in index order.
+fn array_slots(signature: &Signature, base: &str) -> Option<Vec<usize>> {
+    let mut slots = Vec::new();
+    for offset in 0.. {
+        let name = format!("{base}[{offset}]");
+        let Some(position) = signature
+            .params()
+            .iter()
+            .position(|parameter| same_name(parameter, &name))
+        else {
+            break;
+        };
+        slots.push(position);
+    }
+    (!slots.is_empty()).then_some(slots)
+}
+
+/// A slice in a value body is not a projection. An index names the unsplit panic.
+fn refuse_unprojected_slice(expr: &RustExpr, signature: &Signature) -> Result<(), FrontendError> {
+    if !rust_mentions_slice(expr, signature) {
+        return Ok(());
+    }
+    if let Some(error) = slice_index_refusal(expr, signature) {
+        return Err(error);
+    }
+    Err(unsupported(
+        "a slice in a non-Boolean body is not read as a projection",
+    ))
+}
+
+/// Names the unsplit panic when a slice index is the expression, or one step inside it.
+///
+/// A slice has no static length, so the out-of-bounds condition is not a
+/// vocabulary atom. The error names that panic instead of the generic
+/// slice refusal.
+fn slice_index_refusal(expr: &RustExpr, signature: &Signature) -> Option<FrontendError> {
+    for site in index_sites(expr) {
+        match array_index_value(site, signature) {
+            Err(error) => return Some(error),
+            Ok(None) if matches!(strip_expr(site), RustExpr::Index(_)) => {
+                return Some(unsupported(
+                    "index of a slice has no static length; the out-of-bounds panic was not split into a cell",
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    None
+}
+
+/// The expression itself, plus one operand, receiver, or call argument.
+fn index_sites(expr: &RustExpr) -> Vec<&RustExpr> {
+    let mut sites = vec![expr];
+    match strip_expr(expr) {
+        RustExpr::Binary(binary) => {
+            sites.push(binary.left.as_ref());
+            sites.push(binary.right.as_ref());
+        }
+        RustExpr::Unary(unary) => sites.push(unary.expr.as_ref()),
+        RustExpr::Field(field) => sites.push(field.base.as_ref()),
+        RustExpr::MethodCall(call) => sites.push(call.receiver.as_ref()),
+        RustExpr::Call(call) => sites.extend(call.args.iter()),
+        RustExpr::Paren(paren) => sites.push(paren.expr.as_ref()),
+        RustExpr::Group(group) => sites.push(group.expr.as_ref()),
+        _ => {}
+    }
+    sites
+}
+
+fn slice_parameter(signature: &Signature, name: &str) -> bool {
+    signature
+        .params()
+        .iter()
+        .position(|parameter| same_name(parameter, name))
+        .and_then(|index| signature.param_types().get(index))
+        .is_some_and(|ty| matches!(ty, Ty::Slice { .. }))
+}
+
+/// In-range indexes select the element. Every other index panics.
+fn index_choice(slots: &[usize], index_param: usize, signed: bool) -> ValueExpr {
+    let mut expr = ValueExpr::Panic;
+    for (offset, slot) in slots.iter().enumerate().rev() {
+        let Ok(position) = i128::try_from(offset) else {
+            continue;
+        };
+        expr = ValueExpr::If(
+            Box::new(Expr::Is(index_param, Value::Int(position))),
+            Box::new(ValueExpr::Param(*slot)),
+            Box::new(expr),
+        );
+    }
+    if signed {
+        expr = ValueExpr::If(
+            Box::new(Expr::Cmp(index_param, CmpOp::Lt, 0)),
+            Box::new(ValueExpr::Panic),
+            Box::new(expr),
+        );
+    }
+    expr
+}
+
+/// A panic condition written with a vocabulary atom, including one step inside `expr`.
+fn vocabulary_panic_condition(expr: &RustExpr, signature: &Signature) -> Option<Expr> {
+    if let Some(condition) = direct_panic_condition(expr, signature) {
+        return Some(condition);
+    }
+    match strip_expr(expr) {
+        RustExpr::Field(field) => direct_panic_condition(&field.base, signature),
+        RustExpr::MethodCall(call) => direct_panic_condition(&call.receiver, signature),
+        RustExpr::Unary(unary) => direct_panic_condition(&unary.expr, signature),
+        RustExpr::Binary(binary) => direct_panic_condition(&binary.left, signature)
+            .or_else(|| direct_panic_condition(&binary.right, signature)),
+        RustExpr::Call(call) => call
+            .args
+            .iter()
+            .find_map(|argument| direct_panic_condition(argument, signature)),
+        _ => None,
+    }
+}
+
+fn direct_panic_condition(expr: &RustExpr, signature: &Signature) -> Option<Expr> {
+    if unconditional_panic(expr) {
+        return Some(Expr::Lit(true));
+    }
+    if let Some(condition) = unwrap_condition(expr, signature) {
+        return Some(condition);
+    }
+    if let Some(condition) = index_panic_condition(expr, signature) {
+        return Some(condition);
+    }
+    div_panic_condition(expr, signature)
+}
+
+fn unwrap_condition(expr: &RustExpr, signature: &Signature) -> Option<Expr> {
+    let (param, side, _) = unwrap_parts(expr, signature).ok().flatten()?;
+    let kind = match side {
+        PayloadSide::Some => TagKind::None,
+        PayloadSide::Ok => TagKind::Err,
+        PayloadSide::Err | PayloadSide::Enum { .. } => return None,
+    };
+    Some(Expr::Tag { param, kind })
+}
+
+fn index_panic_condition(expr: &RustExpr, signature: &Signature) -> Option<Expr> {
+    let RustExpr::Index(index) = strip_expr(expr) else {
+        return None;
+    };
+    let base = array_base_name(&index.expr)?;
+    let slots = array_slots(signature, &base)?;
+    let name = axis_name(&index.index)?;
+    let param = signature
+        .params()
+        .iter()
+        .position(|parameter| same_name(parameter, &name))?;
+    let len = i128::try_from(slots.len()).ok()?;
+    Some(Expr::Cmp(param, CmpOp::Ge, len))
+}
+
+fn div_panic_condition(expr: &RustExpr, signature: &Signature) -> Option<Expr> {
+    let RustExpr::Binary(binary) = strip_expr(expr) else {
+        return None;
+    };
+    if !matches!(binary.op, BinOp::Div(_) | BinOp::Rem(_)) {
+        return None;
+    }
+    if literal_zero(&binary.right) {
+        return Some(Expr::Lit(true));
+    }
+    let name = axis_name(&binary.right)?;
+    let param = signature
+        .params()
+        .iter()
+        .position(|parameter| same_name(parameter, &name))?;
+    let ty = signature.param_types().get(param)?;
+    span_contains_zero(ty).then_some(Expr::Is(param, Value::Int(0)))
+}
+
+fn literal_zero(expr: &RustExpr) -> bool {
+    let RustExpr::Lit(lit) = strip_expr(expr) else {
+        return false;
+    };
+    let Lit::Int(value) = &lit.lit else {
+        return false;
+    };
+    value.base10_parse::<i128>().ok() == Some(0)
+}
+
+fn span_contains_zero(ty: &Ty) -> bool {
+    let Some(span) = ty.anchor_span() else {
+        return false;
+    };
+    span.min <= 0 && span.max.is_none_or(|max| max >= 0)
+}
+
+/// What a divisor contributes to the panic split.
+enum DivGuard {
+    /// The divisor is the literal `0`. The expression always panics.
+    Always,
+    /// The divisor is this parameter, and `0` is in its span.
+    Param(usize),
+}
+
+/// Wraps division and remainder so a zero divisor is its own panics cell.
+fn arith_to_value(arith: Arith, signature: &Signature) -> Result<ValueExpr, FrontendError> {
+    let mut guards = Vec::new();
+    collect_div_guards(&arith, signature, &mut guards)?;
+    if guards.iter().any(|guard| matches!(guard, DivGuard::Always)) {
+        return Ok(ValueExpr::Panic);
+    }
+    let mut seen = HashSet::new();
+    let mut expr = ValueExpr::Arith(arith);
+    for guard in guards {
+        let DivGuard::Param(index) = guard else {
+            continue;
+        };
+        if !seen.insert(index) {
+            continue;
+        }
+        expr = ValueExpr::If(
+            Box::new(Expr::Is(index, Value::Int(0))),
+            Box::new(ValueExpr::Panic),
+            Box::new(expr),
+        );
+    }
+    Ok(expr)
+}
+
+fn collect_div_guards(
+    arith: &Arith,
+    signature: &Signature,
+    guards: &mut Vec<DivGuard>,
+) -> Result<(), FrontendError> {
+    match arith {
+        Arith::Lit(_) | Arith::Param(_) => Ok(()),
+        Arith::Neg(inner) | Arith::Wide(inner) => collect_div_guards(inner, signature, guards),
+        Arith::Bin(op, left, right) => {
+            collect_div_guards(left, signature, guards)?;
+            collect_div_guards(right, signature, guards)?;
+            if matches!(op, ArithOp::Div | ArithOp::Rem) {
+                if let Some(guard) = divisor_guard(right, signature)? {
+                    guards.push(guard);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn divisor_guard(
+    divisor: &Arith,
+    signature: &Signature,
+) -> Result<Option<DivGuard>, FrontendError> {
+    match divisor {
+        Arith::Lit(0) => Ok(Some(DivGuard::Always)),
+        Arith::Lit(_) => Ok(None),
+        Arith::Param(index) => {
+            let contains = signature
+                .param_types()
+                .get(*index)
+                .is_some_and(span_contains_zero);
+            Ok(contains.then_some(DivGuard::Param(*index)))
+        }
+        Arith::Neg(_) | Arith::Wide(_) | Arith::Bin(..) => Err(unsupported(
+            "division or remainder by an expression other than a parameter or a literal; the zero test is outside the vocabulary, so the panicking inputs were not split into a cell",
+        )),
     }
 }
 
@@ -8158,8 +8720,8 @@ fn lower_match_value(
         signature,
         allow_ordering: true,
     };
-    let (checked, fallback) = lower_match_arms(expr, &ctx, |body, ctx, _binds| {
-        parse_value_expr(body, ctx.signature)
+    let (checked, fallback) = lower_match_arms(expr, &ctx, |body, ctx, binds| {
+        parse_bound_value(body, ctx.signature, binds)
     })?;
     Ok(fold_value(checked, fallback))
 }
@@ -9805,6 +10367,15 @@ fn parse_matches_macro(
     let Some(segment) = mac.mac.path.segments.last() else {
         return Err(condition_error());
     };
+    if segment.ident == "panic"
+        || segment.ident == "todo"
+        || segment.ident == "unimplemented"
+        || segment.ident == "unreachable"
+    {
+        return Err(unsupported(
+            "a Boolean body has no panics result, so this panic was not split into a cell",
+        ));
+    }
     if segment.ident != "matches" {
         return Err(condition_error());
     }
@@ -11180,8 +11751,22 @@ fn int_params_of(function: &ItemFn) -> Vec<IntParam> {
     params
 }
 
+/// One leading `assert!` or `debug_assert!`.
+struct LeadingGuard {
+    condition: RustExpr,
+    /// `debug_assert!` does not panic in release, so it stays a precondition.
+    debug: bool,
+}
+
+/// A guard atom, remembering which macro it came from.
+#[derive(Clone)]
+struct TaggedAtom {
+    expr: RustExpr,
+    debug: bool,
+}
+
 /// Splits a body into its leading precondition guards and the remaining statements.
-fn split_guards(function: &ItemFn) -> Result<(Vec<RustExpr>, &[Stmt]), FrontendError> {
+fn split_guards(function: &ItemFn) -> Result<(Vec<LeadingGuard>, &[Stmt]), FrontendError> {
     let mut guards = Vec::new();
     let mut rest = function.block.stmts.as_slice();
     while let Some((stmt, tail)) = rest.split_first() {
@@ -11190,7 +11775,8 @@ fn split_guards(function: &ItemFn) -> Result<(Vec<RustExpr>, &[Stmt]), FrontendE
             break;
         }
         let mac = &statement.mac;
-        if !(mac.path.is_ident("assert") || mac.path.is_ident("debug_assert")) {
+        let debug = mac.path.is_ident("debug_assert");
+        if !(mac.path.is_ident("assert") || debug) {
             break;
         }
         let args = Punctuated::<RustExpr, Token![,]>::parse_terminated
@@ -11203,7 +11789,7 @@ fn split_guards(function: &ItemFn) -> Result<(Vec<RustExpr>, &[Stmt]), FrontendE
                 "empty precondition assert in the function body",
             ));
         };
-        guards.push(condition);
+        guards.push(LeadingGuard { condition, debug });
         rest = tail;
     }
     Ok((guards, rest))
@@ -11220,28 +11806,32 @@ struct Bounds {
 /// What guard analysis extracted: completed integer domains, and the remaining condition atoms to lower as the Boolean precondition.
 struct GuardOutcome {
     domains: Vec<(String, i128, i128)>,
-    bool_atoms: Vec<RustExpr>,
+    bool_atoms: Vec<TaggedAtom>,
 }
 
 /// Reads precondition guards into integer domains plus Boolean atoms.
 fn analyze_guards(
-    guards: &[RustExpr],
+    guards: &[LeadingGuard],
     int_params: &[IntParam],
 ) -> Result<GuardOutcome, FrontendError> {
     let mut bounds: Vec<Bounds> = int_params.iter().map(|_| Bounds::default()).collect();
-    let mut bound_atoms: Vec<Vec<RustExpr>> = int_params.iter().map(|_| Vec::new()).collect();
+    let mut bound_atoms: Vec<Vec<TaggedAtom>> = int_params.iter().map(|_| Vec::new()).collect();
     let mut bool_atoms = Vec::new();
     for guard in guards {
         let mut atoms = Vec::new();
-        split_conjunction(guard, &mut atoms);
+        split_conjunction(&guard.condition, &mut atoms);
         for atom in atoms {
-            match int_atom(&atom, int_params, &mut bounds)? {
+            let tagged = TaggedAtom {
+                expr: atom,
+                debug: guard.debug,
+            };
+            match int_atom(&tagged.expr, int_params, &mut bounds)? {
                 Some(index) => {
                     if let Some(collected) = bound_atoms.get_mut(index) {
-                        collected.push(atom);
+                        collected.push(tagged);
                     }
                 }
-                None => bool_atoms.push(atom),
+                None => bool_atoms.push(tagged),
             }
         }
     }
@@ -11868,7 +12458,8 @@ fn string_payload_literal(expr: &RustExpr) -> Option<String> {
         | Value::Float(_)
         | Value::Fin(_)
         | Value::NestInt(_)
-        | Value::Record { .. } => None,
+        | Value::Record { .. }
+        | Value::Panic => None,
     }
 }
 
@@ -12405,6 +12996,12 @@ impl<'a> TestReader<'a> {
     fn read_test_fn(&mut self, function: &ItemFn, scope: &Scope) {
         let name = function.sig.ident.to_string();
         if has_attr(function, "should_panic") {
+            // A Boolean target has no panic result, so the test stays a
+            // skipped sample. A valued target's direct call is a witness
+            // of the panics result.
+            if !self.target.return_ty().is_bool() && self.read_panic_witness(function, scope) {
+                return;
+            }
             if self.mentions_target(&function.block, scope) {
                 self.skip(SkippedReason::ShouldPanic, Some(name));
             }
@@ -12444,6 +13041,35 @@ impl<'a> TestReader<'a> {
             // and literal `for` tables record their own cases.
             self.skip(SkippedReason::NonLiteralArguments, Some(name));
         }
+    }
+
+    /// Records each literal direct call in a `#[should_panic]` test as a panic witness.
+    ///
+    /// Returns false when no such call was read, or when a call's arguments
+    /// are not literals. Partial cases are not kept.
+    fn read_panic_witness(&mut self, function: &ItemFn, scope: &Scope) -> bool {
+        let mut recorded = Vec::new();
+        for statement in &function.block.stmts {
+            let Stmt::Expr(expr, _) = statement else {
+                continue;
+            };
+            let Some(call) = as_target_call(expr, scope, self.target) else {
+                continue;
+            };
+            let Ok(inputs) = self.read_inputs(call) else {
+                return false;
+            };
+            recorded.push(TestCase {
+                inputs,
+                expected: Value::Panic,
+                negative: false,
+            });
+        }
+        if recorded.is_empty() {
+            return false;
+        }
+        self.cases.extend(recorded);
+        true
     }
 
     fn read_statement(&mut self, statement: &Stmt, scope: &Scope, test: &str, env: &mut Env) {

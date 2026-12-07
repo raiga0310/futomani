@@ -611,7 +611,8 @@ fn decomposition_line(analysis: &Analysis) -> String {
     match (decomposition.complete, decomposition.cell_count) {
         (true, Some(count)) => format!("{count} cells (extraction complete)"),
         (true, None) => "extraction complete".to_owned(),
-        (false, _) => "extraction incomplete".to_owned(),
+        (false, Some(count)) => format!("{count} cells (extraction incomplete)"),
+        (false, None) => "extraction incomplete".to_owned(),
     }
 }
 

@@ -4,6 +4,60 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.58.0 — 2026-12-07
+
+- A panic whose condition is a vocabulary atom is a cell result,
+  `panics`. The sources are integer division and remainder whose
+  divisor can be 0, `unwrap` and `expect` of a vocabulary `Option` or
+  `Result`, an index into an array whose length is static, the macros
+  `panic!`, `todo!`, `unimplemented!`, and `unreachable!`, and a
+  partial `assert!` on a valued return. The panicking cell's label is
+  `panics`. Overflow is not a panic source, and neither is
+  `i32::MIN / -1`. A literal divisor does not add a cell.
+- `#[should_panic]` on a valued target is a witness when the test is a
+  direct call with literal arguments. A Boolean target still skips
+  that test. A witness counts only when it claims the cell's kind of
+  result. A value test in a panic cell, or a panic witness in a value
+  cell, is A1 Violated:
+  `Some tests disagree with the cell's panic result: …`. An
+  unwitnessed panic cell's suggestion is `#[should_panic] {call};`.
+- A closed `(lo..=hi).contains` assert stays a stated domain.
+  `debug_assert!`, and every assert on a Boolean return, stay
+  preconditions. A Boolean body's `panic!` is an extraction limit that
+  names the panic: a Boolean body has no panics result. A slice index
+  and a divisor that is not a parameter or a literal stay extraction
+  limits, and the message names the unsplit panic. When the panic
+  split can be read and the other branch cannot, the panic cell stays
+  and the report says `N cells (extraction incomplete)`.
+- `unwrap-panic` / `expect_some` is 2 cells, `x = None` → `panics` and
+  `x = Some(_)` → `x.unwrap()`, both witnessed. Every check is
+  Satisfied. `index-oob` / `second` is 3 cells, `i == 0` → `a[0]`,
+  `i == 1` → `a[1]`, `i >= 2` → `panics`, all witnessed. Every check
+  is Satisfied. The cuts sit on adjacent tests. `no-panic` / `f` is
+  2 cells, `None` → `0` and `Some` → `v`. There is no panic cell.
+  Every check is Satisfied.
+- `div-zero` / `idiv` is 3 cells: `b < 0` and `b >= 1` are `(a / b)`,
+  and `b == 0` is `panics`. The panic cell is witnessed. `b < 0` is
+  not, so Partition is Violated (`Unwitnessed cell: a (any), b < 0`,
+  suggested `idiv(0, -1)`). That negative region is the same split as
+  `b == 0` on a Boolean return tested only at 0 and 2. The Boolean
+  case also reports one undetermined point at the cut `b == 1`. `idiv`
+  does not: the value cell holds two different quotients, and the
+  existing cleanliness rule does not judge a cut of that cell. A1, A2,
+  and C are Satisfied. Every check Satisfied is not claimed.
+- `assert-branch` / `guarded` (`assert!(x > 0); x`) is 2 cells. The
+  panic cell is `x < 1` (the integers `x <= 0`) and the value cell is
+  `x`. Both are witnessed. Partition is Violated:
+  `Boundary at 1 on x: 2 undetermined points {1, 2}.` Suggested
+  `guarded(1), guarded(2)`, which are value points, not
+  `#[should_panic]`. The same sentence is what `x > 0` on a Boolean
+  return produces for tests at -2, 0, and 3. A1, A2, and C are
+  Satisfied. Every check Satisfied is not claimed.
+- State diagnosis does not split `map.get(key).unwrap()`. Its result
+  model is separate, and no Phase 55 fixture covers it. State pins
+  were not moved. `Option<String>` and `Option<char>` are still
+  rejected by the type gate before a panic split.
+
 ## 0.57.0 — 2026-12-07
 
 - A state type may have several `HashMap` or `BTreeMap` fields. Each

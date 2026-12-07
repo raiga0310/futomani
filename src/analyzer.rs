@@ -928,7 +928,7 @@ fn finish(
     checks: RecordedChecks,
 ) -> Analysis {
     let RecordedChecks {
-        consistency,
+        mut consistency,
         realisability,
         sufficiency,
         conformance: implementation_conformance,
@@ -941,6 +941,15 @@ fn finish(
         ANCHORED_SCOPE
     };
     let diagnosis = anchored::diagnose(signature, body, tests, gate);
+    if let Some(reason) = diagnosis.kind_mismatch.clone()
+        && consistency.status != Inconsistent
+    {
+        consistency.reason = Some(match consistency.reason.take() {
+            Some(existing) => format!("{existing} {reason}"),
+            None => reason,
+        });
+        consistency.status = Violated;
+    }
     let anchored_feasibility = Check::from_anchored(diagnosis.feasibility);
     let type_determination = diagnosis.type_determination.map(Check::from_anchored);
     let coordinate_determination = diagnosis.coordinate_determination.map(Check::from_anchored);

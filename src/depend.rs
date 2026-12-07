@@ -169,7 +169,12 @@ fn walk_value(expr: &ValueExpr, env: &BTreeMap<usize, i128>, reads: &mut Vec<Ind
                 walk_value(payload, env, reads);
             }
         }
-        ValueExpr::Const(_) | ValueExpr::Param(_) | ValueExpr::Arith(_) => {}
+        ValueExpr::Const(_)
+        | ValueExpr::Param(_)
+        | ValueExpr::Arith(_)
+        | ValueExpr::Panic
+        | ValueExpr::Payload { .. }
+        | ValueExpr::Unread(_) => {}
     }
 }
 

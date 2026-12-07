@@ -4,6 +4,48 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.49.0 — 2026-12-07
+
+- An `&self` method of a state type with no map falls back to the
+  `&self` route when the state read finds zero traces and that route
+  can lower the method, read the tests, and close the domains. A map
+  field, an `&mut self` method, a by-value receiver, and a state read
+  that found at least one trace stay on the state route. If the
+  `&self` route cannot diagnose, the state report is kept.
+- `Err::line_of` is that fallback. The tests build the receiver as a
+  struct literal, so no trace is read. The report is
+  `fn line_of(self: Err) -> i32`, one cell, extraction complete.
+  Every check is Satisfied. `--type Err` and project mode say the
+  same thing. `Named::set_name` stays
+  `Target: Named::set_name (method)` with 2 state cells and 3 samples
+  from 1 trace. Every check is Satisfied. `Named::renames` also stays
+  on the state route (1 cell, 3 samples from 1 trace). That trace
+  asserts both 0 and 1, so A1 is Violated. `Counter::bump` (`&mut self`,
+  a struct-literal receiver, zero traces) stays
+  `Target: Counter::bump (method)` and A2 says no traces were read.
+- A lifetime parameter is accepted when every use annotates a borrow
+  of an in-vocabulary type, and the borrow is read as that value.
+  An argument `&'a T` or `&'a mut T` becomes `&T`. A returned `&'a str`
+  stays `&str`. A returned `&'a T` other than `str` becomes `T`.
+  `&'static str` is already that string axis. A slice `&'a [T]`, a
+  lifetime bound, a where-clause lifetime, and a const generic stay
+  unsupported. A declared type that itself has a lifetime parameter
+  keeps that type's reason.
+- `shout` is `fn shout(s: &str) -> &str`, two cells, every check
+  Satisfied. `is_num` is `fn is_num(t: &Tok) -> bool`, two cells,
+  every check Satisfied. `len_of` is unavailable:
+  `lifetime parameters are unsupported; `Wrap` has a lifetime parameter`.
+- A returned struct field may be `String`, `&str`, `Vec` of an integer
+  or `bool`, or a declared enum, the same vocabulary the argument side
+  already used for those shapes. `Vec<String>` is still rejected.
+- `make_err` is `fn make_err(code: i32) -> Err`, three cells. A1, A2,
+  and C are Satisfied. Partition determination is Violated:
+  `Boundary at 0 on code: 1 undetermined point {-1}` and
+  `Boundary at 1 on code: 2 undetermined points {1, 2}`. The same
+  three tests against an `i32` field leave the same two gaps. The
+  `String` field is read; the unpinned cut is the existing integer
+  boundary check.
+
 ## 0.48.0 — 2026-12-07
 
 - A state type has at most one `HashMap` or `BTreeMap` field and at

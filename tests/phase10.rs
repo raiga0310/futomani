@@ -461,13 +461,9 @@ fn annotation_bound_and_wide_literal_choose_the_integer() {
 }
 
 #[test]
-fn lifetime_const_and_lifetime_where_stay_unsupported() {
-    let lifetime = unsupported("fn f<'a>(s: &'a str) -> bool { true }", "fn t() {}", "f");
-    assert!(
-        lifetime.contains("lifetime parameters are unsupported"),
-        "{lifetime}"
-    );
-
+fn const_generics_and_lifetime_where_stay_unsupported() {
+    // A lifetime that only borrows an in-vocabulary type is Phase 46.
+    // Const generics and a lifetime in a where clause stay out.
     let const_generic = unsupported(
         "fn f<const N: usize>(x: bool) -> bool { x }",
         "fn t() {}",

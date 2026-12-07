@@ -396,15 +396,19 @@ fn an_unsupported_field_rejects_the_whole_record() {
         "{nested}"
     );
     let text = match parse_implementation(
-        "struct Pair { lo: i32, hi: String }\nfn bounds(x: i32) -> Pair { Pair { lo: x, hi: String::new() } }\n",
+        "struct Pair { lo: i32, hi: &i32 }\nfn bounds(x: i32) -> Pair { Pair { lo: x, hi: &x } }\n",
         "bounds",
     ) {
         Err(FrontendError::Unsupported(reason)) => reason,
-        Ok(_) => panic!("String is not a value-return field"),
+        Ok(_) => panic!("a reference field is not a value-return field"),
         Err(error) => panic!("{error}"),
     };
     assert!(
         text.contains("field `hi`") && text.contains("Pair"),
+        "{text}"
+    );
+    assert!(
+        text.contains("reference return types are unsupported"),
         "{text}"
     );
 }

@@ -249,10 +249,14 @@ fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
             true,
         );
     }
-    if futomani::state::parse_state_implementation(&implementation_source, None, &args.function)
-        .is_ok()
-    {
-        return run_state(args, None, &implementation_source, &tests_source);
+    if let Some(result) = route_state_file(
+        args,
+        implementation_path,
+        tests_path,
+        &implementation_source,
+        &tests_source,
+    ) {
+        return result;
     }
     match associated_types(&implementation_source, &args.function).as_slice() {
         [] => {}
@@ -579,6 +583,91 @@ fn report_state(
     Ok(())
 }
 
+/// Trace count over the same sources [`report_state`] reads.
+///
+/// The primary source's parse error is returned. An extra source that
+/// does not parse is skipped, matching the report.
+fn counted_state_traces(
+    imp: &futomani::state::StateImpl,
+    target: usize,
+    primary: &str,
+    extras: &[&str],
+) -> Result<usize, FrontendError> {
+    let mut set = futomani::state::parse_state_traces(primary, imp, target)?;
+    for source in extras {
+        if let Ok(more) = futomani::state::parse_state_traces(source, imp, target) {
+            set.extend(more);
+        }
+    }
+    Ok(set.traces)
+}
+
+/// Whether an empty state diagnosis should be replaced by the `&self` route.
+///
+/// The target must be an `&self` method of a state type with no map, the
+/// state read must have found zero traces, and the `&self` route must be
+/// able to lower the method, read the tests, and close the domains. A
+/// primary source that does not parse keeps the state route's error.
+fn method_fallback_ready(
+    args: &AnalyzeArgs,
+    imp: &futomani::state::StateImpl,
+    target: usize,
+    primary: &str,
+    extras: &[&str],
+    method_source: &str,
+    set: &SourceSet,
+) -> bool {
+    if !imp.field.is_empty() {
+        return false;
+    }
+    let Some(method) = imp.methods.get(target) else {
+        return false;
+    };
+    if !method.has_receiver {
+        return false;
+    }
+    let shared = method_types(method_source, &args.function)
+        .iter()
+        .any(|name| name == &imp.type_name);
+    if !shared {
+        return false;
+    }
+    let Ok(traces) = counted_state_traces(imp, target, primary, extras) else {
+        return false;
+    };
+    if traces != 0 {
+        return false;
+    }
+    method_route_ready(set, &args.function)
+}
+
+/// The `&self` route can lower this source set through domain closure.
+///
+/// Checked before any report is printed. [`diagnose_files`] still returns
+/// `Ok` for an unsupported report, so success here is the parse, the test
+/// read, and domain closure, not that function's result.
+fn method_route_ready(set: &SourceSet, function: &str) -> bool {
+    let DiagnosisEntry::Method { type_name } = &set.entry else {
+        return false;
+    };
+    let tests_joined = set.test_texts.join("\n");
+    let Ok(mut instantiated) = parse_instantiated_method(
+        &set.implementation,
+        &tests_joined,
+        function,
+        Some(type_name),
+    ) else {
+        return false;
+    };
+    let Ok(parsed) = collect_tests(set, &instantiated.implementation.signature) else {
+        return false;
+    };
+    instantiated
+        .implementation
+        .finalize_domains(&parsed.cases)
+        .is_ok()
+}
+
 /// Prints the method-diagnosis unavailable report.
 fn report_state_unavailable(
     args: &AnalyzeArgs,
@@ -616,13 +705,22 @@ fn route_typed_file(
     implementation_source: &str,
     tests_source: &str,
 ) -> Result<(), Box<dyn Error>> {
-    if futomani::state::parse_state_implementation(
+    if let Ok((imp, target)) = futomani::state::parse_state_implementation(
         implementation_source,
         Some(type_name),
         &args.function,
-    )
-    .is_ok()
-    {
+    ) {
+        if let Some(set) = file_method_fallback(
+            args,
+            &imp,
+            target,
+            implementation_path,
+            tests_path,
+            implementation_source,
+            tests_source,
+        ) {
+            return diagnose_files(args, &set, true);
+        }
         return run_state(args, Some(type_name), implementation_source, tests_source);
     }
     if associated_types(implementation_source, &args.function)
@@ -707,6 +805,113 @@ fn file_set(
     }
 }
 
+/// File mode without `--type`: one readable state method, or the `&self`
+/// route when that method's state read found no traces.
+fn route_state_file(
+    args: &AnalyzeArgs,
+    implementation_path: &std::path::Path,
+    tests_path: &std::path::Path,
+    implementation_source: &str,
+    tests_source: &str,
+) -> Option<Result<(), Box<dyn Error>>> {
+    let Ok((imp, target)) =
+        futomani::state::parse_state_implementation(implementation_source, None, &args.function)
+    else {
+        return None;
+    };
+    if let Some(set) = file_method_fallback(
+        args,
+        &imp,
+        target,
+        implementation_path,
+        tests_path,
+        implementation_source,
+        tests_source,
+    ) {
+        return Some(diagnose_files(args, &set, true));
+    }
+    Some(run_state(args, None, implementation_source, tests_source))
+}
+
+/// File mode: the `&self` set when an empty state read should use that route.
+fn file_method_fallback(
+    args: &AnalyzeArgs,
+    imp: &futomani::state::StateImpl,
+    target: usize,
+    implementation_path: &std::path::Path,
+    tests_path: &std::path::Path,
+    implementation_source: &str,
+    tests_source: &str,
+) -> Option<SourceSet> {
+    let set = file_set(
+        implementation_path,
+        tests_path,
+        implementation_source,
+        tests_source,
+        DiagnosisEntry::Method {
+            type_name: imp.type_name.clone(),
+        },
+    );
+    let ready = method_fallback_ready(
+        args,
+        imp,
+        target,
+        tests_source,
+        &[implementation_source],
+        implementation_source,
+        &set,
+    );
+    ready.then_some(set)
+}
+
+/// Project mode: the same source set [`diagnose_method_sites`] diagnoses.
+fn method_project_set(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    file: &futomani::project::ProjectFile,
+    type_name: &str,
+) -> SourceSet {
+    let test_texts: Vec<String> = project
+        .files
+        .iter()
+        .filter(|candidate| candidate.source.contains(&args.function))
+        .map(|candidate| candidate.source.clone())
+        .collect();
+    SourceSet {
+        entry: DiagnosisEntry::Method {
+            type_name: type_name.to_owned(),
+        },
+        embedded_module_only: true,
+        combined_module_tests: true,
+        implementation_path: None,
+        implementation_label: file.path.display().to_string(),
+        tests_label: "the project".to_string(),
+        implementation: futomani::project::function_view(&file.source),
+        test_texts,
+        embedded_sources: Vec::new(),
+    }
+}
+
+/// Project mode: the `&self` set when one site's empty state read should use that route.
+///
+/// Several sites for the same type keep the state result.
+fn project_method_fallback(
+    args: &AnalyzeArgs,
+    project: &futomani::project::Project,
+    imp: &futomani::state::StateImpl,
+    target: usize,
+    file: &futomani::project::ProjectFile,
+) -> Option<SourceSet> {
+    let sites = project_methods(args, project, Some(&imp.type_name));
+    if sites.len() != 1 {
+        return None;
+    }
+    let sources = trace_sources(project, &imp.type_name);
+    let set = method_project_set(args, project, file, &imp.type_name);
+    let ready = method_fallback_ready(args, imp, target, "", &sources, &file.source, &set);
+    ready.then_some(set)
+}
+
 /// Routes method diagnosis across a whole project: with `--type`,
 /// the files defining that type with a readable target method; without,
 /// state discovery in every file, unless a free function claims the
@@ -730,14 +935,18 @@ fn route_state_project(
     if free_function_claims {
         return None;
     }
-    let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
+    let mut candidates: Vec<(
+        futomani::state::StateImpl,
+        usize,
+        &futomani::project::ProjectFile,
+    )> = Vec::new();
     for file in &mentioning {
         if let Ok((imp, target)) =
             futomani::state::parse_state_implementation(&file.source, None, &args.function)
         {
             if candidates
                 .iter()
-                .any(|(existing, _)| existing.type_name == imp.type_name)
+                .any(|(existing, _, _)| existing.type_name == imp.type_name)
             {
                 return Some(Err(format!(
                     "state type `{}` is defined in several files; use file mode to pick one",
@@ -745,11 +954,14 @@ fn route_state_project(
                 )
                 .into()));
             }
-            candidates.push((imp, target));
+            candidates.push((imp, target, *file));
         }
     }
     match candidates.as_slice() {
-        [(imp, target)] => {
+        [(imp, target, file)] => {
+            if let Some(set) = project_method_fallback(args, project, imp, *target, file) {
+                return Some(diagnose_files(args, &set, false));
+            }
             note_state_flags(args);
             Some(report_state(
                 args,
@@ -765,7 +977,7 @@ fn route_state_project(
             args.function,
             several
                 .iter()
-                .map(|(imp, _)| imp.type_name.as_str())
+                .map(|(imp, _, _)| imp.type_name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -781,7 +993,11 @@ fn route_typed_project(
     type_name: &str,
     mentioning: &[&futomani::project::ProjectFile],
 ) -> Result<(), Box<dyn Error>> {
-    let mut candidates: Vec<(futomani::state::StateImpl, usize)> = Vec::new();
+    let mut candidates: Vec<(
+        futomani::state::StateImpl,
+        usize,
+        &futomani::project::ProjectFile,
+    )> = Vec::new();
     let mut struct_error: Option<String> = None;
     for file in mentioning {
         match futomani::state::parse_state_implementation(
@@ -789,7 +1005,7 @@ fn route_typed_project(
             Some(type_name),
             &args.function,
         ) {
-            Ok(parsed) => candidates.push(parsed),
+            Ok((imp, target)) => candidates.push((imp, target, file)),
             Err(error) => {
                 if file.source.contains(&format!("struct {type_name}")) {
                     struct_error = Some(error.to_string());
@@ -798,7 +1014,10 @@ fn route_typed_project(
         }
     }
     match candidates.as_slice() {
-        [(imp, target)] => {
+        [(imp, target, file)] => {
+            if let Some(set) = project_method_fallback(args, project, imp, *target, file) {
+                return diagnose_files(args, &set, false);
+            }
             note_state_flags(args);
             report_state(
                 args,

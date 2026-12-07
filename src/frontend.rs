@@ -529,25 +529,7 @@ pub fn parse_instantiated(
     // The old eager tables aborted this retry and kept the first error.
     // A declaration the function itself references is that failure:
     // `original` is already its reason.
-    if decls.demand_function(function).is_err() {
-        return Err(original);
-    }
-    decls.demand_tests(tests, implementation)?;
-    match classify_generics(&function.sig) {
-        GenericsClass::Plain => Err(original),
-        GenericsClass::Rejected(error) => Err(error),
-        GenericsClass::WhereOnly => {
-            let mut function = function.clone();
-            function.sig.generics = syn::Generics::default();
-            Ok(Instantiated {
-                implementation: lower_function_with(&function, &mut decls)?,
-                instantiation: None,
-            })
-        }
-        GenericsClass::Params(names) => {
-            instantiate(function, tests, implementation, &names, &mut decls)
-        }
-    }
+    lower_with_generics(function, &mut decls, tests, implementation, original)
 }
 
 /// Lower `target` as an associated function of an inherent impl, instantiating type parameters from `tests` when it declares any.
@@ -580,25 +562,7 @@ pub fn parse_instantiated_assoc(
     };
     // Same retry rule as [`parse_instantiated`]: a declaration the
     // function itself references keeps the first error.
-    if decls.demand_function(&function).is_err() {
-        return Err(lowered);
-    }
-    decls.demand_tests(tests, implementation)?;
-    match classify_generics(&function.sig) {
-        GenericsClass::Plain => Err(lowered),
-        GenericsClass::Rejected(error) => Err(error),
-        GenericsClass::WhereOnly => {
-            let mut function = function;
-            function.sig.generics = syn::Generics::default();
-            Ok(Instantiated {
-                implementation: lower_function_with(&function, &mut decls)?,
-                instantiation: None,
-            })
-        }
-        GenericsClass::Params(names) => {
-            instantiate(&function, tests, implementation, &names, &mut decls)
-        }
-    }
+    lower_with_generics(&function, &mut decls, tests, implementation, lowered)
 }
 
 /// Self-type names, in source order, of inherent impls that define `target` as an associated function with no receiver.
@@ -652,25 +616,7 @@ pub fn parse_instantiated_method(
         }
         Err(error) => error,
     };
-    if decls.demand_function(&function).is_err() {
-        return Err(lowered);
-    }
-    decls.demand_tests(tests, implementation)?;
-    match classify_generics(&function.sig) {
-        GenericsClass::Plain => Err(lowered),
-        GenericsClass::Rejected(error) => Err(error),
-        GenericsClass::WhereOnly => {
-            let mut function = function;
-            function.sig.generics = syn::Generics::default();
-            Ok(Instantiated {
-                implementation: lower_function_with(&function, &mut decls)?,
-                instantiation: None,
-            })
-        }
-        GenericsClass::Params(names) => {
-            instantiate(&function, tests, implementation, &names, &mut decls)
-        }
-    }
+    lower_with_generics(&function, &mut decls, tests, implementation, lowered)
 }
 
 /// Self-type names, in source order, of inherent `&self` methods named `target`.
@@ -869,6 +815,333 @@ fn lower_function_with(
         body,
         body_literals,
     })
+}
+
+/// Retries a function the first lowering rejected, once referenced declarations are known.
+///
+/// A declaration the function names keeps that declaration's error. Otherwise
+/// type parameters are instantiated, a where clause with no parameters is
+/// dropped, and lifetime parameters whose every use annotates a borrow of a
+/// vocabulary type are erased and read as the borrowed value.
+fn lower_with_generics(
+    function: &ItemFn,
+    decls: &mut DeclEnv<'_>,
+    tests: &str,
+    implementation: &str,
+    original: FrontendError,
+) -> Result<Instantiated, FrontendError> {
+    if decls.demand_function(function).is_err() {
+        return Err(original);
+    }
+    decls.demand_tests(tests, implementation)?;
+    let mut function = function.clone();
+    let erased = try_erase_borrow_lifetimes(&mut function, decls)?;
+    match classify_generics(&function.sig) {
+        GenericsClass::Plain => {
+            if !erased {
+                return Err(original);
+            }
+            Ok(Instantiated {
+                implementation: lower_function_with(&function, decls)?,
+                instantiation: None,
+            })
+        }
+        GenericsClass::Rejected(error) => Err(error),
+        GenericsClass::WhereOnly => {
+            function.sig.generics = syn::Generics::default();
+            Ok(Instantiated {
+                implementation: lower_function_with(&function, decls)?,
+                instantiation: None,
+            })
+        }
+        GenericsClass::Params(names) => {
+            instantiate(&function, tests, implementation, &names, decls)
+        }
+    }
+}
+
+/// Drops lifetime parameters that only annotate borrows of vocabulary types.
+///
+/// `Ok(false)` when the signature declares no lifetime parameter.
+/// `Ok(true)` when those parameters were removed and the borrows rewritten:
+/// an argument `&'a T` or `&'a mut T` becomes `&T` (and `&'a str` stays a
+/// string), and a returned `&'a T` other than `str` becomes `T`.
+///
+/// # Errors
+///
+/// A lifetime used as anything other than such a borrow, a lifetime bound on
+/// the parameter, or a where clause that mentions a lifetime, keeps the
+/// reason for that boundary.
+fn try_erase_borrow_lifetimes(
+    function: &mut ItemFn,
+    decls: &DeclEnv<'_>,
+) -> Result<bool, FrontendError> {
+    let names = lifetime_parameter_names(&function.sig)?;
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut uses = LifetimeUses {
+        names: &names,
+        decls,
+        path_name: None,
+        error: None,
+    };
+    for input in &function.sig.inputs {
+        uses.visit_fn_arg(input);
+    }
+    uses.visit_return_type(&function.sig.output);
+    uses.visit_block(&function.block);
+    if let Some(error) = uses.error {
+        return Err(error);
+    }
+    if function
+        .sig
+        .generics
+        .where_clause
+        .as_ref()
+        .is_some_and(where_mentions_lifetime)
+    {
+        return Err(unsupported(
+            "where clauses that mention lifetimes are unsupported",
+        ));
+    }
+    erase_lifetime_parameters(function, &names);
+    Ok(true)
+}
+
+/// Lifetime parameter names, in declaration order.
+///
+/// A bound on the parameter is not a borrow annotation.
+fn lifetime_parameter_names(signature: &syn::Signature) -> Result<Vec<String>, FrontendError> {
+    let mut names = Vec::new();
+    for param in &signature.generics.params {
+        let GenericParam::Lifetime(lifetime) = param else {
+            continue;
+        };
+        if !lifetime.bounds.is_empty() || !lifetime.attrs.is_empty() {
+            return Err(unsupported("lifetime parameters are unsupported"));
+        }
+        names.push(lifetime.lifetime.ident.to_string());
+    }
+    Ok(names)
+}
+
+/// Uses of the function's lifetime parameters outside a vocabulary borrow.
+struct LifetimeUses<'a, 'src> {
+    names: &'a [String],
+    decls: &'a DeclEnv<'src>,
+    /// Path segment currently being visited, for a lifetime argument.
+    path_name: Option<String>,
+    error: Option<FrontendError>,
+}
+
+impl LifetimeUses<'_, '_> {
+    fn owns(&self, lifetime: &syn::Lifetime) -> bool {
+        self.names
+            .iter()
+            .any(|name| name == &lifetime.ident.to_string())
+    }
+
+    fn argument_reason(&self) -> FrontendError {
+        if let Some(name) = &self.path_name
+            && self.decls.declaration_has_lifetime(name)
+        {
+            return unsupported(format!(
+                "a declared type with a lifetime parameter is outside this diagnosis; `{name}` has a lifetime parameter"
+            ));
+        }
+        unsupported("lifetime parameters are unsupported")
+    }
+}
+
+impl<'ast> Visit<'ast> for LifetimeUses<'_, '_> {
+    fn visit_type(&mut self, ty: &'ast Type) {
+        if self.error.is_some() {
+            return;
+        }
+        let ty = peel_type(ty);
+        if let Type::Reference(reference) = ty {
+            if let Some(lifetime) = &reference.lifetime
+                && self.owns(lifetime)
+                && !is_borrowed_value(&reference.elem, self.decls)
+            {
+                self.error = Some(unsupported("lifetime parameters are unsupported"));
+                return;
+            }
+            self.visit_type(&reference.elem);
+            return;
+        }
+        syn::visit::visit_type(self, ty);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if self.error.is_some() {
+            return;
+        }
+        let previous = self.path_name.clone();
+        self.path_name = path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string());
+        syn::visit::visit_path(self, path);
+        self.path_name = previous;
+    }
+
+    fn visit_generic_argument(&mut self, argument: &'ast GenericArgument) {
+        if self.error.is_some() {
+            return;
+        }
+        if let GenericArgument::Lifetime(lifetime) = argument
+            && self.owns(lifetime)
+        {
+            self.error = Some(self.argument_reason());
+            return;
+        }
+        syn::visit::visit_generic_argument(self, argument);
+    }
+
+    fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {
+        if self.error.is_some() {
+            return;
+        }
+        if self.owns(lifetime) {
+            self.error = Some(unsupported("lifetime parameters are unsupported"));
+        }
+    }
+
+    fn visit_label(&mut self, _label: &'ast syn::Label) {}
+}
+
+/// `str`, a scalar, `String`, or a same-file enum or struct that does not itself carry a lifetime.
+fn is_borrowed_value(ty: &Type, decls: &DeclEnv<'_>) -> bool {
+    let ty = peel_type(ty);
+    if is_str_path(ty) || is_bool(ty) || is_string_type(ty) {
+        return true;
+    }
+    if matches!(
+        ty,
+        Type::Reference(_)
+            | Type::Slice(_)
+            | Type::Array(_)
+            | Type::Tuple(_)
+            | Type::Ptr(_)
+            | Type::BareFn(_)
+            | Type::TraitObject(_)
+    ) {
+        return false;
+    }
+    let Some(name) = plain_type_ident(ty) else {
+        return false;
+    };
+    if name == "char" || integer_type_bounds(&name).is_some() {
+        return true;
+    }
+    decls.names_a_decl(&name) && !decls.declaration_has_lifetime(&name)
+}
+
+fn is_str_path(ty: &Type) -> bool {
+    matches!(peel_type(ty), Type::Path(path) if path.qself.is_none() && path.path.is_ident("str"))
+}
+
+/// Removes the lifetime parameters and rewrites the borrows they annotated.
+fn erase_lifetime_parameters(function: &mut ItemFn, names: &[String]) {
+    let mut kept = Punctuated::new();
+    for param in function.sig.generics.params.iter().cloned() {
+        if !matches!(param, GenericParam::Lifetime(_)) {
+            kept.push(param);
+        }
+    }
+    function.sig.generics.params = kept;
+    if function.sig.generics.params.is_empty() {
+        function.sig.generics.lt_token = None;
+        function.sig.generics.gt_token = None;
+    }
+    for input in &mut function.sig.inputs {
+        let FnArg::Typed(typed) = input else {
+            continue;
+        };
+        erase_reference_lifetime(&mut typed.ty, names, false);
+    }
+    if let ReturnType::Type(_, ty) = &mut function.sig.output {
+        erase_reference_lifetime(ty, names, true);
+    }
+}
+
+fn lifetime_is_parameter(lifetime: &syn::Lifetime, names: &[String]) -> bool {
+    names.iter().any(|name| name == &lifetime.ident.to_string())
+}
+
+/// An argument borrow keeps the shared reference. A returned borrow of
+/// anything other than `str` becomes the borrowed type itself.
+fn erase_reference_lifetime(ty: &mut Type, names: &[String], return_position: bool) {
+    let collapse = match &*ty {
+        Type::Reference(reference) => {
+            reference
+                .lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime_is_parameter(lifetime, names))
+                && return_position
+                && !is_str_path(&reference.elem)
+        }
+        _ => false,
+    };
+    if collapse {
+        let Some(inner) = reference_elem(ty) else {
+            return;
+        };
+        let mut inner = inner;
+        erase_reference_lifetime(&mut inner, names, true);
+        *ty = inner;
+        return;
+    }
+    match ty {
+        Type::Paren(inner) => erase_reference_lifetime(&mut inner.elem, names, return_position),
+        Type::Group(group) => erase_reference_lifetime(&mut group.elem, names, return_position),
+        Type::Reference(reference) => {
+            if reference
+                .lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime_is_parameter(lifetime, names))
+            {
+                reference.lifetime = None;
+                reference.mutability = None;
+            }
+            erase_reference_lifetime(reference.elem.as_mut(), names, return_position);
+        }
+        Type::Tuple(tuple) => {
+            for element in &mut tuple.elems {
+                erase_reference_lifetime(element, names, return_position);
+            }
+        }
+        Type::Slice(slice) => {
+            erase_reference_lifetime(&mut slice.elem, names, return_position);
+        }
+        Type::Array(array) => {
+            erase_reference_lifetime(&mut array.elem, names, return_position);
+        }
+        Type::Path(path) => erase_path_lifetimes(&mut path.path, names, return_position),
+        _ => {}
+    }
+}
+
+fn reference_elem(ty: &Type) -> Option<Type> {
+    let Type::Reference(reference) = ty else {
+        return None;
+    };
+    Some(reference.elem.as_ref().clone())
+}
+
+fn erase_path_lifetimes(path: &mut syn::Path, names: &[String], return_position: bool) {
+    for segment in &mut path.segments {
+        let PathArguments::AngleBracketed(arguments) = &mut segment.arguments else {
+            continue;
+        };
+        for argument in &mut arguments.args {
+            if let GenericArgument::Type(ty) = argument {
+                erase_reference_lifetime(ty, names, return_position);
+            }
+        }
+    }
 }
 
 /// What `parse_instantiated` should do with a signature `parse_implementation` rejected.
@@ -2933,6 +3206,23 @@ impl<'a> DeclEnv<'a> {
             || self.structs.iter().any(|item| item.ident == name)
     }
 
+    /// The raw declaration carries a lifetime parameter.
+    ///
+    /// Lowering such a declaration fails on its own; this check is for a
+    /// function lifetime that names the same type before that failure is the
+    /// one a caller sees.
+    fn declaration_has_lifetime(&self, name: &str) -> bool {
+        let on_struct = self
+            .structs
+            .iter()
+            .any(|item| item.ident == name && generics_declare_lifetime(&item.generics));
+        let on_enum = self
+            .enums
+            .iter()
+            .any(|item| item.ident == name && generics_declare_lifetime(&item.generics));
+        on_struct || on_enum
+    }
+
     fn lowered_enum(&self, name: &str) -> Option<&Ty> {
         let index = self.enum_names.iter().position(|found| found == name)?;
         self.lowered_enums.get(index)
@@ -3119,8 +3409,15 @@ fn collect_function_names(items: &[Item], names: &mut HashSet<String>) {
     }
 }
 
+fn generics_declare_lifetime(generics: &syn::Generics) -> bool {
+    generics
+        .params
+        .iter()
+        .any(|param| matches!(param, GenericParam::Lifetime(_)))
+}
+
 fn lower_struct(declaration: &ItemStruct) -> Result<StructDecl, FrontendError> {
-    let params = struct_type_params(&declaration.generics)?;
+    let params = struct_type_params(&declaration.generics, &declaration.ident.to_string())?;
     let named = match &declaration.fields {
         Fields::Unnamed(_) => {
             return Err(unsupported(
@@ -3161,12 +3458,17 @@ fn lower_struct(declaration: &ItemStruct) -> Result<StructDecl, FrontendError> {
 }
 
 /// Type parameters of a struct.
-fn struct_type_params(generics: &syn::Generics) -> Result<Vec<String>, FrontendError> {
+fn struct_type_params(
+    generics: &syn::Generics,
+    struct_name: &str,
+) -> Result<Vec<String>, FrontendError> {
     let mut names = Vec::new();
     for param in &generics.params {
         match param {
             GenericParam::Lifetime(_) => {
-                return Err(unsupported("lifetime parameters are unsupported"));
+                return Err(unsupported(format!(
+                    "lifetime parameters are unsupported; `{struct_name}` has a lifetime parameter"
+                )));
             }
             GenericParam::Const(_) => {
                 return Err(unsupported("const generics are unsupported"));
@@ -5630,11 +5932,12 @@ fn is_string_type(ty: &Type) -> bool {
     matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.is_ident("String"))
 }
 
-/// One record return. Every field must already be a scalar value return.
+/// One record return. Fields use the argument vocabulary: scalars, `String`,
+/// `&str`, `Vec` of an integer or `bool`, and a declared enum.
 fn scalar_record(decl: &StructDecl, enums: &[Ty]) -> Result<Ty, FrontendError> {
     let mut fields = Vec::with_capacity(decl.fields.len());
     for (name, field_ty) in &decl.fields {
-        match parse_scalar_return(field_ty, enums) {
+        match record_field_type(field_ty, enums) {
             Ok(ty) => fields.push((name.clone(), ty)),
             Err(FrontendError::Unsupported(reason)) => {
                 return Err(unsupported(format!(
@@ -5650,6 +5953,21 @@ fn scalar_record(decl: &StructDecl, enums: &[Ty]) -> Result<Ty, FrontendError> {
         fields,
         form: RecordForm::Struct,
     })
+}
+
+/// A returned struct field. `String` and `&str` join the scalar return vocabulary.
+///
+/// Tuple elements stay on [`parse_scalar_return`], which still rejects `String`,
+/// so a string tuple element keeps its own reason.
+fn record_field_type(ty: &Type, enums: &[Ty]) -> Result<Ty, FrontendError> {
+    let ty = peel_type(ty);
+    if is_str_ref(ty) {
+        return Ok(Ty::Str);
+    }
+    if is_string_type(ty) {
+        return Ok(Ty::String);
+    }
+    parse_scalar_return(ty, enums)
 }
 
 /// A scalar value return: `bool`, `Option<bool>`, a declared enum, an integer, or `char`.

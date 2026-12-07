@@ -4,6 +4,62 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.52.0 — 2026-12-07
+
+- A lowering failure of a declaration copied from another file
+  degrades only the demand that needed it. The failure is the
+  target's own reason only when the target's signature (an argument,
+  the return type, or `self`) names that type. A body name or a
+  sample name is skipped, the same miss a name absent from the file
+  was before cross-file lookup. A body that then reads the unlowered
+  name is an extraction limit. A failure of a declaration in the
+  same file still surfaces. A cfg failure, an ambiguous module, and
+  a duplicate name are not lowering failures and still surface.
+- The demand that pulled `JsonValue` was a test sample. Project mode
+  joins every file whose text contains the target name and demands
+  the type names those test functions write, resolved in the
+  implementation module. tinyjson `src/parser.rs` has
+  `use crate::JsonValue`. Tests in `tests/parser.rs` write
+  `JsonValue`. That enum does not lower (`Vec` and `f64` payloads),
+  and the error used to make `line` Unsupported. The alias
+  `JsonParseResult` is not in the module index and does not pull
+  `JsonValue`. Renaming the field `line` changes neither the sample
+  set nor the `use`. Renaming the method changes which files the
+  substring selects. Deleting the `use` leaves the name unresolved.
+- The prepared phase 49 fixture's tests never mention `Bad`, so
+  `line_of` was already diagnosable on v0.51.0. The regression lock
+  is a scratch crate whose implementation file still has
+  `use crate::bad::Bad` and whose test writes `Bad::One(1)`.
+- Fixture `line_of` is `fn line_of(self: Err) -> i32`, 1 cell,
+  extraction complete, domain `self.line in {0, 1, 2, 8, 9}`, every
+  check Satisfied. File mode on `src/errors.rs` and `tests/api.rs`
+  says the same thing. The scratch sample does too. None of them
+  contain the tuple-payload sentence.
+- `is_many` is unavailable. The reason is the tuple-payload sentence
+  `a tuple payload must be an integer, bool, char, &str, or String`,
+  and the label names `bad.rs`. `first` is unavailable with the same
+  sentence and names `errors.rs`. It does not say
+  `instantiated type is outside the supported subset`. Both exit 0.
+- `sees` (`fn sees(n: i32) -> bool`, body matches `Bad`) keeps that
+  signature. Decomposition is extraction incomplete, reported as
+  抽出の限界, because the unlowered scrutinee is
+  `match scrutinee must be a parameter, a remainder of a parameter, or a tuple of those`.
+  The report does not contain the payload sentence and does not say
+  `Signature: unavailable`.
+- Phase 48 expectations are unchanged. `is_word` stays 2 cells with
+  every check Satisfied. `is_a` stays
+  `cfg leaves `gated::Tok` indeterminate`.
+- tinyjson `line` is no longer the payload Unsupported. It is
+  `fn line(self: JsonParseError) -> usize`, extraction incomplete.
+  A1 and C are Satisfied. A2 and partition are Unknown:
+  `parameter `self.line` is `usize`, whose upper bound this tool does not claim, and no precondition or literal bounds it`.
+  Exit 0. That `usize` bound predates this change. `message` is
+  `fn message(self: JsonGenerateError) -> &str`, extraction
+  incomplete. A1 is Satisfied. A2 and partition are Unknown, and C
+  is Unsupported, because `self.msg.as_str()` is
+  `expected a literal, a parameter of the return type, arithmetic, an if expression, or a match expression in the function body`.
+  Exit 0. Neither report is every check Satisfied.
+
 ## 0.51.0 — 2026-12-07
 
 - Project mode resolves declarations across the crate. The crate

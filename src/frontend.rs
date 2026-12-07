@@ -3205,6 +3205,12 @@ struct DeclEnv<'a> {
     /// Names whose lowering is in progress, so a struct field that names
     /// its own struct does not recurse.
     pending: HashSet<String>,
+    /// Names copied from another file of the crate. A lowering failure of
+    /// one of these is not a failure of a declaration this file owns.
+    external: HashSet<String>,
+    /// The active demand failed while lowering a declaration in `external`,
+    /// including when a local declaration failed only because it demanded one.
+    external_cause: bool,
     /// Present only in project mode. Vocabulary-only functions never
     /// consult it, so building it does not walk the module tree.
     index: Option<CrateIndex>,
@@ -3222,6 +3228,8 @@ impl<'a> DeclEnv<'a> {
             lowered_structs: Vec::new(),
             enum_names: Vec::new(),
             pending: HashSet::new(),
+            external: HashSet::new(),
+            external_cause: false,
             index: None,
             module_file: None,
         }
@@ -3246,6 +3254,8 @@ impl<'a> DeclEnv<'a> {
             lowered_structs: Vec::new(),
             enum_names: Vec::new(),
             pending: HashSet::new(),
+            external: HashSet::new(),
+            external_cause: false,
             index: None,
             module_file: None,
         }
@@ -3273,10 +3283,25 @@ impl<'a> DeclEnv<'a> {
         &self.enum_names
     }
 
-    /// Lowers every declaration the function's signature or body names.
+    /// Lowers declarations the target function names.
+    ///
+    /// Signature names (arguments, the return type, and `self`) keep a
+    /// lowering failure, including one copied from another file. Body
+    /// names do not: an external failure there is the same miss a name
+    /// absent from this file used to be.
     fn demand_function(&mut self, function: &ItemFn) -> Result<(), FrontendError> {
-        for name in referenced_names(function) {
+        for name in signature_names(function) {
             self.demand_name(&name)?;
+        }
+        self.demand_body(function)
+    }
+
+    /// Lowers declarations named in the body. External lowering failures
+    /// are skipped; the body reader then counts an extraction limit when
+    /// it actually needed the type.
+    fn demand_body(&mut self, function: &ItemFn) -> Result<(), FrontendError> {
+        for name in body_names(function) {
+            self.demand_degraded(&name)?;
         }
         Ok(())
     }
@@ -3313,7 +3338,9 @@ impl<'a> DeclEnv<'a> {
                     let reads_as_test =
                         is_test_like(function) || in_test_module || !impl_fns.contains(&name);
                     if reads_as_test {
-                        self.demand_function(function)?;
+                        // A test is a sample, not the target signature.
+                        // An external lowering failure skips that demand.
+                        self.demand_sample(function)?;
                     }
                 }
                 Item::Mod(module) => {
@@ -3334,6 +3361,7 @@ impl<'a> DeclEnv<'a> {
             return Ok(());
         }
         let kind = self.kind_of(name)?;
+        let pulled = self.external.contains(name);
         self.pending.insert(name.to_owned());
         let result = match kind {
             DeclKind::Missing => Ok(()),
@@ -3342,7 +3370,41 @@ impl<'a> DeclEnv<'a> {
             DeclKind::Struct => self.lower_struct_named(name),
         };
         self.pending.remove(name);
+        if result.is_err() && (pulled || self.external_cause) {
+            self.external_cause = true;
+        }
         result
+    }
+
+    /// Demands `name` for a use that is not the target's own signature.
+    ///
+    /// A lowering failure of a declaration copied from another file is
+    /// dropped. The name stays unlowered, which is how a name this file
+    /// does not declare was treated before cross-file lookup. A failure
+    /// of a declaration in this file still surfaces. Resolution failures
+    /// (cfg, ambiguous module, duplicate name) are not lowering failures
+    /// and still surface.
+    fn demand_degraded(&mut self, name: &str) -> Result<(), FrontendError> {
+        let saved = self.external_cause;
+        self.external_cause = false;
+        let result = self.demand_name(name);
+        let caused = self.external_cause;
+        self.external_cause = saved || caused;
+        if caused {
+            return Ok(());
+        }
+        result
+    }
+
+    /// Every name a sample (a test function) mentions, signature included.
+    ///
+    /// The sample is not the target. An external lowering failure skips
+    /// the sample's demand instead of making the target unavailable.
+    fn demand_sample(&mut self, function: &ItemFn) -> Result<(), FrontendError> {
+        for name in referenced_names(function) {
+            self.demand_degraded(&name)?;
+        }
+        Ok(())
     }
 
     /// Local classification, then a project-mode lookup when this file
@@ -3633,6 +3695,7 @@ impl<'a> DeclEnv<'a> {
                 {
                     rename_ident(&mut item.ident, local);
                     self.owned_enums.push(item);
+                    self.external.insert(local.to_owned());
                 }
                 Ok(DeclKind::Enum)
             }
@@ -3642,6 +3705,7 @@ impl<'a> DeclEnv<'a> {
                 {
                     rename_ident(&mut item.ident, local);
                     self.owned_structs.push(item);
+                    self.external.insert(local.to_owned());
                 }
                 Ok(DeclKind::Struct)
             }
@@ -3654,12 +3718,14 @@ impl<'a> DeclEnv<'a> {
                 let name = item.ident.to_string();
                 if !self.names_a_decl(&name) {
                     self.owned_enums.push(item);
+                    self.external.insert(name);
                 }
             }
             ClonedDecl::Struct(item) => {
                 let name = item.ident.to_string();
                 if !self.names_a_decl(&name) {
                     self.owned_structs.push(item);
+                    self.external.insert(name);
                 }
             }
         }
@@ -4071,11 +4137,22 @@ fn is_vocabulary(name: &str) -> bool {
         || integer_carrier_gap(name)
 }
 
-fn referenced_names(function: &ItemFn) -> Vec<String> {
+fn signature_names(function: &ItemFn) -> Vec<String> {
     let mut collector = NameCollector { names: Vec::new() };
     collector.visit_signature(&function.sig);
+    collector.names
+}
+
+fn body_names(function: &ItemFn) -> Vec<String> {
+    let mut collector = NameCollector { names: Vec::new() };
     collector.visit_block(&function.block);
     collector.names
+}
+
+fn referenced_names(function: &ItemFn) -> Vec<String> {
+    let mut names = signature_names(function);
+    names.extend(body_names(function));
+    names
 }
 
 fn names_in_type(ty: &Type) -> Vec<String> {

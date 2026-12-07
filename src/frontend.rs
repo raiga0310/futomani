@@ -478,7 +478,7 @@ pub fn parse_implementation(
     let file = parse_file(source)?;
     let mut decls = DeclEnv::from_file(&file);
     let function = find_target(&file, target)?;
-    lower_function_with(function, &mut decls)
+    lower_function_with(function, &file, &mut decls)
 }
 
 /// The concrete signature diagnosed for a generic target.
@@ -556,7 +556,7 @@ fn instantiate_free(
     let mut decls = DeclEnv::from_file(&file);
     decls.attach_project(project);
     let function = find_target(&file, target)?;
-    let original = match lower_function_with(function, &mut decls) {
+    let original = match lower_function_with(function, &file, &mut decls) {
         Ok(parsed) => {
             // Test literals can name a declaration the function never uses.
             decls.demand_tests(tests, implementation)?;
@@ -570,7 +570,7 @@ fn instantiate_free(
     // The old eager tables aborted this retry and kept the first error.
     // A declaration the function itself references is that failure:
     // `original` is already its reason.
-    lower_with_generics(function, &mut decls, tests, implementation, original)
+    lower_with_generics(function, &file, &mut decls, tests, implementation, original)
 }
 
 /// The crate a project-mode declaration lookup reads.
@@ -636,7 +636,7 @@ fn instantiate_assoc(
     let mut decls = DeclEnv::from_file(&file);
     decls.attach_project(project);
     let function = select_associated(&file, target, type_filter)?;
-    let lowered = match lower_function_with(&function, &mut decls) {
+    let lowered = match lower_function_with(&function, &file, &mut decls) {
         Ok(parsed) => {
             decls.demand_tests(tests, implementation)?;
             return Ok(Instantiated {
@@ -648,7 +648,7 @@ fn instantiate_assoc(
     };
     // Same retry rule as [`parse_instantiated`]: a declaration the
     // function itself references keeps the first error.
-    lower_with_generics(&function, &mut decls, tests, implementation, lowered)
+    lower_with_generics(&function, &file, &mut decls, tests, implementation, lowered)
 }
 
 /// Self-type names, in source order, of inherent impls that define `target` as an associated function with no receiver.
@@ -731,7 +731,7 @@ fn instantiate_method(
     let mut decls = DeclEnv::from_file(&file);
     decls.attach_project(project);
     let function = select_method(&file, target, type_filter)?;
-    let lowered = match lower_function_with(&function, &mut decls) {
+    let lowered = match lower_function_with(&function, &file, &mut decls) {
         Ok(parsed) => {
             decls.demand_tests(tests, implementation)?;
             return Ok(Instantiated {
@@ -741,7 +741,7 @@ fn instantiate_method(
         }
         Err(error) => error,
     };
-    lower_with_generics(&function, &mut decls, tests, implementation, lowered)
+    lower_with_generics(&function, &file, &mut decls, tests, implementation, lowered)
 }
 
 /// Self-type names, in source order, of inherent `&self` methods named `target`.
@@ -888,6 +888,31 @@ fn find_target<'a>(file: &'a syn::File, target: &str) -> Result<&'a ItemFn, Fron
 
 fn lower_function_with(
     function: &ItemFn,
+    file: &syn::File,
+    decls: &mut DeclEnv<'_>,
+) -> Result<ParsedImplementation, FrontendError> {
+    // A same-file or same-crate helper is substituted before the body is
+    // read, so comparison cuts come from the expanded expression. A body
+    // with no call is not cloned and does not open the crate map.
+    // Inlining runs before path rewrite: the call is resolved from the
+    // path the programmer wrote, and a type path inside the helper is
+    // rewritten afterwards.
+    if crate::inline::contains_call(function) {
+        let mut owned = function.clone();
+        crate::inline::apply(
+            &mut owned,
+            file,
+            decls.index.as_ref(),
+            decls.module_file.as_deref(),
+        );
+        return lower_resolved(&owned, decls);
+    }
+    lower_resolved(function, decls)
+}
+
+/// Rewrites project paths, demands the declarations they name, and lowers.
+fn lower_resolved(
+    function: &ItemFn,
     decls: &mut DeclEnv<'_>,
 ) -> Result<ParsedImplementation, FrontendError> {
     // Referenced declarations are lowered before the generic-function
@@ -968,6 +993,7 @@ fn lower_prepared(
 /// vocabulary type are erased and read as the borrowed value.
 fn lower_with_generics(
     function: &ItemFn,
+    file: &syn::File,
     decls: &mut DeclEnv<'_>,
     tests: &str,
     implementation: &str,
@@ -985,7 +1011,7 @@ fn lower_with_generics(
                 return Err(original);
             }
             Ok(Instantiated {
-                implementation: lower_function_with(&function, decls)?,
+                implementation: lower_function_with(&function, file, decls)?,
                 instantiation: None,
             })
         }
@@ -993,12 +1019,12 @@ fn lower_with_generics(
         GenericsClass::WhereOnly => {
             function.sig.generics = syn::Generics::default();
             Ok(Instantiated {
-                implementation: lower_function_with(&function, decls)?,
+                implementation: lower_function_with(&function, file, decls)?,
                 instantiation: None,
             })
         }
         GenericsClass::Params(names) => {
-            instantiate(&function, tests, implementation, &names, decls)
+            instantiate(&function, file, tests, implementation, &names, decls)
         }
     }
 }
@@ -1409,6 +1435,7 @@ fn type_mentions_lifetime(ty: &Type) -> bool {
 
 fn instantiate(
     function: &ItemFn,
+    file: &syn::File,
     tests: &str,
     implementation: &str,
     names: &[String],
@@ -1449,7 +1476,7 @@ fn instantiate(
     let struct_argument = substitution
         .values()
         .any(|ty| names_known_struct(ty, decls));
-    let parsed = lower_function_with(&concrete, decls).map_err(|error| match error {
+    let parsed = lower_function_with(&concrete, file, decls).map_err(|error| match error {
         FrontendError::Unsupported(reason) if struct_argument => unsupported(reason),
         FrontendError::Unsupported(reason) => unsupported(format!(
             "instantiated type is outside the supported subset: {reason}"
@@ -4749,6 +4776,9 @@ fn parse_typed_value(
     signature: &Signature,
     expected: &Ty,
 ) -> Result<ValueExpr, FrontendError> {
+    if let Some(reason) = crate::inline::find_limit(expr) {
+        return Err(unsupported(reason));
+    }
     if let Ty::Slice {
         form: SeqForm::Vec, ..
     } = expected
@@ -7135,6 +7165,9 @@ fn parse_condition(
     signature: &Signature,
     allow_ordering: bool,
 ) -> Result<Expr, FrontendError> {
+    if let Some(reason) = crate::inline::find_limit(expr) {
+        return Err(unsupported(reason));
+    }
     match expr {
         RustExpr::Lit(_) => bool_literal(expr).map(Expr::Lit),
         RustExpr::Path(_) => param_var(expr, signature),

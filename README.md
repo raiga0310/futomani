@@ -349,8 +349,13 @@ counts inhabited cells. A product above that cap, or a remainder period
 above 1,000,000, is
 **Unknown** with the tag `読めたが未決定`. The report does not substitute
 a coarser decomposition. A body that branches on a comparison between two
-parameters, a call, a loop, or an unsupported statement is **Unknown** with
-the tag `抽出の限界`.
+parameters, a loop, or an unsupported statement is **Unknown** with the tag
+`抽出の限界`. A free-function call is inlined one level when the helper is
+defined in the same file, or in the same crate in project mode, is not
+recursive, and its body is one expression or at most eight statements
+without a loop or a method call. A call that is not inlined stays that
+extraction limit. The reason names recursion, the statement count, or a
+call left inside the expanded helper when that is why.
 
 A `match` is read when the scrutinee is a parameter, the remainder of a
 parameter (`%` or `rem_euclid`), or a tuple of those. A literal pattern is
@@ -414,7 +419,8 @@ name every value.
 | --- | --- | --- |
 | Boolean body: literals, parameters, `!`, `&&`, `\|\|`, comparisons, equality, remainder predicates, `if` / `else`, `match` | ✓ | |
 | Valued body: a literal, a parameter, arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`), `Some` / `None` / `Ok` / `Err`, an `if` chain, or `match` | ✓ | |
-| Sequential plain `let` bindings before the tail expression (or a final `return`) | ✓ | Read by substitution, up to 256 nodes. `let mut`, destructuring, reassignment, loops, and calls are ✗ |
+| Sequential plain `let` bindings before the tail expression (or a final `return`) | ✓ | Read by substitution, up to 256 nodes. `let mut`, destructuring, reassignment, and loops are ✗ |
+| One-level inlining of a small pure free function | ✓ | Same file, or same crate in project mode. The helper is not recursive and its body is one expression or at most eight statements, with no loop or method call. A nested call stays an extraction limit |
 | Pure scalar method calls on an integer parameter: `abs`, `min`, `max`, `clamp`, `signum`, `pow` (literal exponent ≤ 4), `is_multiple_of`, `is_positive`, `is_negative`, and `Option` / `Result` tag tests (`is_some`, `is_none`, `is_ok`, `is_err`) | Limited | Lowered onto the shapes above, so they work as a whole body, in comparisons, and in equality. Arguments are literals; a method on two parameters, or any other method call, is ✗ |
 | `assert_eq!` / `assert_ne!` with the call on either side, `assert!` around a call | ✓ | Trailing message arguments allowed; a negative case excludes its value instead of requiring it |
 | Test `let` bindings and `for` loops over literal tables | ✓ | Evaluated statically and read as cases |
@@ -479,7 +485,10 @@ may also use sequential plain-name `let` bindings whose right-hand sides use
 the same expression grammar; the bindings are substituted into the final
 expression. A terminal `return` expression is accepted in that position.
 Conformance evaluates arithmetic at the test points. Mutable or destructuring
-bindings, reassignment, loops, calls, and other statements stay unsupported.
+bindings, reassignment, loops, and other statements stay unsupported. A call
+of a small pure free function in the same file, or the same crate in project
+mode, is inlined one level before that reading. A call that is not inlined
+stays unsupported.
 
 Tests use literal inputs (`true`, `false`, `None`, `Some(bool)`,
 `Enum::Variant`, integer literals, string literals) and literal expected

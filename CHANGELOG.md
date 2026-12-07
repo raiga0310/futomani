@@ -4,6 +4,47 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.55.0 — 2026-12-07
+
+- A free-function call in a Boolean or valued body is inlined one level
+  when the helper is defined in the same file, or in the same crate in
+  project mode, is not recursive, and its body is one expression or at
+  most eight statements. A loop, a method call, assignment, or another
+  unsupported form refuses that helper. A call inside the helper does
+  not: depth 1 leaves it as an extraction limit. Arguments replace
+  parameters. A binding that would capture an argument is renamed.
+- After an inline, `(param + c)` or `(param - c)` compared with an
+  integer literal is read as the parameter compared with the shifted
+  literal. The operator is unchanged. The shift is mathematical `i128`
+  arithmetic, not wrapping. A handwritten `x + 1 > 10` is unchanged.
+  `const - param` and a sum of parameters are not folded. Overflow at
+  the ends of the integer type stays for Phase 53.
+- `can_drink` (`is_adult(age) && age < 65`) is 3 cells. The reported
+  cuts are 17, 18, 64, and 65. Tests at 17, 18, 64, and 65 witness
+  both boundaries. Every check is Satisfied.
+- `f` (`base(x) > 10`, with `base` equal to `x + 1`) is read as
+  `x > 9`. 2 cells. Cuts are 0, 9, and 10. Every check is Satisfied.
+- `pass` does not inline `score`: the body has 20 statements, above
+  the limit of 8. Extraction is incomplete. A1 is Satisfied. A2, B1,
+  and B2 are Unknown with
+  ``helper `score` was not inlined: its body has 20 statements, above the limit of 8``.
+  C is Unsupported with that sentence and no `抽出の限界` prefix.
+- `quick` does not inline `steps`:
+  ``helper `steps` was not inlined: it is recursive``.
+  The same statuses as `pass`.
+- `f` → `g` → `h` inlines `g` only. The remaining call is
+  ``function call `h` remains after one level of helper inlining``.
+  The same statuses as `pass`.
+- A call the crate does not define keeps
+  `expected a parameter, Boolean literal, !, &&, ||, parentheses, or a match expression`.
+  A private function in another module is
+  ``function `name` was not inlined: it is not visible from this module``.
+  `use util::is_adult` and `util::is_adult` both inline in project mode.
+- Summary synthesis is deferred. State-diagnosis traces and method
+  calls are unchanged. Without `--fail-on`, exit code stays 0.
+  `--fail-on violated` is 0 on the three limits above.
+  `--fail-on unknown` is 1.
+
 ## 0.54.0 — 2026-12-07
 
 - Integer parameters compared with each other (`<`, `<=`, `==`, `!=`,

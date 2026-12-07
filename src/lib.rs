@@ -39,6 +39,7 @@ mod dbm;
 mod depend;
 pub mod execute;
 pub mod frontend;
+mod inline;
 pub mod ir;
 mod modules;
 pub mod project;

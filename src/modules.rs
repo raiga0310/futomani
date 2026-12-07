@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use syn::parse::Parser as _;
-use syn::{Item, ItemEnum, ItemStruct, Visibility};
+use syn::{Item, ItemEnum, ItemFn, ItemStruct, Visibility};
 
 /// Modules deeper than this are not expanded. A `#[path]` cycle and a
 /// pathological tree both stop here instead of recursing.
@@ -105,6 +105,41 @@ impl CrateIndex {
     pub(crate) fn clone_struct(&self, module: usize, name: &str) -> Option<ItemStruct> {
         self.inner.borrow().clone_struct(module, name)
     }
+
+    /// The free function named by `segments`, as seen from `module`.
+    ///
+    /// The last segment is the function. Earlier segments walk `crate`,
+    /// `self`, `super`, and child modules. A `#[cfg]` that drops the
+    /// function is [`FnHit::Missing`].
+    pub(crate) fn resolve_function(&self, module: usize, segments: &[String]) -> FnHit {
+        self.inner.borrow_mut().resolve_function(module, segments)
+    }
+
+    /// `use` bindings in `module`, including ones that do not name a type.
+    ///
+    /// Each pair is the local name and the path segments, function name
+    /// included. Globs are omitted.
+    #[must_use]
+    pub(crate) fn function_imports(&self, module: usize) -> Vec<(String, Vec<String>)> {
+        self.inner.borrow().function_imports(module)
+    }
+}
+
+/// Where a free-function path resolved, or why it did not.
+pub(crate) enum FnHit {
+    /// A function defined in `module`.
+    Found {
+        /// Module that defines the function.
+        module: usize,
+        /// The function item. Boxed so the other variants stay small.
+        item: Box<ItemFn>,
+    },
+    /// The path does not name a free function.
+    Missing,
+    /// The function exists and is not visible from the caller.
+    Hidden,
+    /// Two functions in the module share the name.
+    Duplicate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +217,11 @@ struct StoredType {
     body: TypeBody,
 }
 
+struct StoredFn {
+    vis: Vis,
+    item: ItemFn,
+}
+
 struct Module {
     path: Option<PathBuf>,
     parent: Option<usize>,
@@ -190,6 +230,7 @@ struct Module {
     loaded: bool,
     children: Vec<Child>,
     types: Vec<StoredType>,
+    functions: Vec<StoredFn>,
     cfg_names: Vec<String>,
     imports: Vec<Import>,
     globs: Vec<Glob>,
@@ -277,6 +318,83 @@ impl Inner {
         })
     }
 
+    fn resolve_function(&mut self, user: usize, segments: &[String]) -> FnHit {
+        let Some((name, prefix)) = segments.split_last() else {
+            return FnHit::Missing;
+        };
+        let Some(defined) = self.walk_fn_prefix(user, prefix) else {
+            return FnHit::Missing;
+        };
+        self.load(defined);
+        let matches: Vec<(Vis, ItemFn)> = self
+            .modules
+            .get(defined)
+            .map(|module| {
+                module
+                    .functions
+                    .iter()
+                    .filter(|function| function.item.sig.ident == name.as_str())
+                    .map(|function| (function.vis.clone(), function.item.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut matches = matches;
+        match matches.len() {
+            0 => FnHit::Missing,
+            1 => {
+                let Some((vis, item)) = matches.pop() else {
+                    return FnHit::Missing;
+                };
+                if self.visible(defined, &vis, user) {
+                    FnHit::Found {
+                        module: defined,
+                        item: Box::new(item),
+                    }
+                } else {
+                    FnHit::Hidden
+                }
+            }
+            _ => FnHit::Duplicate,
+        }
+    }
+
+    /// Walks `prefix` from `user`. An empty prefix is `user` itself.
+    fn walk_fn_prefix(&mut self, user: usize, prefix: &[String]) -> Option<usize> {
+        let mut module = user;
+        let mut index = 0usize;
+        if prefix.first().is_some_and(|segment| segment == "crate") {
+            module = self.crate_root(user)?;
+            index = 1;
+        } else if prefix.first().is_some_and(|segment| segment == "self") {
+            index = 1;
+        }
+        let mut guard = 0usize;
+        while prefix.get(index).is_some_and(|segment| segment == "super") {
+            if guard > MAX_MODULE_DEPTH {
+                return None;
+            }
+            module = self.modules.get(module)?.parent?;
+            index = index.saturating_add(1);
+            guard = guard.saturating_add(1);
+        }
+        while let Some(name) = prefix.get(index) {
+            self.load(module);
+            module = self.child_module(module, name)?;
+            index = index.saturating_add(1);
+        }
+        Some(module)
+    }
+
+    fn function_imports(&self, module: usize) -> Vec<(String, Vec<String>)> {
+        self.modules.get(module).map_or_else(Vec::new, |module| {
+            module
+                .imports
+                .iter()
+                .map(|import| (import.local.clone(), import.segments.clone()))
+                .collect()
+        })
+    }
+
     fn clone_struct(&self, module: usize, name: &str) -> Option<ItemStruct> {
         let module = self.modules.get(module)?;
         module.types.iter().find_map(|stored| match &stored.body {
@@ -345,6 +463,7 @@ impl Inner {
             loaded: false,
             children: Vec::new(),
             types: Vec::new(),
+            functions: Vec::new(),
             cfg_names: Vec::new(),
             imports: Vec::new(),
             globs: Vec::new(),
@@ -388,6 +507,7 @@ impl Inner {
                 }
                 Item::Enum(declaration) => self.register_enum(id, declaration),
                 Item::Struct(declaration) => self.register_struct(id, declaration),
+                Item::Fn(function) => self.register_fn(id, function),
                 Item::Use(declaration) => self.register_use(id, &declaration),
                 _ => {}
             }
@@ -408,6 +528,20 @@ impl Inner {
         } else {
             self.push_cfg_name(id, name);
         }
+    }
+
+    fn register_fn(&mut self, id: usize, function: ItemFn) {
+        if cfg_tri(&function.attrs, &self.features) != Tri::True {
+            return;
+        }
+        let vis = parse_vis(&function.vis);
+        self.push_fn(
+            id,
+            StoredFn {
+                vis,
+                item: function,
+            },
+        );
     }
 
     fn register_struct(&mut self, id: usize, declaration: ItemStruct) {
@@ -478,6 +612,7 @@ impl Inner {
                 loaded: true,
                 children: Vec::new(),
                 types: Vec::new(),
+                functions: Vec::new(),
                 cfg_names: Vec::new(),
                 imports: Vec::new(),
                 globs: Vec::new(),
@@ -1228,6 +1363,12 @@ impl Inner {
     fn push_type(&mut self, module: usize, stored: StoredType) {
         if let Some(item) = self.modules.get_mut(module) {
             item.types.push(stored);
+        }
+    }
+
+    fn push_fn(&mut self, module: usize, function: StoredFn) {
+        if let Some(item) = self.modules.get_mut(module) {
+            item.functions.push(function);
         }
     }
 

@@ -18,7 +18,7 @@ fn diagnose(name: &str, method: &str) -> StateAnalysis {
     let dir = case(name);
     let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
     let tests = fs::read_to_string(dir.join("tests.rs")).unwrap();
-    let (imp, target) = parse_state_implementation(&implementation, Some("Db"), method)
+    let (imp, target) = parse_state_implementation(&implementation, &tests, Some("Db"), method)
         .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
     let set = parse_state_traces(&tests, &imp, target).unwrap();
     analyze_state(&imp, &imp.methods[target], &set)
@@ -123,7 +123,7 @@ fn string_keys_and_unread_scalars_are_accepted() {
     for name in ["kv-stringkey", "kv-twofields"] {
         let dir = case(name);
         let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
-        parse_state_implementation(&implementation, Some("Db"), "insert")
+        parse_state_implementation(&implementation, "", Some("Db"), "insert")
             .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
     }
 }
@@ -133,7 +133,7 @@ fn the_type_is_discovered_when_not_named() {
     let dir = case("kv-insert-full");
     let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
     let tests = fs::read_to_string(dir.join("tests.rs")).unwrap();
-    let (imp, target) = parse_state_implementation(&implementation, None, "insert")
+    let (imp, target) = parse_state_implementation(&implementation, &tests, None, "insert")
         .expect("the type should be discovered");
     assert_eq!(imp.type_name, "Db");
     let set = parse_state_traces(&tests, &imp, target).unwrap();
@@ -161,12 +161,12 @@ impl B {
     pub fn insert(&mut self, key: i64, value: i64) -> Option<i64> { self.map.insert(key, value) }
 }
 ";
-    let error = parse_state_implementation(source, None, "insert")
+    let error = parse_state_implementation(source, "", None, "insert")
         .expect_err("discovery should be ambiguous");
     assert!(
         error.to_string().contains("--type"),
         "the error should point at --type: {error}"
     );
-    let (imp, _) = parse_state_implementation(source, Some("B"), "insert").unwrap();
+    let (imp, _) = parse_state_implementation(source, "", Some("B"), "insert").unwrap();
     assert_eq!(imp.type_name, "B");
 }

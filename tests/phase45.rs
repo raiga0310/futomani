@@ -42,7 +42,7 @@ fn diagnose_sources(
     type_name: &str,
     method: &str,
 ) -> (StateAnalysis, TraceSet) {
-    let (imp, target) = parse_state_implementation(implementation, Some(type_name), method)
+    let (imp, target) = parse_state_implementation(implementation, tests, Some(type_name), method)
         .unwrap_or_else(|error| panic!("{type_name}::{method} rejected: {error}"));
     let set = parse_state_traces(tests, &imp, target).unwrap();
     let analysis = analyze_state(&imp, &imp.methods[target], &set);
@@ -314,7 +314,7 @@ fn a_string_field_compared_with_its_argument_is_two_cells() {
 #[test]
 fn a_struct_with_no_fields_is_not_a_state_type() {
     let (implementation, _) = load("empty-struct-out");
-    let error = parse_state_implementation(&implementation, Some("Marker"), "ping")
+    let error = parse_state_implementation(&implementation, "", Some("Marker"), "ping")
         .expect_err("a fieldless struct is not a state type");
     let message = error.to_string();
     assert!(

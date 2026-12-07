@@ -582,11 +582,11 @@ struct ProjectDecls<'a> {
     module_file: &'a Path,
 }
 
-/// Lower `target` as an associated function of an inherent impl, instantiating type parameters from `tests` when it declares any.
+/// Lower `target` as an associated function of an inherent impl, instantiating type parameters from `tests` when the function or its impl declares any.
 ///
-/// The function has no receiver. Its impl is not a trait impl, declares no generics of its own, and names its self type with a single path segment. `Self` in the signature and the body is read as that self type. `type_filter` chooses the self type when several types define `target`.
+/// The function has no receiver. Its impl is not a trait impl and names its self type with a single path segment. An impl with type or lifetime parameters is instantiated from `tests` first. `Self` in the signature and the body is read as that self type. `type_filter` chooses the self type when several types define `target`.
 ///
-/// A function-level type parameter uses the same instantiation as [`parse_instantiated`]. An impl-level type parameter is not instantiated.
+/// A function-level type parameter uses the same instantiation as [`parse_instantiated`]. An impl-level parameter the tests do not determine fails with that reason.
 ///
 /// # Errors
 ///
@@ -635,10 +635,12 @@ fn instantiate_assoc(
     type_filter: Option<&str>,
     project: Option<ProjectDecls<'_>>,
 ) -> Result<Instantiated, FrontendError> {
-    let file = parse_file(implementation)?;
+    let parsed = parse_file(implementation)?;
+    let type_name = one_assoc_type(&parsed, target, type_filter)?;
+    let file = specialize_named_type(&parsed, &type_name, tests)?;
     let mut decls = DeclEnv::from_file(&file);
     decls.attach_project(project);
-    let function = select_associated(&file, target, type_filter)?;
+    let function = select_associated(&file, target, Some(&type_name))?;
     let lowered = match lower_function_with(&function, &file, &mut decls) {
         Ok(parsed) => {
             decls.demand_tests(tests, implementation)?;
@@ -656,7 +658,7 @@ fn instantiate_assoc(
 
 /// Self-type names, in source order, of inherent impls that define `target` as an associated function with no receiver.
 ///
-/// Trait impls, generic impls, and impls whose self type is not a single path segment are omitted. A source that does not parse yields an empty list.
+/// Trait impls are omitted. An impl with type or lifetime parameters is included; those parameters are decided from the tests when the function is lowered. An impl with only const parameters, only a where clause, or a self type that is not one path segment is omitted. A source that does not parse yields an empty list.
 #[must_use]
 pub fn associated_types(source: &str, target: &str) -> Vec<String> {
     let Ok(file) = parse_file(source) else {
@@ -674,12 +676,13 @@ pub fn associated_types(source: &str, target: &str) -> Vec<String> {
 
 /// Lower `target` as an `&self` method, with `self` as the leading argument.
 ///
-/// The impl is not a trait impl and declares no generics of its own. The self
-/// type is a struct or enum declared in the same file, and it is not a state
-/// type (a struct with a `HashMap` or `BTreeMap` field stays on the state
-/// route). `self` keeps that name, so `self.field` and `match self` are read
-/// as uses of the new argument. `type_filter` chooses the self type when
-/// several types define `target`.
+/// The impl is not a trait impl. An impl with type or lifetime parameters is
+/// instantiated from `tests` first. The self type is a struct or enum
+/// declared in the same file, and it is not a state type (a struct with a
+/// `HashMap` or `BTreeMap` field stays on the state route). `self` keeps
+/// that name, so `self.field` and `match self` are read as uses of the new
+/// argument. `type_filter` chooses the self type when several types define
+/// `target`.
 ///
 /// # Errors
 ///
@@ -730,10 +733,12 @@ fn instantiate_method(
     type_filter: Option<&str>,
     project: Option<ProjectDecls<'_>>,
 ) -> Result<Instantiated, FrontendError> {
-    let file = parse_file(implementation)?;
+    let parsed = parse_file(implementation)?;
+    let type_name = one_method_type(&parsed, target, type_filter)?;
+    let file = specialize_named_type(&parsed, &type_name, tests)?;
     let mut decls = DeclEnv::from_file(&file);
     decls.attach_project(project);
-    let function = select_method(&file, target, type_filter)?;
+    let function = select_method(&file, target, Some(&type_name))?;
     let lowered = match lower_function_with(&function, &file, &mut decls) {
         Ok(parsed) => {
             decls.demand_tests(tests, implementation)?;
@@ -749,9 +754,7 @@ fn instantiate_method(
 
 /// Self-type names, in source order, of inherent `&self` methods named `target`.
 ///
-/// A map-field struct is omitted so the state route keeps it. Trait impls,
-/// generic impls, and impls whose self type is not a struct or enum in the
-/// same file are omitted. A source that does not parse yields an empty list.
+/// A map-field struct is omitted so the state route keeps it. Trait impls are omitted. An impl with type or lifetime parameters is included when its self type is a struct or enum in the same file. An impl with only const parameters, only a where clause, or a self type outside the file is omitted. A source that does not parse yields an empty list.
 #[must_use]
 pub fn method_types(source: &str, target: &str) -> Vec<String> {
     let Ok(file) = parse_file(source) else {
@@ -2819,6 +2822,37 @@ fn render_generic_arg(arg: &GenericArgument) -> String {
     }
 }
 
+/// The one self type `target` is an associated function on, honouring `type_filter`.
+///
+/// Mirrors the choice [`select_associated`] makes, so the caller can
+/// specialize that type before selecting the function itself.
+fn one_assoc_type(
+    file: &syn::File,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Result<String, FrontendError> {
+    let mut names: Vec<String> = Vec::new();
+    for (type_name, _) in assoc_refs(file, target) {
+        let name = type_name.to_string();
+        if type_filter.is_some_and(|wanted| !same_name(&name, wanted)) {
+            continue;
+        }
+        if !names.iter().any(|seen| same_name(seen, &name)) {
+            names.push(name);
+        }
+    }
+    match names.as_slice() {
+        [name] => Ok(name.clone()),
+        [] => Err(unsupported(format!(
+            "expected exactly one definition of `{target}`"
+        ))),
+        several => Err(unsupported(format!(
+            "associated function `{target}` is defined on several types ({}); pass --type to choose",
+            several.join(", ")
+        ))),
+    }
+}
+
 fn select_associated(
     file: &syn::File,
     target: &str,
@@ -2879,9 +2913,1222 @@ fn assoc_refs<'a>(file: &'a syn::File, target: &str) -> Vec<(&'a syn::Ident, &'a
     found
 }
 
-/// An inherent impl whose self type is one path segment and which declares no generics of its own.
+/// Monomorphizes `type_name` from `tests` and erases impl lifetimes that only borrow.
+///
+/// An impl with no type or lifetime parameters is returned unchanged. Trait
+/// bounds are ignored. A const parameter, a lifetime bound, or a where
+/// clause that mentions a lifetime is rejected when the impl otherwise has
+/// a type or lifetime parameter. Type parameters the tests do not determine
+/// fail with the same reason as a free function.
+///
+/// # Errors
+///
+/// Returns [`FrontendError::Unsupported`] when a parameter cannot be
+/// instantiated, the tests disagree, or a lifetime is used outside a borrow
+/// of a vocabulary type.
+pub(crate) fn specialize_named_type(
+    file: &syn::File,
+    type_name: &str,
+    tests: &str,
+) -> Result<syn::File, FrontendError> {
+    let collected = collect_named_generics(file, type_name);
+    if collected.type_params.is_empty() && collected.lifetime_params.is_empty() {
+        return Ok(file.clone());
+    }
+    if collected.saw_const {
+        return Err(unsupported("const generics are unsupported"));
+    }
+    if collected.lifetime_bounds {
+        return Err(unsupported("lifetime parameters are unsupported"));
+    }
+    if collected.where_lifetime {
+        return Err(unsupported(
+            "where clauses that mention lifetimes are unsupported",
+        ));
+    }
+    if !collected.lifetime_params.is_empty() {
+        check_impl_lifetimes(file, type_name, &collected.lifetime_params)?;
+    }
+    let substitution = if collected.type_params.is_empty() {
+        None
+    } else {
+        Some(infer_impl_arguments(
+            file,
+            type_name,
+            &collected.type_params,
+            tests,
+        )?)
+    };
+    Ok(rewrite_named_type(
+        file,
+        type_name,
+        &collected,
+        substitution.as_ref(),
+    ))
+}
+
+struct NamedGenerics {
+    type_params: Vec<String>,
+    lifetime_params: Vec<String>,
+    saw_const: bool,
+    lifetime_bounds: bool,
+    where_lifetime: bool,
+}
+
+fn collect_named_generics(file: &syn::File, type_name: &str) -> NamedGenerics {
+    let mut collected = NamedGenerics {
+        type_params: Vec::new(),
+        lifetime_params: Vec::new(),
+        saw_const: false,
+        lifetime_bounds: false,
+        where_lifetime: false,
+    };
+    for item in &file.items {
+        match item {
+            Item::Struct(declaration) if declaration.ident == type_name => {
+                absorb_generics(&declaration.generics, &mut collected);
+            }
+            Item::Impl(imp) if inherent_self_ident(imp).is_some_and(|ident| ident == type_name) => {
+                absorb_generics(&imp.generics, &mut collected);
+            }
+            _ => {}
+        }
+    }
+    collected
+}
+
+fn absorb_generics(generics: &syn::Generics, collected: &mut NamedGenerics) {
+    for param in &generics.params {
+        match param {
+            GenericParam::Type(param) => {
+                push_unique(&mut collected.type_params, param.ident.to_string());
+            }
+            GenericParam::Lifetime(param) => {
+                if !param.bounds.is_empty() || !param.attrs.is_empty() {
+                    collected.lifetime_bounds = true;
+                }
+                push_unique(
+                    &mut collected.lifetime_params,
+                    param.lifetime.ident.to_string(),
+                );
+            }
+            GenericParam::Const(_) => collected.saw_const = true,
+        }
+    }
+    if generics
+        .where_clause
+        .as_ref()
+        .is_some_and(where_mentions_lifetime)
+    {
+        collected.where_lifetime = true;
+    }
+}
+
+fn push_unique(names: &mut Vec<String>, name: String) {
+    if !names.iter().any(|seen| seen == &name) {
+        names.push(name);
+    }
+}
+
+fn rewrite_named_type(
+    file: &syn::File,
+    type_name: &str,
+    collected: &NamedGenerics,
+    substitution: Option<&HashMap<String, Type>>,
+) -> syn::File {
+    let mut rewritten = file.clone();
+    let mut indexes = Vec::new();
+    for (index, item) in rewritten.items.iter().enumerate() {
+        let selected = match item {
+            Item::Struct(declaration) => declaration.ident == type_name,
+            Item::Impl(imp) => inherent_self_ident(imp).is_some_and(|ident| ident == type_name),
+            _ => false,
+        };
+        if selected {
+            indexes.push(index);
+        }
+    }
+    for index in indexes {
+        let Some(item) = rewritten.items.get_mut(index) else {
+            continue;
+        };
+        if let Some(types) = substitution {
+            ReplaceParams { types }.visit_item_mut(item);
+        }
+        if !collected.lifetime_params.is_empty() {
+            EraseOwnedLifetimes {
+                names: &collected.lifetime_params,
+            }
+            .visit_item_mut(item);
+        }
+        match item {
+            Item::Struct(declaration) => strip_named_generics(&mut declaration.generics, collected),
+            Item::Impl(imp) => {
+                strip_named_generics(&mut imp.generics, collected);
+                *imp.self_ty = bare_path_type(type_name);
+            }
+            _ => {}
+        }
+    }
+    rewritten
+}
+
+fn strip_named_generics(generics: &mut syn::Generics, collected: &NamedGenerics) {
+    let mut kept = Punctuated::new();
+    for param in generics.params.iter().cloned() {
+        let drop_param = match &param {
+            GenericParam::Type(param) => collected
+                .type_params
+                .iter()
+                .any(|name| name == &param.ident.to_string()),
+            GenericParam::Lifetime(param) => collected
+                .lifetime_params
+                .iter()
+                .any(|name| name == &param.lifetime.ident.to_string()),
+            GenericParam::Const(_) => false,
+        };
+        if !drop_param {
+            kept.push(param);
+        }
+    }
+    generics.params = kept;
+    generics.where_clause = None;
+    if generics.params.is_empty() {
+        generics.lt_token = None;
+        generics.gt_token = None;
+    }
+}
+
+fn bare_path_type(name: &str) -> Type {
+    Type::Path(syn::TypePath {
+        qself: None,
+        path: syn::Path::from(syn::Ident::new(name, proc_macro2::Span::call_site())),
+    })
+}
+
+struct EraseOwnedLifetimes<'a> {
+    names: &'a [String],
+}
+
+impl EraseOwnedLifetimes<'_> {
+    fn owns(&self, lifetime: &syn::Lifetime) -> bool {
+        lifetime_is_parameter(lifetime, self.names)
+    }
+
+    fn retain_arguments(&mut self, args: &mut syn::AngleBracketedGenericArguments) {
+        let mut kept = Punctuated::new();
+        for mut argument in std::mem::take(&mut args.args) {
+            if let GenericArgument::Lifetime(lifetime) = &argument
+                && self.owns(lifetime)
+            {
+                continue;
+            }
+            self.visit_generic_argument_mut(&mut argument);
+            kept.push(argument);
+        }
+        args.args = kept;
+    }
+}
+
+impl VisitMut for EraseOwnedLifetimes<'_> {
+    fn visit_type_reference_mut(&mut self, reference: &mut syn::TypeReference) {
+        if reference
+            .lifetime
+            .as_ref()
+            .is_some_and(|lifetime| self.owns(lifetime))
+        {
+            reference.lifetime = None;
+        }
+        syn::visit_mut::visit_type_reference_mut(self, reference);
+    }
+
+    fn visit_path_segment_mut(&mut self, segment: &mut syn::PathSegment) {
+        let clear = match &mut segment.arguments {
+            PathArguments::AngleBracketed(args) => {
+                self.retain_arguments(args);
+                args.args.is_empty()
+            }
+            PathArguments::Parenthesized(args) => {
+                syn::visit_mut::visit_parenthesized_generic_arguments_mut(self, args);
+                false
+            }
+            PathArguments::None => false,
+        };
+        if clear {
+            segment.arguments = PathArguments::None;
+        }
+    }
+
+    fn visit_receiver_mut(&mut self, receiver: &mut syn::Receiver) {
+        if let Some((_, lifetime)) = &mut receiver.reference
+            && lifetime
+                .as_ref()
+                .is_some_and(|lifetime| self.owns(lifetime))
+        {
+            *lifetime = None;
+        }
+        syn::visit_mut::visit_receiver_mut(self, receiver);
+    }
+}
+
+fn check_impl_lifetimes(
+    file: &syn::File,
+    type_name: &str,
+    names: &[String],
+) -> Result<(), FrontendError> {
+    let decls = DeclEnv::from_file(file);
+    let mut uses = ImplLifetimeUses {
+        type_name,
+        names,
+        decls: &decls,
+        path_name: None,
+        error: None,
+    };
+    for item in &file.items {
+        match item {
+            Item::Struct(declaration) if declaration.ident == type_name => {
+                uses.visit_fields(&declaration.fields);
+            }
+            Item::Impl(imp) if inherent_self_ident(imp).is_some_and(|ident| ident == type_name) => {
+                uses.visit_type(&imp.self_ty);
+                for impl_item in &imp.items {
+                    let syn::ImplItem::Fn(method) = impl_item else {
+                        continue;
+                    };
+                    for input in &method.sig.inputs {
+                        uses.visit_fn_arg(input);
+                    }
+                    uses.visit_return_type(&method.sig.output);
+                    uses.visit_block(&method.block);
+                }
+            }
+            _ => {}
+        }
+    }
+    match uses.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Lifetimes of one impl, accepted when every use is a borrow or the impl's own type.
+struct ImplLifetimeUses<'a, 'src> {
+    type_name: &'a str,
+    names: &'a [String],
+    decls: &'a DeclEnv<'src>,
+    path_name: Option<String>,
+    error: Option<FrontendError>,
+}
+
+impl ImplLifetimeUses<'_, '_> {
+    fn owns(&self, lifetime: &syn::Lifetime) -> bool {
+        lifetime_is_parameter(lifetime, self.names)
+    }
+
+    fn argument_allowed(&self) -> bool {
+        self.path_name
+            .as_deref()
+            .is_some_and(|name| same_name(name, self.type_name) || name == "Self")
+    }
+
+    /// `Self` and the impl's own type are borrows of the type being erased.
+    fn borrow_ok(&self, ty: &Type) -> bool {
+        if is_borrowed_value(ty, self.decls) {
+            return true;
+        }
+        let Type::Path(path) = peel_type(ty) else {
+            return false;
+        };
+        if path.qself.is_some() || path.path.segments.len() != 1 {
+            return false;
+        }
+        let Some(segment) = path.path.segments.last() else {
+            return false;
+        };
+        if !same_name(&segment.ident.to_string(), self.type_name) && segment.ident != "Self" {
+            return false;
+        }
+        match &segment.arguments {
+            PathArguments::None => true,
+            PathArguments::AngleBracketed(args) => args.args.iter().all(
+                |arg| matches!(arg, GenericArgument::Lifetime(lifetime) if self.owns(lifetime)),
+            ),
+            PathArguments::Parenthesized(_) => false,
+        }
+    }
+
+    fn declared_lifetime_reason(name: &str) -> FrontendError {
+        unsupported(format!(
+            "a declared type with a lifetime parameter is outside this diagnosis; `{name}` has a lifetime parameter"
+        ))
+    }
+
+    fn argument_reason(&self) -> FrontendError {
+        if let Some(name) = &self.path_name
+            && self.decls.declaration_has_lifetime(name)
+        {
+            return Self::declared_lifetime_reason(name);
+        }
+        unsupported("lifetime parameters are unsupported")
+    }
+
+    fn borrow_reason(&self, ty: &Type) -> FrontendError {
+        if let Some(name) = plain_type_ident(ty)
+            && self.decls.declaration_has_lifetime(&name)
+        {
+            return Self::declared_lifetime_reason(&name);
+        }
+        unsupported("lifetime parameters are unsupported")
+    }
+
+    fn visit_fields(&mut self, fields: &syn::Fields) {
+        match fields {
+            syn::Fields::Named(named) => {
+                for field in &named.named {
+                    self.visit_type(&field.ty);
+                }
+            }
+            syn::Fields::Unnamed(unnamed) => {
+                for field in &unnamed.unnamed {
+                    self.visit_type(&field.ty);
+                }
+            }
+            syn::Fields::Unit => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ImplLifetimeUses<'_, '_> {
+    fn visit_receiver(&mut self, receiver: &'ast syn::Receiver) {
+        if self.error.is_some() {
+            return;
+        }
+        // syn stores `&'a mut self` again in `ty` as `&'a mut Self`.
+        self.visit_type(&receiver.ty);
+    }
+
+    fn visit_type(&mut self, ty: &'ast Type) {
+        if self.error.is_some() {
+            return;
+        }
+        let ty = peel_type(ty);
+        if let Type::Reference(reference) = ty {
+            if let Some(lifetime) = &reference.lifetime
+                && self.owns(lifetime)
+                && !self.borrow_ok(&reference.elem)
+            {
+                self.error = Some(self.borrow_reason(&reference.elem));
+                return;
+            }
+            self.visit_type(&reference.elem);
+            return;
+        }
+        syn::visit::visit_type(self, ty);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if self.error.is_some() {
+            return;
+        }
+        let previous = self.path_name.clone();
+        self.path_name = path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string());
+        syn::visit::visit_path(self, path);
+        self.path_name = previous;
+    }
+
+    fn visit_generic_argument(&mut self, argument: &'ast GenericArgument) {
+        if self.error.is_some() {
+            return;
+        }
+        if let GenericArgument::Lifetime(lifetime) = argument
+            && self.owns(lifetime)
+        {
+            if !self.argument_allowed() {
+                self.error = Some(self.argument_reason());
+            }
+            return;
+        }
+        syn::visit::visit_generic_argument(self, argument);
+    }
+
+    fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {
+        if self.error.is_some() {
+            return;
+        }
+        if self.owns(lifetime) {
+            self.error = Some(unsupported("lifetime parameters are unsupported"));
+        }
+    }
+
+    fn visit_label(&mut self, _label: &'ast syn::Label) {}
+}
+
+/// An inherent impl's type parameters, decided the way a free function's are.
+fn infer_impl_arguments(
+    file: &syn::File,
+    type_name: &str,
+    params: &[String],
+    tests: &str,
+) -> Result<HashMap<String, Type>, FrontendError> {
+    let mut infer = ImplInfer {
+        type_name,
+        params,
+        explicit: vec![Vec::new(); params.len()],
+        inferred: vec![Vec::new(); params.len()],
+        methods: method_opens(file, type_name, params),
+        structs: local_structs(file),
+        enums: enum_names_of(file),
+    };
+    infer.scan_source(tests, Scan::Tests)?;
+    infer.scan_items(&file.items, Scan::Embedded)?;
+    infer.finish()
+}
+
+fn method_opens(
+    file: &syn::File,
+    type_name: &str,
+    params: &[String],
+) -> HashMap<String, MethodOpen> {
+    let mut opens = HashMap::new();
+    for item in &file.items {
+        let Item::Impl(imp) = item else {
+            continue;
+        };
+        let Some(ident) = inherent_self_ident(imp) else {
+            continue;
+        };
+        if ident != type_name {
+            continue;
+        }
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            let name = method.sig.ident.to_string();
+            if opens.contains_key(&name) {
+                continue;
+            }
+            opens.insert(name, open_method(method, params));
+        }
+    }
+    opens
+}
+
+#[derive(Clone)]
+struct MethodOpen {
+    params: Vec<OpenTy>,
+    ret: OpenTy,
+}
+
+fn open_method(method: &syn::ImplItemFn, names: &[String]) -> MethodOpen {
+    let mut params = Vec::new();
+    for input in &method.sig.inputs {
+        let FnArg::Typed(typed) = input else {
+            continue;
+        };
+        params.push(open_value(&typed.ty, names));
+    }
+    let ret = match &method.sig.output {
+        ReturnType::Type(_, ty) => open_value(ty, names),
+        ReturnType::Default => OpenTy::Concrete,
+    };
+    MethodOpen { params, ret }
+}
+
+fn open_value(ty: &Type, names: &[String]) -> OpenTy {
+    open_ty(peel_ref_ty(ty), names)
+}
+
+fn peel_ref_ty(ty: &Type) -> &Type {
+    match peel_type(ty) {
+        Type::Reference(reference) => peel_ref_ty(&reference.elem),
+        other => other,
+    }
+}
+
+#[derive(Clone)]
+struct LocalStruct {
+    name: String,
+    params: Vec<String>,
+    fields: Vec<(String, Type)>,
+}
+
+fn local_structs(file: &syn::File) -> Vec<LocalStruct> {
+    let mut found = Vec::new();
+    for item in &file.items {
+        let Item::Struct(declaration) = item else {
+            continue;
+        };
+        let syn::Fields::Named(fields) = &declaration.fields else {
+            continue;
+        };
+        let mut params = Vec::new();
+        for param in &declaration.generics.params {
+            if let GenericParam::Type(param) = param {
+                params.push(param.ident.to_string());
+            }
+        }
+        let mut named = Vec::new();
+        for field in &fields.named {
+            let Some(ident) = &field.ident else {
+                continue;
+            };
+            named.push((ident.to_string(), field.ty.clone()));
+        }
+        found.push(LocalStruct {
+            name: declaration.ident.to_string(),
+            params,
+            fields: named,
+        });
+    }
+    found
+}
+
+fn enum_names_of(file: &syn::File) -> Vec<String> {
+    file.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Enum(declaration) => Some(declaration.ident.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+struct AssocCall<'a> {
+    type_args: Option<&'a syn::AngleBracketedGenericArguments>,
+    method: &'a syn::Ident,
+}
+
+struct ImplInfer<'a> {
+    type_name: &'a str,
+    params: &'a [String],
+    explicit: Vec<Vec<Evidence>>,
+    inferred: Vec<Vec<Evidence>>,
+    methods: HashMap<String, MethodOpen>,
+    structs: Vec<LocalStruct>,
+    enums: Vec<String>,
+}
+
+impl ImplInfer<'_> {
+    fn scan_source(&mut self, source: &str, scan: Scan) -> Result<(), FrontendError> {
+        let file = parse_file(source)?;
+        self.scan_items(&file.items, scan)
+    }
+
+    fn scan_items(&mut self, items: &[Item], scan: Scan) -> Result<(), FrontendError> {
+        for item in items {
+            match item {
+                Item::Fn(function) if scan == Scan::Tests || is_test_like(function) => {
+                    self.scan_function(function)?;
+                }
+                Item::Mod(module) => {
+                    let Some((_, inner)) = &module.content else {
+                        continue;
+                    };
+                    let inner_scan = if scan == Scan::Tests || is_test_module(module) {
+                        Scan::Tests
+                    } else {
+                        Scan::Embedded
+                    };
+                    self.scan_items(inner, inner_scan)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_function(&mut self, function: &ItemFn) -> Result<(), FrontendError> {
+        let mut env = param_bindings(function, &self.enums);
+        let mut receivers = HashSet::new();
+        for arg in &function.sig.inputs {
+            let FnArg::Typed(typed) = arg else {
+                continue;
+            };
+            let Some(name) = plain_ident(&typed.pat) else {
+                continue;
+            };
+            if self.adopt_type(&typed.ty)? {
+                receivers.insert(name.to_string());
+            }
+        }
+        self.walk_block(&function.block, &mut env, &mut receivers)
+    }
+
+    fn finish(&self) -> Result<HashMap<String, Type>, FrontendError> {
+        let mut substitution = HashMap::new();
+        for (index, name) in self.params.iter().enumerate() {
+            let canonical = resolve_param(name, &self.merged_evidence(index))?;
+            substitution.insert(name.clone(), parse_canonical(&canonical)?);
+        }
+        Ok(substitution)
+    }
+
+    fn merged_evidence(&self, index: usize) -> Vec<Evidence> {
+        let mut evidence = evidence_bucket(&self.explicit, index).to_vec();
+        let inferred = evidence_bucket(&self.inferred, index);
+        if evidence.is_empty() {
+            evidence.extend(inferred.iter().cloned());
+            return evidence;
+        }
+        for item in inferred {
+            if !matches!(item, Evidence::BareInt(_) | Evidence::OptionBareInt(_)) {
+                evidence.push(item.clone());
+            }
+        }
+        evidence
+    }
+
+    fn adopt_type(&mut self, ty: &Type) -> Result<bool, FrontendError> {
+        let Some(app) = type_application(ty, self.type_name) else {
+            return Ok(false);
+        };
+        if let TypeApp::Applied(args) = app {
+            self.record_type_args(args)?;
+        }
+        Ok(true)
+    }
+
+    fn record_type_args(
+        &mut self,
+        args: &syn::AngleBracketedGenericArguments,
+    ) -> Result<(), FrontendError> {
+        if args
+            .args
+            .iter()
+            .any(|arg| !matches!(arg, GenericArgument::Lifetime(_) | GenericArgument::Type(_)))
+        {
+            return Ok(());
+        }
+        let mut types = Vec::new();
+        for arg in &args.args {
+            if let GenericArgument::Type(ty) = arg {
+                types.push(ty);
+            }
+        }
+        if types.len() != self.params.len() {
+            return Err(unsupported(format!(
+                "struct `{}` requires {} type argument(s)",
+                self.type_name,
+                self.params.len()
+            )));
+        }
+        for (index, ty) in types.iter().enumerate() {
+            let shape = shape_of_type(ty, &self.enums);
+            let Some(evidence) = noted(&shape, self.params)? else {
+                continue;
+            };
+            if let Some(bucket) = self.explicit.get_mut(index) {
+                bucket.push(evidence);
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_block(
+        &mut self,
+        block: &syn::Block,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        for statement in &block.stmts {
+            self.walk_stmt(statement, env, receivers)?;
+        }
+        Ok(())
+    }
+
+    fn walk_stmt(
+        &mut self,
+        statement: &Stmt,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        match statement {
+            Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    self.walk_expr(&init.expr, env, receivers)?;
+                }
+                let bound = plain_ident(&local.pat).map(ToString::to_string);
+                let is_receiver = if let Some(ty) = ascription_type(&local.pat) {
+                    self.adopt_type(ty)?
+                } else {
+                    local
+                        .init
+                        .as_ref()
+                        .is_some_and(|init| self.expr_builds_receiver(&init.expr, receivers))
+                };
+                bind_local(local, env, &self.enums);
+                if let Some(name) = bound {
+                    if is_receiver {
+                        receivers.insert(name);
+                    } else {
+                        receivers.remove(&name);
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Expr(expr, _) => self.walk_expr(expr, env, receivers),
+            Stmt::Macro(statement) if statement.attrs.is_empty() => {
+                self.walk_macro(&statement.mac, env, receivers)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn walk_expr(
+        &mut self,
+        expr: &RustExpr,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        let expr = strip(expr);
+        match expr {
+            RustExpr::Call(call) => {
+                self.note_associated(call, env)?;
+                for arg in &call.args {
+                    self.walk_expr(arg, env, receivers)?;
+                }
+                Ok(())
+            }
+            RustExpr::MethodCall(call) => {
+                self.note_method(call, env, receivers)?;
+                self.walk_expr(&call.receiver, env, receivers)?;
+                for arg in &call.args {
+                    self.walk_expr(arg, env, receivers)?;
+                }
+                Ok(())
+            }
+            RustExpr::Macro(invocation) if invocation.attrs.is_empty() => {
+                self.walk_macro(&invocation.mac, env, receivers)
+            }
+            RustExpr::Unary(unary) => self.walk_expr(&unary.expr, env, receivers),
+            RustExpr::Binary(binary) => {
+                self.walk_expr(&binary.left, env, receivers)?;
+                self.walk_expr(&binary.right, env, receivers)
+            }
+            RustExpr::Assign(assign) => {
+                self.walk_expr(&assign.left, env, receivers)?;
+                self.walk_expr(&assign.right, env, receivers)
+            }
+            RustExpr::Reference(reference) => self.walk_expr(&reference.expr, env, receivers),
+            RustExpr::Cast(cast) => self.walk_expr(&cast.expr, env, receivers),
+            RustExpr::Block(block) if block.label.is_none() => {
+                let mut inner_env = env.clone();
+                let mut inner_receivers = receivers.clone();
+                self.walk_block(&block.block, &mut inner_env, &mut inner_receivers)
+            }
+            RustExpr::If(if_expr) => self.walk_if(if_expr, env, receivers),
+            RustExpr::While(while_expr) => self.walk_while(while_expr, env, receivers),
+            RustExpr::Loop(loop_expr) => self.walk_loop(loop_expr, env, receivers),
+            RustExpr::ForLoop(for_loop) => self.walk_for(for_loop, env, receivers),
+            RustExpr::Match(match_expr) => self.walk_match(match_expr, env, receivers),
+            RustExpr::Array(array) => {
+                for element in &array.elems {
+                    self.walk_expr(element, env, receivers)?;
+                }
+                Ok(())
+            }
+            RustExpr::Tuple(tuple) => {
+                for element in &tuple.elems {
+                    self.walk_expr(element, env, receivers)?;
+                }
+                Ok(())
+            }
+            RustExpr::Index(index) => {
+                self.walk_expr(&index.expr, env, receivers)?;
+                self.walk_expr(&index.index, env, receivers)
+            }
+            RustExpr::Field(field) => self.walk_expr(&field.base, env, receivers),
+            RustExpr::Range(range) => {
+                if let Some(start) = &range.start {
+                    self.walk_expr(start, env, receivers)?;
+                }
+                if let Some(end) = &range.end {
+                    self.walk_expr(end, env, receivers)?;
+                }
+                Ok(())
+            }
+            RustExpr::Closure(closure) => self.walk_expr(&closure.body, env, receivers),
+            RustExpr::Let(let_expr) => self.walk_expr(&let_expr.expr, env, receivers),
+            RustExpr::Repeat(repeat) => self.walk_expr(&repeat.expr, env, receivers),
+            RustExpr::Return(ret) => {
+                if let Some(value) = &ret.expr {
+                    self.walk_expr(value, env, receivers)?;
+                }
+                Ok(())
+            }
+            RustExpr::Struct(literal) => {
+                for field in &literal.fields {
+                    self.walk_expr(&field.expr, env, receivers)?;
+                }
+                if let Some(rest) = &literal.rest {
+                    self.walk_expr(rest, env, receivers)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn walk_if(
+        &mut self,
+        if_expr: &syn::ExprIf,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&if_expr.cond, env, receivers)?;
+        let mut then_env = env.clone();
+        let mut then_receivers = receivers.clone();
+        self.walk_block(&if_expr.then_branch, &mut then_env, &mut then_receivers)?;
+        if let Some((_, else_branch)) = &if_expr.else_branch {
+            let mut else_env = env.clone();
+            let mut else_receivers = receivers.clone();
+            self.walk_expr(else_branch, &mut else_env, &mut else_receivers)?;
+        }
+        Ok(())
+    }
+
+    fn walk_while(
+        &mut self,
+        while_expr: &syn::ExprWhile,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&while_expr.cond, env, receivers)?;
+        let mut inner_env = env.clone();
+        let mut inner_receivers = receivers.clone();
+        self.walk_block(&while_expr.body, &mut inner_env, &mut inner_receivers)
+    }
+
+    fn walk_loop(
+        &mut self,
+        loop_expr: &syn::ExprLoop,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        let mut inner_env = env.clone();
+        let mut inner_receivers = receivers.clone();
+        self.walk_block(&loop_expr.body, &mut inner_env, &mut inner_receivers)
+    }
+
+    fn walk_for(
+        &mut self,
+        for_loop: &syn::ExprForLoop,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&for_loop.expr, env, receivers)?;
+        let mut inner_env = env.clone();
+        let mut inner_receivers = receivers.clone();
+        self.walk_block(&for_loop.body, &mut inner_env, &mut inner_receivers)
+    }
+
+    fn walk_match(
+        &mut self,
+        match_expr: &syn::ExprMatch,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        self.walk_expr(&match_expr.expr, env, receivers)?;
+        for arm in &match_expr.arms {
+            let mut arm_env = env.clone();
+            let mut arm_receivers = receivers.clone();
+            if let Some((_, guard)) = &arm.guard {
+                self.walk_expr(guard, &mut arm_env, &mut arm_receivers)?;
+            }
+            self.walk_expr(&arm.body, &mut arm_env, &mut arm_receivers)?;
+        }
+        Ok(())
+    }
+
+    fn walk_macro(
+        &mut self,
+        mac: &Macro,
+        env: &mut HashMap<String, Binding>,
+        receivers: &mut HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        let Ok(parsed) =
+            Punctuated::<RustExpr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+        else {
+            return Ok(());
+        };
+        let exprs: Vec<RustExpr> = parsed.into_iter().collect();
+        for expr in &exprs {
+            self.walk_expr(expr, env, receivers)?;
+        }
+        let name = mac
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string());
+        if matches!(name.as_deref(), Some("assert_eq" | "assert_ne"))
+            && let (Some(left), Some(right)) = (exprs.first(), exprs.get(1))
+        {
+            self.note_pair(left, right, env, receivers)?;
+        }
+        Ok(())
+    }
+
+    fn note_associated(
+        &mut self,
+        call: &ExprCall,
+        env: &HashMap<String, Binding>,
+    ) -> Result<(), FrontendError> {
+        let Some(found) = self.associated_call(call) else {
+            return Ok(());
+        };
+        if let Some(args) = found.type_args {
+            self.record_type_args(args)?;
+        }
+        let Some(open) = self.methods.get(&found.method.to_string()).cloned() else {
+            return Ok(());
+        };
+        self.constrain_args(&open.params, &call.args, env)
+    }
+
+    fn note_method(
+        &mut self,
+        call: &syn::ExprMethodCall,
+        env: &HashMap<String, Binding>,
+        receivers: &HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        if !call.attrs.is_empty() {
+            return Ok(());
+        }
+        let Some(name) = receiver_ident(&call.receiver) else {
+            return Ok(());
+        };
+        if !receivers.contains(&name) {
+            return Ok(());
+        }
+        let Some(open) = self.methods.get(&call.method.to_string()).cloned() else {
+            return Ok(());
+        };
+        self.constrain_args(&open.params, &call.args, env)
+    }
+
+    fn note_pair(
+        &mut self,
+        left: &RustExpr,
+        right: &RustExpr,
+        env: &HashMap<String, Binding>,
+        receivers: &HashSet<String>,
+    ) -> Result<(), FrontendError> {
+        let decided = vec![false; self.params.len()];
+        if let Some(ret) = self.call_return(left, receivers) {
+            let shape = shape_of_expr(right, env, &self.enums, 0)?;
+            self.constrain(&ret, &shape, &decided)?;
+        }
+        if let Some(ret) = self.call_return(right, receivers) {
+            let shape = shape_of_expr(left, env, &self.enums, 0)?;
+            self.constrain(&ret, &shape, &decided)?;
+        }
+        Ok(())
+    }
+
+    fn constrain_args(
+        &mut self,
+        params: &[OpenTy],
+        args: &Punctuated<RustExpr, Token![,]>,
+        env: &HashMap<String, Binding>,
+    ) -> Result<(), FrontendError> {
+        let decided = vec![false; self.params.len()];
+        for (arg, slot) in args.iter().zip(params.iter()) {
+            let shape = shape_of_expr(arg, env, &self.enums, 0)?;
+            self.constrain(slot, &shape, &decided)?;
+        }
+        Ok(())
+    }
+
+    fn associated_call<'a>(&self, call: &'a ExprCall) -> Option<AssocCall<'a>> {
+        if !call.attrs.is_empty() {
+            return None;
+        }
+        let RustExpr::Path(func) = strip(&call.func) else {
+            return None;
+        };
+        if func.qself.is_some() || func.path.segments.len() != 2 {
+            return None;
+        }
+        let mut segments = func.path.segments.iter();
+        let type_segment = segments.next()?;
+        let method_segment = segments.next()?;
+        if !same_name(&type_segment.ident.to_string(), self.type_name) {
+            return None;
+        }
+        let type_args = match &type_segment.arguments {
+            PathArguments::None => None,
+            PathArguments::AngleBracketed(args) => Some(args),
+            PathArguments::Parenthesized(_) => return None,
+        };
+        Some(AssocCall {
+            type_args,
+            method: &method_segment.ident,
+        })
+    }
+
+    fn call_return(&self, expr: &RustExpr, receivers: &HashSet<String>) -> Option<OpenTy> {
+        match strip(expr) {
+            RustExpr::MethodCall(call) => {
+                if !call.attrs.is_empty() {
+                    return None;
+                }
+                let name = receiver_ident(&call.receiver)?;
+                if !receivers.contains(&name) {
+                    return None;
+                }
+                self.methods
+                    .get(&call.method.to_string())
+                    .map(|open| open.ret.clone())
+            }
+            RustExpr::Call(call) => {
+                let found = self.associated_call(call)?;
+                self.methods
+                    .get(&found.method.to_string())
+                    .map(|open| open.ret.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_builds_receiver(&self, expr: &RustExpr, receivers: &HashSet<String>) -> bool {
+        match strip(expr) {
+            RustExpr::Call(call) => self.associated_call(call).is_some(),
+            RustExpr::Struct(literal) => literal
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| same_name(&segment.ident.to_string(), self.type_name)),
+            RustExpr::Reference(reference) => self.expr_builds_receiver(&reference.expr, receivers),
+            other => receiver_ident(other).is_some_and(|name| receivers.contains(&name)),
+        }
+    }
+
+    fn constrain(
+        &mut self,
+        open: &OpenTy,
+        shape: &Shape,
+        decided: &[bool],
+    ) -> Result<(), FrontendError> {
+        match open {
+            OpenTy::Concrete | OpenTy::Opaque => Ok(()),
+            OpenTy::Param(name) => {
+                let Some(index) = self.params.iter().position(|param| param == name) else {
+                    return Ok(());
+                };
+                if decided.get(index).is_some_and(|flag| *flag) {
+                    return Ok(());
+                }
+                if let Some(evidence) = noted(shape, self.params)?
+                    && let Some(bucket) = self.inferred.get_mut(index)
+                {
+                    bucket.push(evidence);
+                }
+                Ok(())
+            }
+            OpenTy::Option(inner) => match shape {
+                Shape::Option(inner_shape) => self.constrain(inner, inner_shape, decided),
+                _ => Ok(()),
+            },
+            OpenTy::Apply { name, args } => self.constrain_apply(name, args, shape, decided),
+        }
+    }
+
+    fn constrain_apply(
+        &mut self,
+        name: &str,
+        args: &[OpenTy],
+        shape: &Shape,
+        decided: &[bool],
+    ) -> Result<(), FrontendError> {
+        let Shape::Struct {
+            name: literal_name,
+            fields: literal_fields,
+        } = shape
+        else {
+            return Ok(());
+        };
+        if literal_name != name {
+            return Ok(());
+        }
+        let Some(decl) = self.structs.iter().find(|decl| decl.name == name).cloned() else {
+            return Ok(());
+        };
+        if decl.params.len() != args.len() {
+            return Ok(());
+        }
+        for (field_name, field_ty) in &decl.fields {
+            let Some((_, field_shape)) = literal_fields
+                .iter()
+                .find(|(literal_field, _)| literal_field == field_name)
+            else {
+                continue;
+            };
+            let opened = open_in_struct(field_ty, &decl.params, args, self.params);
+            self.constrain(&opened, field_shape, decided)?;
+        }
+        Ok(())
+    }
+}
+
+fn evidence_bucket(buckets: &[Vec<Evidence>], index: usize) -> &[Evidence] {
+    match buckets.get(index) {
+        Some(bucket) => bucket.as_slice(),
+        None => &[],
+    }
+}
+
+enum TypeApp<'a> {
+    Bare,
+    Applied(&'a syn::AngleBracketedGenericArguments),
+}
+
+fn type_application<'a>(ty: &'a Type, type_name: &str) -> Option<TypeApp<'a>> {
+    let ty = peel_ref_ty(ty);
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.leading_colon.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.first()?;
+    if !same_name(&segment.ident.to_string(), type_name) {
+        return None;
+    }
+    match &segment.arguments {
+        PathArguments::None => Some(TypeApp::Bare),
+        PathArguments::AngleBracketed(args) => Some(TypeApp::Applied(args)),
+        PathArguments::Parenthesized(_) => None,
+    }
+}
+
+fn ascription_type(pat: &Pat) -> Option<&Type> {
+    match pat {
+        Pat::Type(typed) => Some(&typed.ty),
+        Pat::Paren(inner) => ascription_type(&inner.pat),
+        Pat::Reference(inner) => ascription_type(&inner.pat),
+        _ => None,
+    }
+}
+
+fn receiver_ident(expr: &RustExpr) -> Option<String> {
+    match strip(expr) {
+        RustExpr::Reference(reference) => receiver_ident(&reference.expr),
+        other => simple_ident(other),
+    }
+}
+
+/// An inherent impl whose self type is one path segment.
+///
+/// An impl with type or lifetime parameters is included even when the self
+/// type carries arguments (`Store<K>`, `Counter<'a>`). Const parameters, a
+/// where clause with no type or lifetime parameter, and a self type that
+/// already names concrete arguments (`Store<i64>`) stay hidden.
 fn inherent_self_ident(imp: &syn::ItemImpl) -> Option<&syn::Ident> {
-    if imp.trait_.is_some() || impl_has_generics(imp) {
+    if imp.trait_.is_some() {
         return None;
     }
     let Type::Path(path) = imp.self_ty.as_ref() else {
@@ -2891,10 +4138,20 @@ fn inherent_self_ident(imp: &syn::ItemImpl) -> Option<&syn::Ident> {
         return None;
     }
     let segment = path.path.segments.first()?;
-    if !matches!(segment.arguments, PathArguments::None) {
+    if impl_has_type_or_lifetime(imp) {
+        return Some(&segment.ident);
+    }
+    if impl_has_generics(imp) || !matches!(segment.arguments, PathArguments::None) {
         return None;
     }
     Some(&segment.ident)
+}
+
+fn impl_has_type_or_lifetime(imp: &syn::ItemImpl) -> bool {
+    imp.generics
+        .params
+        .iter()
+        .any(|param| matches!(param, GenericParam::Type(_) | GenericParam::Lifetime(_)))
 }
 
 fn impl_has_generics(imp: &syn::ItemImpl) -> bool {
@@ -2933,6 +4190,37 @@ fn receiver_form(signature: &syn::Signature) -> ReceiverForm {
         ReceiverForm::Mut
     } else {
         ReceiverForm::Shared
+    }
+}
+
+/// The one self type `target` is an `&self` method on, honouring `type_filter`.
+///
+/// Mirrors the choice [`select_method`] makes, so the caller can
+/// specialize that type before selecting the method itself.
+fn one_method_type(
+    file: &syn::File,
+    target: &str,
+    type_filter: Option<&str>,
+) -> Result<String, FrontendError> {
+    let mut names: Vec<String> = Vec::new();
+    for (type_name, _) in method_refs(file, target) {
+        let name = type_name.to_string();
+        if type_filter.is_some_and(|wanted| !same_name(&name, wanted)) {
+            continue;
+        }
+        if !names.iter().any(|seen| same_name(seen, &name)) {
+            names.push(name);
+        }
+    }
+    match names.as_slice() {
+        [name] => Ok(name.clone()),
+        [] => Err(unsupported(format!(
+            "expected exactly one definition of `{target}`"
+        ))),
+        several => Err(unsupported(format!(
+            "method `{target}` is defined on several types ({}); pass --type to choose",
+            several.join(", ")
+        ))),
     }
 }
 

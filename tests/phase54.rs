@@ -29,8 +29,9 @@ fn diagnose(name: &str, type_name: &str, method: &str) -> StateAnalysis {
     let dir = case(name);
     let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
     let tests = fs::read_to_string(dir.join("tests.rs")).unwrap();
-    let (imp, target) = parse_state_implementation(&implementation, Some(type_name), method)
-        .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
+    let (imp, target) =
+        parse_state_implementation(&implementation, &tests, Some(type_name), method)
+            .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
     let set = parse_state_traces(&tests, &imp, target).unwrap();
     assert!(
         set.skipped.is_empty(),
@@ -101,7 +102,7 @@ fn a_custom_collection_is_an_abstract_map_with_first_get() {
 fn a_struct_outside_the_map_vocabulary_is_not_a_component() {
     let dir = case("custom-not-map");
     let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
-    let named = parse_state_implementation(&implementation, Some("Holder"), "bump")
+    let named = parse_state_implementation(&implementation, "", Some("Holder"), "bump")
         .expect_err("Counter is not a map component");
     let message = named.to_string();
     assert!(
@@ -110,7 +111,7 @@ fn a_struct_outside_the_map_vocabulary_is_not_a_component() {
         ),
         "{message}"
     );
-    let discovered = parse_state_implementation(&implementation, None, "bump")
+    let discovered = parse_state_implementation(&implementation, "", None, "bump")
         .expect_err("discovery should surface Holder's rejection");
     assert_eq!(discovered.to_string(), message);
 }
@@ -142,7 +143,7 @@ fn missing() {
     assert_eq!(db.get_current(), None);
 }
 ";
-    let (imp, target) = parse_state_implementation(source, Some("Db"), "get_current")
+    let (imp, target) = parse_state_implementation(source, tests, Some("Db"), "get_current")
         .expect("the type is a state type");
     let set = parse_state_traces(tests, &imp, target).unwrap();
     assert!(set.skipped.is_empty(), "{:?}", set.skipped);

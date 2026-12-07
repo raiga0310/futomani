@@ -306,14 +306,17 @@ impl Flag for u8 {
 }
 
 #[test]
-fn a_generic_impl_is_not_a_target() {
+fn a_generic_impl_is_a_target_since_phase57() {
+    // Phase 36 pinned generic impls out of discovery. Phase 57 (D74)
+    // reverses that pin on purpose: the impl is discovered, and its
+    // type parameters are decided from the tests at lowering time.
     let source = "\
 struct Wrap<T> { value: T }
 impl<T> Wrap<T> {
     fn flag(x: bool) -> bool { x }
 }
 ";
-    assert_eq!(associated_types(source, "flag"), Vec::<String>::new());
+    assert_eq!(associated_types(source, "flag"), ["Wrap"]);
 }
 
 #[test]

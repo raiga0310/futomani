@@ -49,7 +49,7 @@ fn diagnose_sources(
     type_name: &str,
     method: &str,
 ) -> (StateAnalysis, TraceSet) {
-    let (imp, target) = parse_state_implementation(implementation, Some(type_name), method)
+    let (imp, target) = parse_state_implementation(implementation, tests, Some(type_name), method)
         .unwrap_or_else(|error| panic!("{type_name}::{method} rejected: {error}"));
     let set = parse_state_traces(tests, &imp, target).expect("traces");
     let analysis = analyze_state(&imp, &imp.methods[target], &set);

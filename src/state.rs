@@ -919,8 +919,13 @@ fn unsupported(message: impl Into<String>) -> FrontendError {
 /// Returns an error when the type is not a state struct, a method uses
 /// types outside the state vocabulary, or the named method is not a
 /// readable method of the type.
-fn parse_state_type(source: &str, type_name: &str) -> Result<StateImpl, FrontendError> {
+fn parse_state_type(
+    source: &str,
+    type_name: &str,
+    tests: &str,
+) -> Result<StateImpl, FrontendError> {
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
+    let file = crate::frontend::specialize_named_type(&file, type_name, tests)?;
     parse_state_type_in(&file, type_name)
 }
 
@@ -1000,8 +1005,10 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
 
 /// Parses the target type and the named method from an implementation source.
 ///
-/// With no type name, the type is discovered: every struct in the file
-/// is tried, and the method must be readable on exactly one state type.
+/// A generic type is specialized from `tests` first, the way the other
+/// routes instantiate generics. With no type name, the type is discovered:
+/// every struct in the file is tried, and the method must be readable on
+/// exactly one state type.
 ///
 /// # Errors
 ///
@@ -1010,11 +1017,12 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
 /// the named method is not a readable method of the type.
 pub fn parse_state_implementation(
     source: &str,
+    tests: &str,
     type_name: Option<&str>,
     method_name: &str,
 ) -> Result<(StateImpl, usize), FrontendError> {
     if let Some(type_name) = type_name {
-        let imp = parse_state_type(source, type_name)?;
+        let imp = parse_state_type(source, type_name, tests)?;
         let target = imp
             .methods
             .iter()
@@ -1035,7 +1043,16 @@ pub fn parse_state_implementation(
         if parsed.iter().any(|imp| imp.type_name == name) {
             continue;
         }
-        match parse_state_type_in(&file, &name) {
+        let specialized = match crate::frontend::specialize_named_type(&file, &name, tests) {
+            Ok(specialized) => specialized,
+            Err(error) => {
+                if struct_declares_method(&file, &name, method_name) {
+                    declared_failures.push(error);
+                }
+                continue;
+            }
+        };
+        match parse_state_type_in(&specialized, &name) {
             Ok(imp) => parsed.push(imp),
             Err(error) if struct_declares_method(&file, &name, method_name) => {
                 declared_failures.push(error);
@@ -3389,7 +3406,13 @@ fn constructor_binding(stmt: &Stmt, imp: &StateImpl) -> Option<(String, Store)> 
     let Stmt::Local(local) = stmt else {
         return None;
     };
-    let Pat::Ident(ident) = &local.pat else {
+    // A type ascription (`let s: Store<i64> = ...`) wraps the binding;
+    // the constructor call itself names the type, so it is unwrapped.
+    let pat = match &local.pat {
+        Pat::Type(ascribed) => &ascribed.pat,
+        pat => pat,
+    };
+    let Pat::Ident(ident) = pat else {
         return None;
     };
     if ident.by_ref.is_some() {

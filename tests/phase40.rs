@@ -18,7 +18,7 @@ fn diagnose(name: &str, method: &str) -> StateAnalysis {
     let dir = case(name);
     let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
     let tests = fs::read_to_string(dir.join("tests.rs")).unwrap();
-    let (imp, target) = parse_state_implementation(&implementation, Some("Db"), method)
+    let (imp, target) = parse_state_implementation(&implementation, &tests, Some("Db"), method)
         .unwrap_or_else(|error| panic!("{name}: signature rejected: {error}"));
     let set = parse_state_traces(&tests, &imp, target).unwrap();
     assert!(
@@ -167,7 +167,7 @@ fn different() {
     assert_eq!(db.insert(\"a\".to_string(), 2), Some(1));
 }
 ";
-    let (imp, target) = parse_state_implementation(source, Some("Db"), "insert").unwrap();
+    let (imp, target) = parse_state_implementation(source, tests, Some("Db"), "insert").unwrap();
     let set = parse_state_traces(tests, &imp, target).unwrap();
     assert!(set.skipped.is_empty(), "{:?}", set.skipped);
     let analysis = analyze_state(&imp, &imp.methods[target], &set);
@@ -219,7 +219,7 @@ fn sealed_insert_keeps_the_old_value() {
     assert_eq!(db.get(1), Some(10));
 }
 ";
-    let (imp, target) = parse_state_implementation(source, Some("Db"), "insert").unwrap();
+    let (imp, target) = parse_state_implementation(source, tests, Some("Db"), "insert").unwrap();
     let set = parse_state_traces(tests, &imp, target).unwrap();
     assert!(set.skipped.is_empty(), "{:?}", set.skipped);
     let analysis = analyze_state(&imp, &imp.methods[target], &set);
@@ -278,7 +278,7 @@ fn grow_then_replace() {
     assert_eq!(db.insert(1, 20), Some(10));
 }
 ";
-    let (imp, target) = parse_state_implementation(source, Some("Db"), "insert").unwrap();
+    let (imp, target) = parse_state_implementation(source, tests, Some("Db"), "insert").unwrap();
     let set = parse_state_traces(tests, &imp, target).unwrap();
     assert!(set.skipped.is_empty(), "{:?}", set.skipped);
     let analysis = analyze_state(&imp, &imp.methods[target], &set);
@@ -320,7 +320,7 @@ fn wrong_len() {
     assert_eq!(db.len(), 2);
 }
 ";
-    let (imp, target) = parse_state_implementation(source, Some("Db"), "insert").unwrap();
+    let (imp, target) = parse_state_implementation(source, tests, Some("Db"), "insert").unwrap();
     let set = parse_state_traces(tests, &imp, target).unwrap();
     assert!(set.skipped.is_empty(), "{:?}", set.skipped);
     let analysis = analyze_state(&imp, &imp.methods[target], &set);
@@ -354,7 +354,7 @@ impl Db {
     }
 }
 ";
-    let error = parse_state_implementation(source, Some("Db"), "sync")
+    let error = parse_state_implementation(source, "", Some("Db"), "sync")
         .expect_err("a map observation is not a tracked scalar assignment");
     let message = error.to_string();
     assert!(

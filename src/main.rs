@@ -683,6 +683,7 @@ fn run_state(
     }
     let parsed = futomani::state::parse_state_implementation(
         implementation_source,
+        tests_source,
         type_name,
         &args.function,
     );
@@ -848,6 +849,7 @@ fn route_typed_file(
 ) -> RunResult {
     match futomani::state::parse_state_implementation(
         implementation_source,
+        tests_source,
         Some(type_name),
         &args.function,
     ) {
@@ -977,7 +979,12 @@ fn route_state_file(
     implementation_source: &str,
     tests_source: &str,
 ) -> Option<RunResult> {
-    match futomani::state::parse_state_implementation(implementation_source, None, &args.function) {
+    match futomani::state::parse_state_implementation(
+        implementation_source,
+        tests_source,
+        None,
+        &args.function,
+    ) {
         Ok((imp, target)) => {
             if let Some(set) = file_method_fallback(
                 args,
@@ -1092,6 +1099,20 @@ fn project_method_fallback(
 
 /// Routes method diagnosis across a whole project: with `--type`,
 /// the files defining that type with a readable target method; without,
+/// The sources of the mentioning files other than `file` itself, joined
+/// as the tests a generic state type is specialized from.
+fn other_sources(
+    mentioning: &[&futomani::project::ProjectFile],
+    file: &futomani::project::ProjectFile,
+) -> String {
+    mentioning
+        .iter()
+        .filter(|other| other.path != file.path)
+        .map(|other| other.source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// state discovery in every file, unless a free function claims the
 /// name first.
 fn route_state_project(
@@ -1120,7 +1141,13 @@ fn route_state_project(
     )> = Vec::new();
     let mut blocked_state: Option<String> = None;
     for file in &mentioning {
-        match futomani::state::parse_state_implementation(&file.source, None, &args.function) {
+        let tests = other_sources(&mentioning, file);
+        match futomani::state::parse_state_implementation(
+            &file.source,
+            &tests,
+            None,
+            &args.function,
+        ) {
             Ok((imp, target)) => {
                 if candidates
                     .iter()
@@ -1190,8 +1217,10 @@ fn route_typed_project(
     let mut struct_error: Option<String> = None;
     let mut blocked_state: Option<String> = None;
     for file in mentioning {
+        let tests = other_sources(mentioning, file);
         match futomani::state::parse_state_implementation(
             &file.source,
+            &tests,
             Some(type_name),
             &args.function,
         ) {

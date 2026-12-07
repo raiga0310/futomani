@@ -37,7 +37,7 @@ fn diagnose(name: &str) -> (StateAnalysis, TraceSet) {
 
 fn diagnose_sources(implementation: &str, tests: &str) -> (StateAnalysis, TraceSet) {
     let (imp, target) =
-        parse_state_implementation(implementation, Some("Counter"), "reset_if_high")
+        parse_state_implementation(implementation, tests, Some("Counter"), "reset_if_high")
             .unwrap_or_else(|error| panic!("Counter::reset_if_high rejected: {error}"));
     let set = parse_state_traces(tests, &imp, target).unwrap();
     let analysis = analyze_state(&imp, &imp.methods[target], &set);

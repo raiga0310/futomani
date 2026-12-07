@@ -4,6 +4,26 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.60.0 — 2026-12-07
+
+- Methods in generic and lifetime-parameterized impl blocks are
+  discovered as targets. Before lowering, the impl's type is
+  specialized from the tests: type parameters take the concrete
+  types the tests use, and a parameter the tests do not determine
+  is refused with the same reason a free function gets. Trait
+  bounds are not evaluated. Lifetimes that only borrow are erased.
+  Const parameters, lifetime bounds, and where clauses that mention
+  lifetimes are refused with their own reasons.
+- The state route specializes a generic state type the same way
+  before reading it, so a `Store<K>` whose tests pin `K` is a state
+  type. `parse_state_implementation` now takes the tests source for
+  this. A test binding with a type ascription
+  (`let s: Store<i64> = Store::new()`) is read as a constructor
+  binding.
+- Discovery reversing a Phase 36 pin is deliberate: a generic impl
+  is now a target, and only fails later, with a reason that names
+  the method's own shape, when its parameters stay undetermined.
+
 ## 0.59.0 — 2026-12-07
 
 - A state method whose return is a shape of scalar fields and arguments

@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::contract::{DiagnosticStatus, TestCase};
 use crate::depend::{self, IndexPlan};
 use crate::ir::{
-    Arith, Body, CmpOp, ElementPred, Expr, FloatPoint, PayloadNest, PayloadSide, QuantKind,
-    RecordForm, RemKind, Signature, TagKind, Ty, Value, ValueExpr, arith_is_constant,
-    enum_field_value, render_arith, render_element_pred, render_sequence,
+    Arith, ArithOp, Body, CmpOp, ElementPred, Expr, FloatPoint, PayloadNest, PayloadSide,
+    QuantKind, RecordForm, RemKind, Signature, TagKind, Ty, Value, ValueExpr, arith_is_constant,
+    enum_field_value, integer_type_bounds, render_arith, render_element_pred, render_sequence,
 };
 use crate::semantics::eval;
 use crate::slice::{self, LenRange, QuantNeed, QuantState, SliceProjection};
@@ -216,7 +216,309 @@ pub(crate) fn diagnose(
             .notes
             .push(DOMAIN_EXCLUSION.to_owned());
     }
+    if diagnosis.decomposition.complete {
+        diagnosis
+            .decomposition
+            .notes
+            .extend(overflow_notes(signature, body, &model));
+    }
     diagnosis
+}
+
+/// Notes for source arithmetic that can leave its operand type inside a cell.
+///
+/// The cell's success or failure stays the mathematical integer result.
+/// [`Arith::Wide`] is the method-lowered carrier and is not a source operator.
+fn overflow_notes(signature: &Signature, body: &Body, model: &Model) -> Vec<String> {
+    let Body::Valued(expr) = body else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for cell in &model.cells {
+        let ranges = param_ranges(model, cell);
+        let mut expressions = Vec::new();
+        collect_live_overflows(
+            expr,
+            &cell.representative,
+            signature,
+            &ranges,
+            &mut expressions,
+        );
+        if expressions.is_empty() {
+            continue;
+        }
+        let listed = expressions
+            .iter()
+            .map(|text| format!("`{text}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        notes.push(format!(
+            "{}: {listed} can overflow in this range",
+            cell.label
+        ));
+    }
+    notes
+}
+
+fn param_ranges(model: &Model, cell: &ProductCell) -> BTreeMap<usize, (i128, i128)> {
+    let mut ranges = BTreeMap::new();
+    for (position, chosen) in cell.axis_index.iter().enumerate() {
+        if *chosen == INACTIVE {
+            continue;
+        }
+        let Some(axis) = model.axes.get(position) else {
+            continue;
+        };
+        let Some(axis_cell) = axis.cells.get(*chosen) else {
+            continue;
+        };
+        match (&axis.source, &axis_cell.kind) {
+            (AxisSource::Param(param), AxisKind::Integer { interval, .. }) => {
+                let Some(span) = axis.span else {
+                    continue;
+                };
+                let Some(bounds) = closed_bounds(*interval, span) else {
+                    continue;
+                };
+                ranges.entry(*param).or_insert(bounds);
+            }
+            (AxisSource::Zone { params, spans, .. }, AxisKind::Zone { intervals, .. }) => {
+                for ((param, span), interval) in params.iter().zip(spans).zip(intervals) {
+                    let Some(bounds) = closed_bounds(*interval, *span) else {
+                        continue;
+                    };
+                    ranges.entry(*param).or_insert(bounds);
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
+
+fn collect_live_overflows(
+    expr: &ValueExpr,
+    inputs: &[Value],
+    signature: &Signature,
+    ranges: &BTreeMap<usize, (i128, i128)>,
+    found: &mut Vec<String>,
+) {
+    match expr {
+        ValueExpr::Const(_) | ValueExpr::Param(_) => {}
+        ValueExpr::Arith(arith) => collect_arith_overflows(arith, signature, ranges, found),
+        ValueExpr::If(condition, then_branch, else_branch) => {
+            let branch = if eval(condition, inputs) {
+                then_branch
+            } else {
+                else_branch
+            };
+            collect_live_overflows(branch, inputs, signature, ranges, found);
+        }
+        ValueExpr::Seq(elements) => {
+            for element in elements {
+                collect_live_overflows(element, inputs, signature, ranges, found);
+            }
+        }
+        ValueExpr::Record { fields, .. } => {
+            for (_, field) in fields {
+                collect_live_overflows(field, inputs, signature, ranges, found);
+            }
+        }
+        ValueExpr::Ctor { payload, .. } => {
+            collect_live_overflows(payload, inputs, signature, ranges, found);
+        }
+        ValueExpr::EnumCtor { payloads, .. } => {
+            for payload in payloads {
+                collect_live_overflows(payload, inputs, signature, ranges, found);
+            }
+        }
+    }
+}
+
+fn collect_arith_overflows(
+    arith: &Arith,
+    signature: &Signature,
+    ranges: &BTreeMap<usize, (i128, i128)>,
+    found: &mut Vec<String>,
+) {
+    match arith {
+        Arith::Wide(_) | Arith::Lit(_) | Arith::Param(_) => {}
+        Arith::Neg(inner) => {
+            collect_arith_overflows(inner, signature, ranges, found);
+            if neg_can_overflow(inner, signature, ranges) {
+                push_overflow(found, render_arith(arith, signature.params()));
+            }
+        }
+        Arith::Bin(op, left, right) => {
+            collect_arith_overflows(left, signature, ranges, found);
+            collect_arith_overflows(right, signature, ranges, found);
+            if matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
+                && bin_can_overflow(*op, left, right, signature, ranges)
+            {
+                push_overflow(found, render_arith(arith, signature.params()));
+            }
+        }
+    }
+}
+
+fn push_overflow(found: &mut Vec<String>, text: String) {
+    if !found.iter().any(|held| held == &text) {
+        found.push(text);
+    }
+}
+
+fn neg_can_overflow(
+    inner: &Arith,
+    signature: &Signature,
+    ranges: &BTreeMap<usize, (i128, i128)>,
+) -> bool {
+    let Some(limits) = carrier_limits(inner, signature) else {
+        return false;
+    };
+    let Some((lo, hi)) = arith_interval(inner, ranges) else {
+        return false;
+    };
+    match (hi.checked_neg(), lo.checked_neg()) {
+        (Some(neg_lo), Some(neg_hi)) => exceeds(neg_lo, neg_hi, limits),
+        _ => true,
+    }
+}
+
+fn bin_can_overflow(
+    op: ArithOp,
+    left: &Arith,
+    right: &Arith,
+    signature: &Signature,
+    ranges: &BTreeMap<usize, (i128, i128)>,
+) -> bool {
+    let whole = Arith::Bin(op, Box::new(left.clone()), Box::new(right.clone()));
+    let Some(limits) = carrier_limits(&whole, signature) else {
+        return false;
+    };
+    let (Some((left_lo, left_hi)), Some((right_lo, right_hi))) =
+        (arith_interval(left, ranges), arith_interval(right, ranges))
+    else {
+        return false;
+    };
+    match op {
+        ArithOp::Add => match (left_lo.checked_add(right_lo), left_hi.checked_add(right_hi)) {
+            (Some(lo), Some(hi)) => exceeds(lo, hi, limits),
+            _ => true,
+        },
+        ArithOp::Sub => match (left_lo.checked_sub(right_hi), left_hi.checked_sub(right_lo)) {
+            (Some(lo), Some(hi)) => exceeds(lo, hi, limits),
+            _ => true,
+        },
+        ArithOp::Mul => mul_exceeds(left_lo, left_hi, right_lo, right_hi, limits),
+        ArithOp::Div | ArithOp::Rem => false,
+    }
+}
+
+fn mul_exceeds(
+    left_lo: i128,
+    left_hi: i128,
+    right_lo: i128,
+    right_hi: i128,
+    limits: crate::ir::IntLimits,
+) -> bool {
+    let corners = [
+        left_lo.checked_mul(right_lo),
+        left_lo.checked_mul(right_hi),
+        left_hi.checked_mul(right_lo),
+        left_hi.checked_mul(right_hi),
+    ];
+    if corners.iter().any(Option::is_none) {
+        return true;
+    }
+    let mut lo = i128::MAX;
+    let mut hi = i128::MIN;
+    for corner in corners.into_iter().flatten() {
+        lo = lo.min(corner);
+        hi = hi.max(corner);
+    }
+    exceeds(lo, hi, limits)
+}
+
+fn exceeds(lo: i128, hi: i128, limits: crate::ir::IntLimits) -> bool {
+    let Some(max) = limits.max else {
+        return lo < limits.min;
+    };
+    lo < limits.min || hi > max
+}
+
+fn carrier_limits(arith: &Arith, signature: &Signature) -> Option<crate::ir::IntLimits> {
+    if let Some(index) = first_arith_param(arith) {
+        return int_ty_limits(signature.param_types().get(index)?);
+    }
+    int_ty_limits(signature.return_ty()).or_else(|| match signature.return_ty() {
+        Ty::Option(inner) => int_ty_limits(inner),
+        _ => None,
+    })
+}
+
+fn int_ty_limits(ty: &Ty) -> Option<crate::ir::IntLimits> {
+    let Ty::Int { name, .. } = ty else {
+        return None;
+    };
+    integer_type_bounds(name)
+}
+
+fn first_arith_param(arith: &Arith) -> Option<usize> {
+    match arith {
+        Arith::Param(index) => Some(*index),
+        Arith::Wide(inner) | Arith::Neg(inner) => first_arith_param(inner),
+        Arith::Bin(_, left, right) => first_arith_param(left).or_else(|| first_arith_param(right)),
+        Arith::Lit(_) => None,
+    }
+}
+
+fn arith_interval(arith: &Arith, ranges: &BTreeMap<usize, (i128, i128)>) -> Option<(i128, i128)> {
+    match arith {
+        Arith::Wide(inner) => arith_interval(inner, ranges),
+        Arith::Lit(value) => Some((*value, *value)),
+        Arith::Param(index) => ranges.get(index).copied(),
+        Arith::Neg(inner) => {
+            let (lo, hi) = arith_interval(inner, ranges)?;
+            Some((hi.checked_neg()?, lo.checked_neg()?))
+        }
+        Arith::Bin(op, left, right) => {
+            let (left_lo, left_hi) = arith_interval(left, ranges)?;
+            let (right_lo, right_hi) = arith_interval(right, ranges)?;
+            match op {
+                ArithOp::Add => Some((
+                    left_lo.checked_add(right_lo)?,
+                    left_hi.checked_add(right_hi)?,
+                )),
+                ArithOp::Sub => Some((
+                    left_lo.checked_sub(right_hi)?,
+                    left_hi.checked_sub(right_lo)?,
+                )),
+                ArithOp::Mul => mul_interval(left_lo, left_hi, right_lo, right_hi),
+                ArithOp::Div | ArithOp::Rem => None,
+            }
+        }
+    }
+}
+
+fn mul_interval(
+    left_lo: i128,
+    left_hi: i128,
+    right_lo: i128,
+    right_hi: i128,
+) -> Option<(i128, i128)> {
+    let corners = [
+        left_lo.checked_mul(right_lo)?,
+        left_lo.checked_mul(right_hi)?,
+        left_hi.checked_mul(right_lo)?,
+        left_hi.checked_mul(right_hi)?,
+    ];
+    let mut lo = i128::MAX;
+    let mut hi = i128::MIN;
+    for corner in corners {
+        lo = lo.min(corner);
+        hi = hi.max(corner);
+    }
+    Some((lo, hi))
 }
 
 fn index_plans_exclude(signature: &Signature, body: &Body) -> bool {

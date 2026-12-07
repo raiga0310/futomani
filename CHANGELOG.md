@@ -4,6 +4,36 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.56.0 — 2026-12-07
+
+- An integer axis, including a field or an enum payload, is closed to
+  its type's `[MIN, MAX]`. Unsigned types start at 0. `usize` is
+  `0..=u64::MAX` and `isize` is `i64::MIN..=i64::MAX`. That 64-bit width
+  is a model choice: the carrier is `i128`, and a 32-bit target is not
+  modeled separately. A domain with no cut names both ends. A comparison
+  that stops short of the end still prints an open label (`n >= 100`).
+  `u128` and `i128` stay unsupported.
+- Source `+`, `-`, `*`, and unary `-` that can leave the operand type
+  inside a cell are reported as a note. The cell's mathematical result
+  does not change, and the cell is not split. `inc` (`x + 1` on `i32`)
+  stays 1 cell. Partition is Satisfied. The note is
+  ``x (any): `(x + 1)` can overflow in this range``.
+- `wrapping_`, `checked_`, and `saturating_` `add`, `sub`, and `mul`
+  with one literal argument are lowered. A factor that needs more than
+  64 affine pieces is an extraction limit naming the count and the limit.
+  `bump` (`u8::wrapping_add(1)`) is 2 cells, `(x + 1)` and `(x + -255)`,
+  and every check is Satisfied. The wrap is not an overflow note.
+- `inc_checked` (`i32::checked_add(1)`) splits `Some((x + 1))` from
+  `None` at `i32::MAX`. Tests at `0` and `i32::MAX` leave Partition
+  Violated: `2147483646` points between them are unwitnessed. A test at
+  `i32::MAX - 1` makes that check Satisfied. The fixture's "every check
+  Satisfied" is not claimed.
+- `is_max` (`x == i32::MAX`), with tests at `MAX` and `MAX - 1`, is 2
+  cells and every check is Satisfied. `is_zero` (`x == 0` on `usize`)
+  is 2 cells and every check is Satisfied. The type end is the boundary
+  the body's comparison already draws; points outside the type are not
+  required.
+
 ## 0.55.0 — 2026-12-07
 
 - A free-function call in a Boolean or valued body is inlined one level

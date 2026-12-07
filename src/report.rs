@@ -12,6 +12,7 @@ use crate::analyzer::{
     SufficiencyEvidence,
 };
 use crate::contract::{DiagnosticStatus, summarize_skipped};
+use crate::depend::DOMAIN_EXCLUSION;
 use crate::execute::{CandidateAgreement, ExecutionSection, PointOutcome, TestedPoint};
 use crate::ir::{Signature, Ty, Value};
 
@@ -547,6 +548,7 @@ fn write_analysis_header(
             format_args!(" {}", decomposition_line(analysis))
         )
     )?;
+    write_model_notes(out, analysis, style)?;
     if !meta.domains.is_empty() {
         let domains = meta
             .domains
@@ -583,6 +585,25 @@ fn write_analysis_header(
             " the implementation's cell decomposition"
         )
     )
+}
+
+/// Prints factual notes other than the slice-domain exclusion and the
+/// extraction tags, which the checks already quote.
+fn write_model_notes(
+    out: &mut impl Write,
+    analysis: &Analysis,
+    style: TextStyle,
+) -> io::Result<()> {
+    for note in &analysis.decomposition.notes {
+        if note == DOMAIN_EXCLUSION
+            || note.starts_with("抽出の限界:")
+            || note.starts_with("読めたが未決定:")
+        {
+            continue;
+        }
+        writeln!(out, "{}", style.metadata("Note:", format_args!(" {note}")))?;
+    }
+    Ok(())
 }
 
 fn decomposition_line(analysis: &Analysis) -> String {

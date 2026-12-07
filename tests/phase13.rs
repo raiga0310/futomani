@@ -2,7 +2,9 @@
 //!
 //! The four acceptance cases live under `tests/fixtures/phase13-wishlist`.
 //! JSON keeps an `i64` as a number and writes a wider integer as a
-//! decimal string. `usize` reports never name a type maximum.
+//! decimal string. A comparison that does not reach the end of `usize`
+//! does not print the type maximum. A `usize` domain with no cut names
+//! both ends of the 64-bit model, including `u64::MAX`.
 
 use std::{
     fs,
@@ -175,7 +177,7 @@ fn execute_report(name: &str, function: &str) -> Value {
 }
 
 #[test]
-fn unbounded_usize_is_reported_without_inventing_a_maximum() {
+fn a_usize_with_no_cuts_names_both_ends_of_the_64_bit_model() {
     let dir = std::env::temp_dir().join("futomani-phase13-unclaimed");
     fs::create_dir_all(&dir).expect("temp dir");
     let implementation = dir.join("impl.rs");
@@ -184,12 +186,24 @@ fn unbounded_usize_is_reported_without_inventing_a_maximum() {
     fs::write(&tests, "#[test]\nfn t() { let _ = 1; }\n").expect("tests");
     let text = run(&implementation, &tests, "bare", "text", false);
     assert!(
-        text.contains(
-            "parameter `n` is `usize`, whose upper bound this tool does not claim, and no precondition or literal bounds it"
-        ),
+        text.contains("Decomposition: 1 cells (extraction complete)"),
         "{text}"
     );
-    assert!(!text.contains(USIZE_MAX_TEXT), "{text}");
+    assert!(
+        text.contains(&format!("n in {{0, {USIZE_MAX_TEXT}}}")),
+        "{text}"
+    );
+    assert!(text.contains("B1. Type determination: Violated"), "{text}");
+    assert!(text.contains("Unwitnessed cell: n (any)"), "{text}");
+    assert!(text.contains("Suggested input: bare(0)"), "{text}");
+    assert!(
+        text.contains("B2. Coordinate determination: Satisfied"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("whose upper bound this tool does not claim"),
+        "{text}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

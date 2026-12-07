@@ -538,6 +538,7 @@ pub fn eval_arith(arith: &Arith, inputs: &[Value]) -> Result<i128, String> {
                 .checked_neg()
                 .ok_or_else(|| format!("arithmetic overflow evaluating the negation of {value}"))
         }
+        Arith::Wide(inner) => eval_arith(inner, inputs),
         Arith::Bin(op, left, right) => {
             let left = eval_arith(left, inputs)?;
             let right = eval_arith(right, inputs)?;

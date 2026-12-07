@@ -319,10 +319,10 @@ Each parameter is an axis, and a cell is one choice from every axis.
 - `bool`, `Option<bool>`, and an enum contribute one cell per value, even
   when the body never mentions the parameter.
 - An integer axis is split at the flip points of the body's ordering and
-  equality comparisons. Open ends of the type range stay open (`age < 18`);
-  a stated precondition closes them. `usize` has no claimed maximum, so
-  its top interval stays open (`n >= 100`) and the report never states a
-  maximum for the type.
+  equality comparisons. An unstated top stays open in the label
+  (`age < 18`, `n >= 100`); a stated precondition closes it. `usize` and
+  `isize` are the 64-bit ranges `0..=u64::MAX` and `i64::MIN..=i64::MAX`.
+  A domain with no cut names both ends, including that maximum.
 - A remainder predicate (`%` or `rem_euclid`) groups residues by the
   pattern of remainders. The period is the least common multiple of the
   moduli. Ordering and remainder on the same parameter keep a cell only
@@ -384,7 +384,7 @@ name every value.
 | Type | Support | Notes |
 | --- | --- | --- |
 | `bool` | ✓ | |
-| Integers `i8`–`i64`, `isize`, `u8`–`u64`, `usize` | ✓ | Domain from a precondition guard or the type's range, cut by the body's comparisons. `u128` and `i128` are ✗ |
+| Integers `i8`–`i64`, `isize`, `u8`–`u64`, `usize` | ✓ | Domain from a precondition guard or the type's range, cut by the body's comparisons. `usize` and `isize` use 64-bit ranges. `u128` and `i128` are ✗ |
 | `f32`, `f64` | Limited | Equality only: points are the finite literals the body names with `==` or `!=`, plus one "other" region. Ordering, arithmetic, casts, and method calls are extraction limits |
 | `char` | ✓ | Lowered onto the integer axis by code point |
 | `&str`, `String` | Limited | Compared only with string literals. Any other observation (`len`, `starts_with`, `chars`, …) is an extraction limit |
@@ -464,7 +464,7 @@ is `i32`, or `i64` when any unsuffixed literal for that parameter is
 outside `i32`. Unsigned types are used only when a suffix, ascription,
 or turbofish names one. `u128` and `i128` are not accepted: the
 successor of a cut at their maximum does not fit in the `i128` carrier.
-`usize` is accepted, and its upper bound is not claimed. The calls must agree on a single instantiation.
+`usize` and `isize` are accepted and modeled as 64-bit ranges (`0..=u64::MAX` and `i64::MIN..=i64::MAX`). The calls must agree on a single instantiation.
 The report shows the generic declaration and the concrete signature that
 was diagnosed. Lifetime parameters, const generics, and a `where` clause
 that mentions a lifetime stay unsupported.

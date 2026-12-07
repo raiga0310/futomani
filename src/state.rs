@@ -3020,7 +3020,7 @@ fn expr_param(expr: &ScalarExpr) -> Option<usize> {
 fn arith_param(arith: &Arith) -> Option<usize> {
     match arith {
         Arith::Param(index) => Some(*index),
-        Arith::Neg(inner) => arith_param(inner),
+        Arith::Neg(inner) | Arith::Wide(inner) => arith_param(inner),
         Arith::Bin(_, left, right) => arith_param(left).or_else(|| arith_param(right)),
         Arith::Lit(_) => None,
     }

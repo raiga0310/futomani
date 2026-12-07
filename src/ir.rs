@@ -330,6 +330,10 @@ impl IntLimits {
 }
 
 /// The value range of a supported integer type name.
+///
+/// `isize` uses the `i64` range and `usize` uses the `u64` range. That
+/// 64-bit width is a model choice (D70): the carrier is `i128`, and a
+/// 32-bit target is not modeled separately.
 #[must_use]
 pub(crate) fn integer_type_bounds(name: &str) -> Option<IntLimits> {
     let closed = |min: i128, max: i128| IntLimits {
@@ -340,12 +344,13 @@ pub(crate) fn integer_type_bounds(name: &str) -> Option<IntLimits> {
         "i8" => closed(i128::from(i8::MIN), i128::from(i8::MAX)),
         "i16" => closed(i128::from(i16::MIN), i128::from(i16::MAX)),
         "i32" => closed(i128::from(i32::MIN), i128::from(i32::MAX)),
+        // `isize` is the 64-bit range, the same model choice as `usize`.
         "i64" | "isize" => closed(i128::from(i64::MIN), i128::from(i64::MAX)),
         "u8" => closed(0, i128::from(u8::MAX)),
         "u16" => closed(0, i128::from(u16::MAX)),
         "u32" => closed(0, i128::from(u32::MAX)),
-        "u64" => closed(0, i128::from(u64::MAX)),
-        "usize" => IntLimits { min: 0, max: None },
+        // `usize` is the 64-bit range, the same model choice as `isize`.
+        "u64" | "usize" => closed(0, i128::from(u64::MAX)),
         _ => return None,
     })
 }
@@ -1074,7 +1079,7 @@ impl Ty {
         }
     }
 
-    /// The integer type name when this parameter is an integer with no span: `usize` and neither a guard nor a literal bounded it.
+    /// The integer type name when this parameter is an integer with no span.
     #[must_use]
     pub(crate) fn unclaimed_type_name(&self) -> Option<&str> {
         match self {
@@ -2275,6 +2280,11 @@ pub enum Arith {
     Neg(Box<Arith>),
     /// A binary arithmetic operation.
     Bin(ArithOp, Box<Arith>, Box<Arith>),
+    /// Carrier arithmetic, rendered and evaluated as the inner expression.
+    ///
+    /// Method lowering wraps a formula that already stays inside the source
+    /// type. The overflow note skips this whole subtree.
+    Wide(Box<Arith>),
 }
 
 /// Whether the arithmetic mentions no parameter.
@@ -2283,7 +2293,7 @@ pub fn arith_is_constant(arith: &Arith) -> bool {
     match arith {
         Arith::Lit(_) => true,
         Arith::Param(_) => false,
-        Arith::Neg(inner) => arith_is_constant(inner),
+        Arith::Neg(inner) | Arith::Wide(inner) => arith_is_constant(inner),
         Arith::Bin(_, left, right) => arith_is_constant(left) && arith_is_constant(right),
     }
 }
@@ -2428,7 +2438,7 @@ pub fn value_node_count(expr: &ValueExpr) -> usize {
 fn arith_node_count(arith: &Arith) -> usize {
     match arith {
         Arith::Lit(_) | Arith::Param(_) => 1,
-        Arith::Neg(inner) => arith_node_count(inner).saturating_add(1),
+        Arith::Neg(inner) | Arith::Wide(inner) => arith_node_count(inner).saturating_add(1),
         Arith::Bin(_, left, right) => arith_node_count(left)
             .saturating_add(arith_node_count(right))
             .saturating_add(1),
@@ -2534,6 +2544,7 @@ pub fn render_arith(arith: &Arith, params: &[String]) -> String {
             op.rust_source(),
             render_arith(right, params)
         ),
+        Arith::Wide(inner) => render_arith(inner, params),
     }
 }
 

@@ -378,7 +378,7 @@ fn collect_arith_constants(arith: &Arith, values: &mut Vec<Value>) {
     match arith {
         Arith::Lit(value) => values.push(Value::Int(*value)),
         Arith::Param(_) => {}
-        Arith::Neg(inner) => collect_arith_constants(inner, values),
+        Arith::Neg(inner) | Arith::Wide(inner) => collect_arith_constants(inner, values),
         Arith::Bin(_, left, right) => {
             collect_arith_constants(left, values);
             collect_arith_constants(right, values);
@@ -4831,6 +4831,12 @@ fn parse_typed_value(
             {
                 return Ok(lowered);
             }
+            if let Ty::Option(inner) = expected
+                && inner.is_int()
+                && let Some(lowered) = checked_method_value(expr, signature, inner)?
+            {
+                return Ok(lowered);
+            }
             if let Ty::Record { name, fields, form } = expected {
                 return match form {
                     RecordForm::Struct => parse_record_expr(expr, signature, name, fields),
@@ -5470,6 +5476,15 @@ enum IntMethod {
     IsMultipleOf(i64),
     IsPositive,
     IsNegative,
+    WrappingAdd(i128),
+    WrappingSub(i128),
+    WrappingMul(i128),
+    CheckedAdd(i128),
+    CheckedSub(i128),
+    CheckedMul(i128),
+    SaturatingAdd(i128),
+    SaturatingSub(i128),
+    SaturatingMul(i128),
 }
 
 /// An [`IntMethod`] with the signature index of its receiver.
@@ -5593,9 +5608,34 @@ fn int_method_parts(
             };
             IntMethod::IsMultipleOf(modulus)
         }
+        (name, [arg]) => {
+            let Some(value) = literal(arg) else {
+                return Ok(None);
+            };
+            let Some(method) = literal_overflow_method(name, value) else {
+                return Ok(None);
+            };
+            method
+        }
         _ => return Ok(None),
     };
     unary(method)
+}
+
+/// `wrapping_`, `checked_`, and `saturating_` add, sub, and mul.
+fn literal_overflow_method(name: &str, value: i128) -> Option<IntMethod> {
+    Some(match name {
+        "wrapping_add" => IntMethod::WrappingAdd(value),
+        "wrapping_sub" => IntMethod::WrappingSub(value),
+        "wrapping_mul" => IntMethod::WrappingMul(value),
+        "checked_add" => IntMethod::CheckedAdd(value),
+        "checked_sub" => IntMethod::CheckedSub(value),
+        "checked_mul" => IntMethod::CheckedMul(value),
+        "saturating_add" => IntMethod::SaturatingAdd(value),
+        "saturating_sub" => IntMethod::SaturatingSub(value),
+        "saturating_mul" => IntMethod::SaturatingMul(value),
+        _ => return None,
+    })
 }
 
 /// Expands `base.pow(exponent)` for a literal exponent of at most four.
@@ -5648,12 +5688,790 @@ fn int_method_value(
             constant(1),
             if_(CmpOp::Lt, 0, constant(-1), constant(0)),
         ),
+        IntMethod::WrappingAdd(literal) => {
+            return lower_wrapping_add(signature, param, literal).map(Some);
+        }
+        IntMethod::WrappingSub(literal) => {
+            return lower_wrapping_sub(signature, param, literal).map(Some);
+        }
+        IntMethod::WrappingMul(literal) => {
+            return lower_wrapping_mul(signature, param, literal).map(Some);
+        }
+        IntMethod::SaturatingAdd(literal) => {
+            return lower_saturating_add(signature, param, literal).map(Some);
+        }
+        IntMethod::SaturatingSub(literal) => {
+            return lower_saturating_sub(signature, param, literal).map(Some);
+        }
+        IntMethod::SaturatingMul(literal) => {
+            return lower_saturating_mul(signature, param, literal).map(Some);
+        }
         IntMethod::Pow(_)
         | IntMethod::IsMultipleOf(_)
         | IntMethod::IsPositive
-        | IntMethod::IsNegative => return Ok(None),
+        | IntMethod::IsNegative
+        | IntMethod::CheckedAdd(_)
+        | IntMethod::CheckedSub(_)
+        | IntMethod::CheckedMul(_) => return Ok(None),
     };
     Ok(Some(lowered))
+}
+
+/// Lowers `checked_add` / `checked_sub` / `checked_mul` when the expected type is `Option` of an integer.
+fn checked_method_value(
+    expr: &RustExpr,
+    signature: &Signature,
+    payload_ty: &Ty,
+) -> Result<Option<ValueExpr>, FrontendError> {
+    let Some(recognized) = int_method_call(expr, signature)? else {
+        return Ok(None);
+    };
+    let param = recognized.param;
+    let lowered = match recognized.method {
+        IntMethod::CheckedAdd(literal) => lower_checked_add(signature, param, literal, payload_ty)?,
+        IntMethod::CheckedSub(literal) => lower_checked_sub(signature, param, literal, payload_ty)?,
+        IntMethod::CheckedMul(literal) => lower_checked_mul(signature, param, literal, payload_ty)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(lowered))
+}
+
+/// Most affine pieces a multiplied integer method may emit.
+const MAX_MUL_PIECES: i128 = 64;
+
+fn int_const(value: i128) -> ValueExpr {
+    ValueExpr::Const(Value::Int(value))
+}
+
+fn int_if(
+    param: usize,
+    op: CmpOp,
+    bound: i128,
+    then_branch: ValueExpr,
+    else_branch: ValueExpr,
+) -> ValueExpr {
+    ValueExpr::If(
+        Box::new(Expr::Cmp(param, op, bound)),
+        Box::new(then_branch),
+        Box::new(else_branch),
+    )
+}
+
+fn wide_bin(op: ArithOp, param: usize, literal: i128) -> ValueExpr {
+    ValueExpr::Arith(Arith::Wide(Box::new(Arith::Bin(
+        op,
+        Box::new(Arith::Param(param)),
+        Box::new(Arith::Lit(literal)),
+    ))))
+}
+
+fn wide_neg(param: usize) -> ValueExpr {
+    ValueExpr::Arith(Arith::Wide(Box::new(Arith::Neg(Box::new(Arith::Param(
+        param,
+    ))))))
+}
+
+fn wide_sub_from(literal: i128, param: usize) -> ValueExpr {
+    ValueExpr::Arith(Arith::Wide(Box::new(Arith::Bin(
+        ArithOp::Sub,
+        Box::new(Arith::Lit(literal)),
+        Box::new(Arith::Param(param)),
+    ))))
+}
+
+fn some_value(payload_ty: &Ty, payload: ValueExpr) -> ValueExpr {
+    match payload {
+        ValueExpr::Const(value) => ValueExpr::Const(SumCtor::Some.apply(payload_ty, value)),
+        other => ValueExpr::Ctor {
+            ctor: SumCtor::Some,
+            payload_ty: payload_ty.clone(),
+            payload: Box::new(other),
+        },
+    }
+}
+
+fn none_value(payload_ty: &Ty) -> ValueExpr {
+    ValueExpr::Const(option_none(payload_ty))
+}
+
+fn receiver_limits(
+    signature: &Signature,
+    param: usize,
+) -> Result<crate::ir::IntLimits, FrontendError> {
+    let name = signature
+        .params()
+        .get(param)
+        .map_or("parameter", String::as_str);
+    let Some(Ty::Int {
+        name: type_name, ..
+    }) = signature.param_types().get(param)
+    else {
+        return Err(unsupported(format!(
+            "method receiver `{name}` is not an integer parameter"
+        )));
+    };
+    integer_type_bounds(type_name)
+        .ok_or_else(|| unsupported(format!("integer type `{type_name}` has no modeled range")))
+}
+
+fn type_modulus(limits: crate::ir::IntLimits) -> Result<i128, FrontendError> {
+    let Some(max) = limits.max else {
+        return Err(unsupported(
+            "wrapping and checked arithmetic needs a claimed type maximum",
+        ));
+    };
+    max.checked_sub(limits.min)
+        .and_then(|width| width.checked_add(1))
+        .ok_or_else(|| unsupported("the integer type's width does not fit in the carrier"))
+}
+
+fn literal_in_type(
+    limits: crate::ir::IntLimits,
+    literal: i128,
+    method: &str,
+) -> Result<(), FrontendError> {
+    if limits.contains(literal) {
+        Ok(())
+    } else {
+        Err(unsupported(format!(
+            "`{method}` argument {literal} is outside the receiver type"
+        )))
+    }
+}
+
+fn carrier_overflow() -> FrontendError {
+    unsupported("integer method arithmetic does not fit in the carrier")
+}
+
+fn too_many_pieces(method: &str, literal: i128, count: i128) -> FrontendError {
+    unsupported(format!(
+        "`{method}` by {literal} splits into {count} affine pieces, above the limit of {MAX_MUL_PIECES}"
+    ))
+}
+
+fn claimed_max(limits: crate::ir::IntLimits) -> Result<i128, FrontendError> {
+    limits
+        .max
+        .ok_or_else(|| unsupported("integer method needs a claimed type maximum"))
+}
+
+fn lower_wrapping_add(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "wrapping_add")?;
+    let modulus = type_modulus(limits)?;
+    let offset = literal
+        .checked_rem_euclid(modulus)
+        .ok_or_else(carrier_overflow)?;
+    if offset == 0 {
+        return Ok(ValueExpr::Param(param));
+    }
+    let max = claimed_max(limits)?;
+    let bound = max.checked_sub(offset).ok_or_else(carrier_overflow)?;
+    let wrapped = offset.checked_sub(modulus).ok_or_else(carrier_overflow)?;
+    Ok(int_if(
+        param,
+        CmpOp::Le,
+        bound,
+        wide_bin(ArithOp::Add, param, offset),
+        wide_bin(ArithOp::Add, param, wrapped),
+    ))
+}
+
+fn lower_wrapping_sub(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "wrapping_sub")?;
+    let modulus = type_modulus(limits)?;
+    let offset = literal
+        .checked_rem_euclid(modulus)
+        .ok_or_else(carrier_overflow)?;
+    if offset == 0 {
+        return Ok(ValueExpr::Param(param));
+    }
+    let bound = limits
+        .min
+        .checked_add(offset)
+        .ok_or_else(carrier_overflow)?;
+    let wrapped = modulus.checked_sub(offset).ok_or_else(carrier_overflow)?;
+    Ok(int_if(
+        param,
+        CmpOp::Ge,
+        bound,
+        wide_bin(ArithOp::Sub, param, offset),
+        wide_bin(ArithOp::Add, param, wrapped),
+    ))
+}
+
+fn lower_saturating_add(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "saturating_add")?;
+    if literal == 0 {
+        return Ok(ValueExpr::Param(param));
+    }
+    let max = claimed_max(limits)?;
+    let (op, bound) = add_split(limits, literal)?;
+    let end = if literal > 0 { max } else { limits.min };
+    Ok(int_if(
+        param,
+        op,
+        bound,
+        wide_bin(ArithOp::Add, param, literal),
+        int_const(end),
+    ))
+}
+
+fn lower_saturating_sub(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "saturating_sub")?;
+    if literal == 0 {
+        return Ok(ValueExpr::Param(param));
+    }
+    let max = claimed_max(limits)?;
+    let (op, bound, end) = sub_split(limits, max, literal)?;
+    Ok(int_if(
+        param,
+        op,
+        bound,
+        wide_bin(ArithOp::Sub, param, literal),
+        int_const(end),
+    ))
+}
+
+fn lower_checked_add(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+    payload_ty: &Ty,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "checked_add")?;
+    if literal == 0 {
+        return Ok(some_value(payload_ty, ValueExpr::Param(param)));
+    }
+    let (op, bound) = add_split(limits, literal)?;
+    Ok(int_if(
+        param,
+        op,
+        bound,
+        some_value(payload_ty, wide_bin(ArithOp::Add, param, literal)),
+        none_value(payload_ty),
+    ))
+}
+
+fn lower_checked_sub(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+    payload_ty: &Ty,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "checked_sub")?;
+    if literal == 0 {
+        return Ok(some_value(payload_ty, ValueExpr::Param(param)));
+    }
+    let max = claimed_max(limits)?;
+    let (op, bound, _) = sub_split(limits, max, literal)?;
+    Ok(int_if(
+        param,
+        op,
+        bound,
+        some_value(payload_ty, wide_bin(ArithOp::Sub, param, literal)),
+        none_value(payload_ty),
+    ))
+}
+
+/// Comparison that keeps `x + literal` inside the type, and its bound.
+fn add_split(limits: crate::ir::IntLimits, literal: i128) -> Result<(CmpOp, i128), FrontendError> {
+    let max = claimed_max(limits)?;
+    if literal > 0 {
+        let bound = max.checked_sub(literal).ok_or_else(carrier_overflow)?;
+        return Ok((CmpOp::Le, bound));
+    }
+    let bound = limits
+        .min
+        .checked_sub(literal)
+        .ok_or_else(carrier_overflow)?;
+    Ok((CmpOp::Ge, bound))
+}
+
+/// Comparison that keeps `x - literal` inside the type, and the saturated end.
+fn sub_split(
+    limits: crate::ir::IntLimits,
+    max: i128,
+    literal: i128,
+) -> Result<(CmpOp, i128, i128), FrontendError> {
+    if literal > 0 {
+        let bound = limits
+            .min
+            .checked_add(literal)
+            .ok_or_else(carrier_overflow)?;
+        return Ok((CmpOp::Ge, bound, limits.min));
+    }
+    let bound = max.checked_add(literal).ok_or_else(carrier_overflow)?;
+    Ok((CmpOp::Le, bound, max))
+}
+
+fn lower_wrapping_mul(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "wrapping_mul")?;
+    let modulus = type_modulus(limits)?;
+    let max = claimed_max(limits)?;
+    let reduced = literal
+        .checked_rem_euclid(modulus)
+        .ok_or_else(carrier_overflow)?;
+    if reduced == 0 {
+        return Ok(int_const(0));
+    }
+    if reduced == 1 {
+        return Ok(ValueExpr::Param(param));
+    }
+    let negative_one = modulus.checked_sub(1).ok_or_else(carrier_overflow)?;
+    if reduced == negative_one {
+        return lower_wrapping_neg(param, limits.min, modulus);
+    }
+    if reduced > MAX_MUL_PIECES {
+        return Err(too_many_pieces("wrapping_mul", literal, reduced));
+    }
+    let raw = unsigned_mul_pieces(modulus, reduced)?;
+    let pieces = if limits.min == 0 {
+        raw.iter()
+            .map(|piece| AffinePiece {
+                start: piece.start,
+                add: piece.base,
+                slope: reduced,
+            })
+            .collect()
+    } else {
+        signed_mul_pieces(max, modulus, reduced, &raw)?
+    };
+    let count = i128::try_from(pieces.len()).unwrap_or(i128::MAX);
+    if count > MAX_MUL_PIECES {
+        return Err(too_many_pieces("wrapping_mul", literal, count));
+    }
+    chain_pieces(param, pieces)
+}
+
+fn lower_wrapping_neg(param: usize, min: i128, modulus: i128) -> Result<ValueExpr, FrontendError> {
+    if min == 0 {
+        let above = 1;
+        return Ok(int_if(
+            param,
+            CmpOp::Ge,
+            above,
+            wide_sub_from(modulus, param),
+            int_const(0),
+        ));
+    }
+    let above = min.checked_add(1).ok_or_else(carrier_overflow)?;
+    Ok(int_if(
+        param,
+        CmpOp::Ge,
+        above,
+        wide_neg(param),
+        int_const(min),
+    ))
+}
+
+fn lower_checked_mul(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+    payload_ty: &Ty,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "checked_mul")?;
+    let max = claimed_max(limits)?;
+    if literal == 0 {
+        return Ok(some_value(payload_ty, int_const(0)));
+    }
+    if literal == 1 {
+        return Ok(some_value(payload_ty, ValueExpr::Param(param)));
+    }
+    if literal == -1 && limits.min < 0 {
+        let above = limits.min.checked_add(1).ok_or_else(carrier_overflow)?;
+        return Ok(int_if(
+            param,
+            CmpOp::Ge,
+            above,
+            some_value(payload_ty, wide_neg(param)),
+            none_value(payload_ty),
+        ));
+    }
+    let (fit_lo, fit_hi) = fit_bounds(limits.min, max, literal)?;
+    let inside = some_value(payload_ty, wide_bin(ArithOp::Mul, param, literal));
+    let outside = none_value(payload_ty);
+    Ok(range_split(
+        MulSplit {
+            param,
+            min: limits.min,
+            max,
+            fit_lo,
+            fit_hi,
+        },
+        inside,
+        outside.clone(),
+        outside,
+    ))
+}
+
+fn lower_saturating_mul(
+    signature: &Signature,
+    param: usize,
+    literal: i128,
+) -> Result<ValueExpr, FrontendError> {
+    let limits = receiver_limits(signature, param)?;
+    literal_in_type(limits, literal, "saturating_mul")?;
+    let max = claimed_max(limits)?;
+    if literal == 0 {
+        return Ok(int_const(0));
+    }
+    if literal == 1 {
+        return Ok(ValueExpr::Param(param));
+    }
+    if literal == -1 && limits.min < 0 {
+        let above = limits.min.checked_add(1).ok_or_else(carrier_overflow)?;
+        return Ok(int_if(
+            param,
+            CmpOp::Ge,
+            above,
+            wide_neg(param),
+            int_const(max),
+        ));
+    }
+    let (fit_lo, fit_hi) = fit_bounds(limits.min, max, literal)?;
+    let below = if literal > 0 { limits.min } else { max };
+    let above = if literal > 0 { max } else { limits.min };
+    Ok(range_split(
+        MulSplit {
+            param,
+            min: limits.min,
+            max,
+            fit_lo,
+            fit_hi,
+        },
+        wide_bin(ArithOp::Mul, param, literal),
+        int_const(below),
+        int_const(above),
+    ))
+}
+
+fn fit_bounds(min: i128, max: i128, literal: i128) -> Result<(i128, i128), FrontendError> {
+    let fit_lo = lowest_fitting(min, max, literal).ok_or_else(|| {
+        unsupported("checked or saturating multiplication has no in-range product")
+    })?;
+    let fit_hi = highest_fitting(min, max, literal).ok_or_else(|| {
+        unsupported("checked or saturating multiplication has no in-range product")
+    })?;
+    Ok((fit_lo, fit_hi))
+}
+
+fn product_fits(x: i128, factor: i128, min: i128, max: i128) -> bool {
+    x.checked_mul(factor)
+        .is_some_and(|product| product >= min && product <= max)
+}
+
+fn lowest_fitting(min: i128, max: i128, factor: i128) -> Option<i128> {
+    if product_fits(min, factor, min, max) {
+        return Some(min);
+    }
+    let hi = if min > 0 { max } else { 0 };
+    search_lowest(min, hi, factor, min, max)
+}
+
+fn highest_fitting(min: i128, max: i128, factor: i128) -> Option<i128> {
+    if product_fits(max, factor, min, max) {
+        return Some(max);
+    }
+    let lo = if max < 0 { min } else { 0 };
+    search_highest(lo, max, factor, min, max)
+}
+
+fn search_lowest(mut lo: i128, mut hi: i128, factor: i128, min: i128, max: i128) -> Option<i128> {
+    if !product_fits(hi, factor, min, max) {
+        return None;
+    }
+    loop {
+        let span = hi.checked_sub(lo)?;
+        if span <= 1 {
+            break;
+        }
+        let mid = lo.checked_add(span.checked_div(2)?)?;
+        if product_fits(mid, factor, min, max) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    product_fits(hi, factor, min, max).then_some(hi)
+}
+
+fn search_highest(mut lo: i128, mut hi: i128, factor: i128, min: i128, max: i128) -> Option<i128> {
+    if !product_fits(lo, factor, min, max) {
+        return None;
+    }
+    loop {
+        let span = hi.checked_sub(lo)?;
+        if span <= 1 {
+            break;
+        }
+        let mid = lo.checked_add(span.checked_div(2)?)?;
+        if product_fits(mid, factor, min, max) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    product_fits(lo, factor, min, max).then_some(lo)
+}
+
+#[derive(Clone, Copy)]
+struct MulSplit {
+    param: usize,
+    min: i128,
+    max: i128,
+    fit_lo: i128,
+    fit_hi: i128,
+}
+
+fn range_split(
+    split: MulSplit,
+    inside: ValueExpr,
+    below: ValueExpr,
+    above: ValueExpr,
+) -> ValueExpr {
+    if split.fit_lo <= split.min && split.fit_hi >= split.max {
+        return inside;
+    }
+    if split.fit_lo <= split.min {
+        return int_if(split.param, CmpOp::Le, split.fit_hi, inside, above);
+    }
+    if split.fit_hi >= split.max {
+        return int_if(split.param, CmpOp::Ge, split.fit_lo, inside, below);
+    }
+    let upper = int_if(split.param, CmpOp::Le, split.fit_hi, inside, above);
+    int_if(split.param, CmpOp::Ge, split.fit_lo, upper, below)
+}
+
+#[derive(Clone, Copy)]
+struct AffinePiece {
+    start: i128,
+    add: i128,
+    slope: i128,
+}
+
+struct RawPiece {
+    start: i128,
+    end: i128,
+    base: i128,
+}
+
+fn affine_value(param: usize, piece: &AffinePiece) -> ValueExpr {
+    if piece.slope == 0 {
+        return int_const(piece.add);
+    }
+    let delta = if piece.start == 0 {
+        Arith::Param(param)
+    } else {
+        Arith::Bin(
+            ArithOp::Sub,
+            Box::new(Arith::Param(param)),
+            Box::new(Arith::Lit(piece.start)),
+        )
+    };
+    let scaled = if piece.slope == 1 {
+        delta
+    } else {
+        Arith::Bin(
+            ArithOp::Mul,
+            Box::new(delta),
+            Box::new(Arith::Lit(piece.slope)),
+        )
+    };
+    let whole = if piece.add == 0 {
+        scaled
+    } else {
+        Arith::Bin(
+            ArithOp::Add,
+            Box::new(Arith::Lit(piece.add)),
+            Box::new(scaled),
+        )
+    };
+    ValueExpr::Arith(Arith::Wide(Box::new(whole)))
+}
+
+fn chain_pieces(param: usize, mut pieces: Vec<AffinePiece>) -> Result<ValueExpr, FrontendError> {
+    if pieces.is_empty() {
+        return Err(unsupported("wrapping_mul produced no affine piece"));
+    }
+    pieces.sort_by_key(|piece| piece.start);
+    let Some((first, rest)) = pieces.split_first() else {
+        return Err(unsupported("wrapping_mul produced no affine piece"));
+    };
+    let mut expr = affine_value(param, first);
+    for piece in rest {
+        expr = int_if(
+            param,
+            CmpOp::Ge,
+            piece.start,
+            affine_value(param, piece),
+            expr,
+        );
+    }
+    Ok(expr)
+}
+
+fn ceil_div(numer: i128, denom: i128) -> Result<i128, FrontendError> {
+    if denom <= 0 {
+        return Err(unsupported("wrapping_mul modulus is not positive"));
+    }
+    numer
+        .checked_add(denom)
+        .and_then(|sum| sum.checked_sub(1))
+        .and_then(|biased| biased.checked_div(denom))
+        .ok_or_else(carrier_overflow)
+}
+
+fn unsigned_mul_pieces(modulus: i128, factor: i128) -> Result<Vec<RawPiece>, FrontendError> {
+    let mut pieces = Vec::new();
+    let mut index = 0_i128;
+    while index < factor {
+        let start = ceil_div(
+            index.checked_mul(modulus).ok_or_else(carrier_overflow)?,
+            factor,
+        )?;
+        let next = index.checked_add(1).ok_or_else(carrier_overflow)?;
+        let end = ceil_div(
+            next.checked_mul(modulus).ok_or_else(carrier_overflow)?,
+            factor,
+        )?
+        .checked_sub(1)
+        .ok_or_else(carrier_overflow)?;
+        if start <= end {
+            let base = start
+                .checked_mul(factor)
+                .ok_or_else(carrier_overflow)?
+                .checked_rem(modulus)
+                .ok_or_else(carrier_overflow)?;
+            pieces.push(RawPiece { start, end, base });
+        }
+        index = next;
+    }
+    Ok(pieces)
+}
+
+fn signed_mul_pieces(
+    max: i128,
+    modulus: i128,
+    factor: i128,
+    raw: &[RawPiece],
+) -> Result<Vec<AffinePiece>, FrontendError> {
+    let half = modulus.checked_div(2).ok_or_else(carrier_overflow)?;
+    let last = modulus.checked_sub(1).ok_or_else(carrier_overflow)?;
+    let mut pieces = Vec::new();
+    for piece in raw {
+        let mut ranges = Vec::new();
+        push_overlap(piece.start, piece.end, 0, max, &mut ranges);
+        push_overlap(piece.start, piece.end, half, last, &mut ranges);
+        for (start, end) in ranges {
+            split_prod_sign(piece, factor, modulus, half, start, end, &mut pieces)?;
+        }
+    }
+    Ok(pieces)
+}
+
+fn push_overlap(start: i128, end: i128, lo: i128, hi: i128, out: &mut Vec<(i128, i128)>) {
+    let lower = start.max(lo);
+    let upper = end.min(hi);
+    if lower <= upper {
+        out.push((lower, upper));
+    }
+}
+
+fn prod_at(piece: &RawPiece, point: i128, factor: i128) -> Result<i128, FrontendError> {
+    let delta = point
+        .checked_sub(piece.start)
+        .ok_or_else(carrier_overflow)?;
+    let scaled = delta.checked_mul(factor).ok_or_else(carrier_overflow)?;
+    piece.base.checked_add(scaled).ok_or_else(carrier_overflow)
+}
+
+fn split_prod_sign(
+    piece: &RawPiece,
+    factor: i128,
+    modulus: i128,
+    half: i128,
+    start: i128,
+    end: i128,
+    out: &mut Vec<AffinePiece>,
+) -> Result<(), FrontendError> {
+    let low = prod_at(piece, start, factor)?;
+    let high = prod_at(piece, end, factor)?;
+    if low >= half {
+        push_affine(piece, factor, modulus, half, start, true, out)?;
+        return Ok(());
+    }
+    if high < half {
+        push_affine(piece, factor, modulus, half, start, false, out)?;
+        return Ok(());
+    }
+    let gap = half.checked_sub(low).ok_or_else(carrier_overflow)?;
+    let steps = ceil_div(gap, factor)?;
+    let cross = start.checked_add(steps).ok_or_else(carrier_overflow)?;
+    let before = cross.checked_sub(1).ok_or_else(carrier_overflow)?;
+    if start <= before {
+        push_affine(piece, factor, modulus, half, start, false, out)?;
+    }
+    if cross <= end {
+        push_affine(piece, factor, modulus, half, cross, true, out)?;
+    }
+    Ok(())
+}
+
+fn push_affine(
+    piece: &RawPiece,
+    factor: i128,
+    modulus: i128,
+    half: i128,
+    point: i128,
+    high: bool,
+    out: &mut Vec<AffinePiece>,
+) -> Result<(), FrontendError> {
+    let start = if point >= half {
+        point.checked_sub(modulus).ok_or_else(carrier_overflow)?
+    } else {
+        point
+    };
+    let prod = prod_at(piece, point, factor)?;
+    let add = if high {
+        prod.checked_sub(modulus).ok_or_else(carrier_overflow)?
+    } else {
+        prod
+    };
+    out.push(AffinePiece {
+        start,
+        add,
+        slope: factor,
+    });
+    Ok(())
 }
 
 /// Lowers a Boolean-valued integer method call in condition position.
@@ -5685,7 +6503,16 @@ fn int_method_atom(
         | IntMethod::Max(_)
         | IntMethod::Clamp(..)
         | IntMethod::Signum
-        | IntMethod::Pow(_) => return Ok(None),
+        | IntMethod::Pow(_)
+        | IntMethod::WrappingAdd(_)
+        | IntMethod::WrappingSub(_)
+        | IntMethod::WrappingMul(_)
+        | IntMethod::CheckedAdd(_)
+        | IntMethod::CheckedSub(_)
+        | IntMethod::CheckedMul(_)
+        | IntMethod::SaturatingAdd(_)
+        | IntMethod::SaturatingSub(_)
+        | IntMethod::SaturatingMul(_) => return Ok(None),
     };
     Ok(Some(lowered))
 }
@@ -5804,7 +6631,16 @@ fn method_ordering(call: IntMethodCall, op: CmpOp, value: i128) -> Option<Expr> 
         IntMethod::Pow(_)
         | IntMethod::IsMultipleOf(_)
         | IntMethod::IsPositive
-        | IntMethod::IsNegative => return None,
+        | IntMethod::IsNegative
+        | IntMethod::WrappingAdd(_)
+        | IntMethod::WrappingSub(_)
+        | IntMethod::WrappingMul(_)
+        | IntMethod::CheckedAdd(_)
+        | IntMethod::CheckedSub(_)
+        | IntMethod::CheckedMul(_)
+        | IntMethod::SaturatingAdd(_)
+        | IntMethod::SaturatingSub(_)
+        | IntMethod::SaturatingMul(_) => return None,
     };
     Some(lowered)
 }
@@ -5878,7 +6714,16 @@ fn method_equality(call: IntMethodCall, value: i128) -> Option<Expr> {
         IntMethod::Pow(_)
         | IntMethod::IsMultipleOf(_)
         | IntMethod::IsPositive
-        | IntMethod::IsNegative => return None,
+        | IntMethod::IsNegative
+        | IntMethod::WrappingAdd(_)
+        | IntMethod::WrappingSub(_)
+        | IntMethod::WrappingMul(_)
+        | IntMethod::CheckedAdd(_)
+        | IntMethod::CheckedSub(_)
+        | IntMethod::CheckedMul(_)
+        | IntMethod::SaturatingAdd(_)
+        | IntMethod::SaturatingSub(_)
+        | IntMethod::SaturatingMul(_) => return None,
     };
     Some(lowered)
 }

@@ -1,6 +1,7 @@
 //! Parses Rust source and lowers supported functions and tests into Boolean constraints.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::{error::Error, fmt};
 
 use syn::parse::Parser;
@@ -21,6 +22,7 @@ use crate::ir::{
     ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds, option_none,
     pack_option, unclaimed_bound_reason,
 };
+use crate::modules::{CrateIndex, Resolve, ambiguous_module_reason};
 use crate::semantics::eval;
 
 /// Caps delimiter nesting before syn parses, since debug builds were measured overflowing the stack in syn at roughly 550–600 nested parentheses.
@@ -512,8 +514,47 @@ pub fn parse_instantiated(
     tests: &str,
     target: &str,
 ) -> Result<Instantiated, FrontendError> {
+    instantiate_free(implementation, tests, target, None)
+}
+
+/// Like [`parse_instantiated`], resolving declarations across the crate at `project_root`.
+///
+/// `module_file` is the source file that defines `target`. Names introduced
+/// by `use`, including `pub use` chains, are visible. A name removed by
+/// `#[cfg]`, or hidden behind a predicate this tool cannot evaluate, fails
+/// because the name is indeterminate. File mode stays on [`parse_instantiated`].
+///
+/// # Errors
+///
+/// Returns the same failures as [`parse_instantiated`]. A module that matches
+/// both `name.rs` and `name/mod.rs` fails instead of choosing a file.
+pub fn parse_instantiated_project(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    project_root: &Path,
+    module_file: &Path,
+) -> Result<Instantiated, FrontendError> {
+    instantiate_free(
+        implementation,
+        tests,
+        target,
+        Some(ProjectDecls {
+            root: project_root,
+            module_file,
+        }),
+    )
+}
+
+fn instantiate_free(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    project: Option<ProjectDecls<'_>>,
+) -> Result<Instantiated, FrontendError> {
     let file = parse_file(implementation)?;
     let mut decls = DeclEnv::from_file(&file);
+    decls.attach_project(project);
     let function = find_target(&file, target)?;
     let original = match lower_function_with(function, &mut decls) {
         Ok(parsed) => {
@@ -532,6 +573,12 @@ pub fn parse_instantiated(
     lower_with_generics(function, &mut decls, tests, implementation, original)
 }
 
+/// The crate a project-mode declaration lookup reads.
+struct ProjectDecls<'a> {
+    root: &'a Path,
+    module_file: &'a Path,
+}
+
 /// Lower `target` as an associated function of an inherent impl, instantiating type parameters from `tests` when it declares any.
 ///
 /// The function has no receiver. Its impl is not a trait impl, declares no generics of its own, and names its self type with a single path segment. `Self` in the signature and the body is read as that self type. `type_filter` chooses the self type when several types define `target`.
@@ -547,8 +594,47 @@ pub fn parse_instantiated_assoc(
     target: &str,
     type_filter: Option<&str>,
 ) -> Result<Instantiated, FrontendError> {
+    instantiate_assoc(implementation, tests, target, type_filter, None)
+}
+
+/// Like [`parse_instantiated_assoc`], resolving declarations across the crate at `project_root`.
+///
+/// `module_file` is the source file that defines the impl. See
+/// [`parse_instantiated_project`] for what project mode resolves.
+///
+/// # Errors
+///
+/// Returns the same failures as [`parse_instantiated_assoc`].
+pub fn parse_instantiated_assoc_project(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    type_filter: Option<&str>,
+    project_root: &Path,
+    module_file: &Path,
+) -> Result<Instantiated, FrontendError> {
+    instantiate_assoc(
+        implementation,
+        tests,
+        target,
+        type_filter,
+        Some(ProjectDecls {
+            root: project_root,
+            module_file,
+        }),
+    )
+}
+
+fn instantiate_assoc(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    type_filter: Option<&str>,
+    project: Option<ProjectDecls<'_>>,
+) -> Result<Instantiated, FrontendError> {
     let file = parse_file(implementation)?;
     let mut decls = DeclEnv::from_file(&file);
+    decls.attach_project(project);
     let function = select_associated(&file, target, type_filter)?;
     let lowered = match lower_function_with(&function, &mut decls) {
         Ok(parsed) => {
@@ -603,8 +689,47 @@ pub fn parse_instantiated_method(
     target: &str,
     type_filter: Option<&str>,
 ) -> Result<Instantiated, FrontendError> {
+    instantiate_method(implementation, tests, target, type_filter, None)
+}
+
+/// Like [`parse_instantiated_method`], resolving declarations across the crate at `project_root`.
+///
+/// `module_file` is the source file that defines the impl. See
+/// [`parse_instantiated_project`] for what project mode resolves.
+///
+/// # Errors
+///
+/// Returns the same failures as [`parse_instantiated_method`].
+pub fn parse_instantiated_method_project(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    type_filter: Option<&str>,
+    project_root: &Path,
+    module_file: &Path,
+) -> Result<Instantiated, FrontendError> {
+    instantiate_method(
+        implementation,
+        tests,
+        target,
+        type_filter,
+        Some(ProjectDecls {
+            root: project_root,
+            module_file,
+        }),
+    )
+}
+
+fn instantiate_method(
+    implementation: &str,
+    tests: &str,
+    target: &str,
+    type_filter: Option<&str>,
+    project: Option<ProjectDecls<'_>>,
+) -> Result<Instantiated, FrontendError> {
     let file = parse_file(implementation)?;
     let mut decls = DeclEnv::from_file(&file);
+    decls.attach_project(project);
     let function = select_method(&file, target, type_filter)?;
     let lowered = match lower_function_with(&function, &mut decls) {
         Ok(parsed) => {
@@ -768,7 +893,25 @@ fn lower_function_with(
     // Referenced declarations are lowered before the generic-function
     // check, as the old file-wide tables were. A declaration the target
     // uses then fails with its own reason.
+    //
+    // Project mode rewrites `crate::Tok::Word` to the enum's own name
+    // before that demand. A path of one segment stays put: the demand
+    // pulls it, and a function that only names vocabulary types never
+    // opens the module tree.
+    if decls.index.is_some() && function_needs_rewrite(function) {
+        let mut owned = function.clone();
+        rewrite_paths(&mut owned, decls)?;
+        decls.demand_function(&owned)?;
+        return lower_prepared(&owned, decls);
+    }
     decls.demand_function(function)?;
+    lower_prepared(function, decls)
+}
+
+fn lower_prepared(
+    function: &ItemFn,
+    decls: &mut DeclEnv<'_>,
+) -> Result<ParsedImplementation, FrontendError> {
     // Integer domains come from the body's precondition guards: the
     // guards are read first, and the domains they determine are what
     // the signature is built with. There is no other source.
@@ -3052,12 +3195,20 @@ fn is_test_module(module: &syn::ItemMod) -> bool {
 struct DeclEnv<'a> {
     enums: Vec<&'a ItemEnum>,
     structs: Vec<&'a ItemStruct>,
+    /// Declarations cloned from other files of the same crate. Project
+    /// mode only. They are owned so the file's lifetime stays one file.
+    owned_enums: Vec<ItemEnum>,
+    owned_structs: Vec<ItemStruct>,
     lowered_enums: Vec<Ty>,
     lowered_structs: Vec<StructDecl>,
     enum_names: Vec<String>,
     /// Names whose lowering is in progress, so a struct field that names
     /// its own struct does not recurse.
     pending: HashSet<String>,
+    /// Present only in project mode. Vocabulary-only functions never
+    /// consult it, so building it does not walk the module tree.
+    index: Option<CrateIndex>,
+    module_file: Option<std::path::PathBuf>,
 }
 
 impl<'a> DeclEnv<'a> {
@@ -3065,10 +3216,14 @@ impl<'a> DeclEnv<'a> {
         DeclEnv {
             enums: Vec::new(),
             structs: Vec::new(),
+            owned_enums: Vec::new(),
+            owned_structs: Vec::new(),
             lowered_enums: Vec::new(),
             lowered_structs: Vec::new(),
             enum_names: Vec::new(),
             pending: HashSet::new(),
+            index: None,
+            module_file: None,
         }
     }
 
@@ -3085,11 +3240,25 @@ impl<'a> DeclEnv<'a> {
         Self {
             enums,
             structs,
+            owned_enums: Vec::new(),
+            owned_structs: Vec::new(),
             lowered_enums: Vec::new(),
             lowered_structs: Vec::new(),
             enum_names: Vec::new(),
             pending: HashSet::new(),
+            index: None,
+            module_file: None,
         }
+    }
+
+    /// Attaches a project-mode index. File mode leaves both fields empty,
+    /// and same-file cfg is then ignored, as it was before project lookup.
+    fn attach_project(&mut self, project: Option<ProjectDecls<'_>>) {
+        let Some(project) = project else {
+            return;
+        };
+        self.index = Some(CrateIndex::new(project.root));
+        self.module_file = Some(project.module_file.to_path_buf());
     }
 
     fn enums(&self) -> &[Ty] {
@@ -3164,10 +3333,11 @@ impl<'a> DeclEnv<'a> {
         if self.has_lowered(name) || self.pending.contains(name) {
             return Ok(());
         }
-        let kind = self.classify(name)?;
+        let kind = self.kind_of(name)?;
         self.pending.insert(name.to_owned());
         let result = match kind {
             DeclKind::Missing => Ok(()),
+            DeclKind::Cfg => Err(cfg_indeterminate(name)),
             DeclKind::Enum => self.lower_enum_named(name),
             DeclKind::Struct => self.lower_struct_named(name),
         };
@@ -3175,16 +3345,30 @@ impl<'a> DeclEnv<'a> {
         result
     }
 
+    /// Local classification, then a project-mode lookup when this file
+    /// has no kept declaration of `name`.
+    fn kind_of(&mut self, name: &str) -> Result<DeclKind, FrontendError> {
+        let kind = self.classify(name)?;
+        if matches!(kind, DeclKind::Missing) {
+            self.pull_external(name)
+        } else {
+            Ok(kind)
+        }
+    }
+
     /// Duplicate enums, then any other shared type name. The same order
     /// `demand_name` used when every declaration was lowered up front.
+    ///
+    /// With a project index, a same-file item whose cfg is not known true
+    /// is not counted. If every local item of `name` was dropped that way,
+    /// the kind is [`DeclKind::Cfg`] rather than missing.
     fn classify(&self, name: &str) -> Result<DeclKind, FrontendError> {
-        let enum_count = self.enums.iter().filter(|item| item.ident == name).count();
-        let struct_count = self
-            .structs
-            .iter()
-            .filter(|item| item.ident == name)
-            .count();
+        let enum_count = self.kept_enum_count(name);
+        let struct_count = self.kept_struct_count(name);
         if enum_count == 0 && struct_count == 0 {
+            if self.cfg_blocked(name) {
+                return Ok(DeclKind::Cfg);
+            }
             return Ok(DeclKind::Missing);
         }
         if enum_count >= 2 {
@@ -3201,9 +3385,65 @@ impl<'a> DeclEnv<'a> {
         }
     }
 
+    fn kept_enum_count(&self, name: &str) -> usize {
+        let local = self
+            .enums
+            .iter()
+            .filter(|item| self.keeps(&item.attrs) && item.ident == name)
+            .count();
+        let owned = self
+            .owned_enums
+            .iter()
+            .filter(|item| item.ident == name)
+            .count();
+        local.saturating_add(owned)
+    }
+
+    fn kept_struct_count(&self, name: &str) -> usize {
+        let local = self
+            .structs
+            .iter()
+            .filter(|item| self.keeps(&item.attrs) && item.ident == name)
+            .count();
+        let owned = self
+            .owned_structs
+            .iter()
+            .filter(|item| item.ident == name)
+            .count();
+        local.saturating_add(owned)
+    }
+
+    /// File mode keeps every item. Project mode keeps an item only when
+    /// its cfg is known to be true.
+    fn keeps(&self, attrs: &[syn::Attribute]) -> bool {
+        self.index.as_ref().is_none_or(|index| index.keeps(attrs))
+    }
+
+    fn cfg_blocked(&self, name: &str) -> bool {
+        if self.index.is_none() {
+            return false;
+        }
+        let enum_blocked = self
+            .enums
+            .iter()
+            .any(|item| item.ident == name && !self.keeps(&item.attrs));
+        let struct_blocked = self
+            .structs
+            .iter()
+            .any(|item| item.ident == name && !self.keeps(&item.attrs));
+        enum_blocked || struct_blocked
+    }
+
     fn names_a_decl(&self, name: &str) -> bool {
-        self.enums.iter().any(|item| item.ident == name)
-            || self.structs.iter().any(|item| item.ident == name)
+        self.enums
+            .iter()
+            .any(|item| self.keeps(&item.attrs) && item.ident == name)
+            || self
+                .structs
+                .iter()
+                .any(|item| self.keeps(&item.attrs) && item.ident == name)
+            || self.owned_enums.iter().any(|item| item.ident == name)
+            || self.owned_structs.iter().any(|item| item.ident == name)
     }
 
     /// The raw declaration carries a lifetime parameter.
@@ -3212,12 +3452,20 @@ impl<'a> DeclEnv<'a> {
     /// function lifetime that names the same type before that failure is the
     /// one a caller sees.
     fn declaration_has_lifetime(&self, name: &str) -> bool {
-        let on_struct = self
-            .structs
+        let on_struct = self.structs.iter().any(|item| {
+            self.keeps(&item.attrs)
+                && item.ident == name
+                && generics_declare_lifetime(&item.generics)
+        }) || self
+            .owned_structs
             .iter()
             .any(|item| item.ident == name && generics_declare_lifetime(&item.generics));
-        let on_enum = self
-            .enums
+        let on_enum = self.enums.iter().any(|item| {
+            self.keeps(&item.attrs)
+                && item.ident == name
+                && generics_declare_lifetime(&item.generics)
+        }) || self
+            .owned_enums
             .iter()
             .any(|item| item.ident == name && generics_declare_lifetime(&item.generics));
         on_struct || on_enum
@@ -3235,8 +3483,9 @@ impl<'a> DeclEnv<'a> {
         if self.pending.contains(name) {
             return Err(unsupported(recursive_payload(name)));
         }
-        match self.classify(name)? {
+        match self.kind_of(name)? {
             DeclKind::Missing => Err(unsupported(PAYLOAD_FIELD)),
+            DeclKind::Cfg => Err(cfg_indeterminate(name)),
             DeclKind::Enum => self.enum_payload(name),
             DeclKind::Struct => self.struct_payload(name),
         }
@@ -3261,11 +3510,20 @@ impl<'a> DeclEnv<'a> {
         if self.pending.contains(name) {
             return Err(unsupported(recursive_payload(name)));
         }
-        let Some(declaration) = self.structs.iter().copied().find(|item| item.ident == name) else {
+        let declaration = if let Some(item) = self
+            .structs
+            .iter()
+            .copied()
+            .find(|item| self.keeps(&item.attrs) && item.ident == name)
+        {
+            item.clone()
+        } else if let Some(item) = self.owned_structs.iter().find(|item| item.ident == name) {
+            item.clone()
+        } else {
             return Err(unsupported(PAYLOAD_FIELD));
         };
         self.pending.insert(name.to_owned());
-        let result = struct_payload_from(declaration, self);
+        let result = struct_payload_from(&declaration, self);
         self.pending.remove(name);
         result
     }
@@ -3276,20 +3534,38 @@ impl<'a> DeclEnv<'a> {
     }
 
     fn lower_enum_named(&mut self, name: &str) -> Result<(), FrontendError> {
-        let Some(declaration) = self.enums.iter().copied().find(|item| item.ident == name) else {
+        let declaration = if let Some(item) = self
+            .enums
+            .iter()
+            .copied()
+            .find(|item| self.keeps(&item.attrs) && item.ident == name)
+        {
+            item.clone()
+        } else if let Some(item) = self.owned_enums.iter().find(|item| item.ident == name) {
+            item.clone()
+        } else {
             return Ok(());
         };
-        let ty = lower_enum(declaration, self)?;
+        let ty = lower_enum(&declaration, self)?;
         self.enum_names.push(declaration.ident.to_string());
         self.lowered_enums.push(ty);
         Ok(())
     }
 
     fn lower_struct_named(&mut self, name: &str) -> Result<(), FrontendError> {
-        let Some(declaration) = self.structs.iter().copied().find(|item| item.ident == name) else {
+        let declaration = if let Some(item) = self
+            .structs
+            .iter()
+            .copied()
+            .find(|item| self.keeps(&item.attrs) && item.ident == name)
+        {
+            item.clone()
+        } else if let Some(item) = self.owned_structs.iter().find(|item| item.ident == name) {
+            item.clone()
+        } else {
             return Ok(());
         };
-        let decl = lower_struct(declaration)?;
+        let decl = lower_struct(&declaration)?;
         let referenced: Vec<String> = decl
             .fields
             .iter()
@@ -3301,6 +3577,98 @@ impl<'a> DeclEnv<'a> {
         }
         Ok(())
     }
+
+    /// Copies one declaration from another module of the same crate.
+    ///
+    /// `local` is the name the function uses. A renamed import (`use Tok as
+    /// Word`) is stored under `Word` so the signature and the patterns agree.
+    /// The index is taken out for the lookup so the owned vectors can be
+    /// filled afterwards without borrowing `self` twice.
+    fn pull_external(&mut self, local: &str) -> Result<DeclKind, FrontendError> {
+        if is_vocabulary(local) {
+            return Ok(DeclKind::Missing);
+        }
+        let Some(index) = self.index.take() else {
+            return Ok(DeclKind::Missing);
+        };
+        let Some(file) = self.module_file.clone() else {
+            self.index = Some(index);
+            return Ok(DeclKind::Missing);
+        };
+        let resolved = index
+            .module_of(&file)
+            .map(|module| index.resolve_type(module, &[local.to_owned()]));
+        let cloned = match &resolved {
+            Some(Resolve::Enum { module, name }) => {
+                index.clone_enum(*module, name).map(ClonedDecl::Enum)
+            }
+            Some(Resolve::Struct { module, name }) => {
+                index.clone_struct(*module, name).map(ClonedDecl::Struct)
+            }
+            _ => None,
+        };
+        self.index = Some(index);
+        let Some(resolved) = resolved else {
+            return Ok(DeclKind::Missing);
+        };
+        self.store_clone(local, resolved, cloned)
+    }
+
+    fn store_clone(
+        &mut self,
+        local: &str,
+        resolved: Resolve,
+        cloned: Option<ClonedDecl>,
+    ) -> Result<DeclKind, FrontendError> {
+        match resolved {
+            Resolve::Missing => Ok(DeclKind::Missing),
+            Resolve::Cfg { path } => Err(cfg_indeterminate(&path)),
+            Resolve::Ambiguous { name } => Err(unsupported(ambiguous_module_reason(&name))),
+            Resolve::Duplicate { name } => {
+                Err(unsupported(format!("duplicate type name `{name}`")))
+            }
+            Resolve::Enum { .. } => {
+                if let Some(ClonedDecl::Enum(mut item)) = cloned
+                    && !self.names_a_decl(local)
+                {
+                    rename_ident(&mut item.ident, local);
+                    self.owned_enums.push(item);
+                }
+                Ok(DeclKind::Enum)
+            }
+            Resolve::Struct { .. } => {
+                if let Some(ClonedDecl::Struct(mut item)) = cloned
+                    && !self.names_a_decl(local)
+                {
+                    rename_ident(&mut item.ident, local);
+                    self.owned_structs.push(item);
+                }
+                Ok(DeclKind::Struct)
+            }
+        }
+    }
+
+    fn store_item(&mut self, cloned: ClonedDecl) {
+        match cloned {
+            ClonedDecl::Enum(item) => {
+                let name = item.ident.to_string();
+                if !self.names_a_decl(&name) {
+                    self.owned_enums.push(item);
+                }
+            }
+            ClonedDecl::Struct(item) => {
+                let name = item.ident.to_string();
+                if !self.names_a_decl(&name) {
+                    self.owned_structs.push(item);
+                }
+            }
+        }
+    }
+}
+
+enum ClonedDecl {
+    Enum(ItemEnum),
+    Struct(ItemStruct),
 }
 
 /// Names a signature, a body, or a type mentions: variant-path qualifiers,
@@ -3362,6 +3730,345 @@ impl<'ast> Visit<'ast> for NameCollector {
         self.push_all(&pat.path);
         syn::visit::visit_pat_tuple_struct(self, pat);
     }
+}
+
+/// A multi-segment path needs the crate index. `Tok::Word` is one, so a
+/// function that only mentions `i64` does not.
+fn function_needs_rewrite(function: &ItemFn) -> bool {
+    struct Finder {
+        needed: bool,
+    }
+    impl Visit<'_> for Finder {
+        fn visit_path(&mut self, path: &syn::Path) {
+            if self.needed {
+                return;
+            }
+            if path.leading_colon.is_none() && path.segments.len() > 1 {
+                self.needed = true;
+                return;
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut finder = Finder { needed: false };
+    finder.visit_item_fn(function);
+    finder.needed
+}
+
+/// Rewrites module paths to the declaration's own name and copies those
+/// declarations into `decls`. A cfg-dropped path fails here, before the
+/// signature allowlist can call the name missing.
+fn rewrite_paths(function: &mut ItemFn, decls: &mut DeclEnv<'_>) -> Result<(), FrontendError> {
+    let Some(index) = decls.index.take() else {
+        return Ok(());
+    };
+    let Some(file) = decls.module_file.clone() else {
+        decls.index = Some(index);
+        return Ok(());
+    };
+    let Some(module) = index.module_of(&file) else {
+        decls.index = Some(index);
+        return Ok(());
+    };
+    let mut rewriter = PathRewriter {
+        index: &index,
+        module,
+        error: None,
+        found: Vec::new(),
+    };
+    rewriter.visit_item_fn_mut(function);
+    let error = rewriter.error;
+    let found = rewriter.found;
+    let mut cloned = Vec::new();
+    for resolved in &found {
+        match resolved {
+            Resolve::Enum { module, name } => {
+                if let Some(item) = index.clone_enum(*module, name) {
+                    cloned.push(ClonedDecl::Enum(item));
+                }
+            }
+            Resolve::Struct { module, name } => {
+                if let Some(item) = index.clone_struct(*module, name) {
+                    cloned.push(ClonedDecl::Struct(item));
+                }
+            }
+            Resolve::Cfg { .. }
+            | Resolve::Ambiguous { .. }
+            | Resolve::Duplicate { .. }
+            | Resolve::Missing => {}
+        }
+    }
+    decls.index = Some(index);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    for item in cloned {
+        decls.store_item(item);
+    }
+    Ok(())
+}
+
+struct PathRewriter<'a> {
+    index: &'a CrateIndex,
+    module: usize,
+    error: Option<FrontendError>,
+    found: Vec<Resolve>,
+}
+
+impl PathRewriter<'_> {
+    fn note(&mut self, resolved: Resolve) {
+        let key = match &resolved {
+            Resolve::Enum { module, name } | Resolve::Struct { module, name } => {
+                (*module, name.clone())
+            }
+            Resolve::Cfg { .. }
+            | Resolve::Ambiguous { .. }
+            | Resolve::Duplicate { .. }
+            | Resolve::Missing => return,
+        };
+        let known = self.found.iter().any(|item| match item {
+            Resolve::Enum { module, name } | Resolve::Struct { module, name } => {
+                *module == key.0 && *name == key.1
+            }
+            Resolve::Cfg { .. }
+            | Resolve::Ambiguous { .. }
+            | Resolve::Duplicate { .. }
+            | Resolve::Missing => false,
+        });
+        if !known {
+            self.found.push(resolved);
+        }
+    }
+
+    fn fail(&mut self, resolved: &Resolve) -> bool {
+        match resolved {
+            Resolve::Cfg { path } => {
+                self.error = Some(cfg_indeterminate(path));
+                true
+            }
+            Resolve::Ambiguous { name } => {
+                self.error = Some(unsupported(ambiguous_module_reason(name)));
+                true
+            }
+            Resolve::Duplicate { name } => {
+                self.error = Some(unsupported(format!("duplicate type name `{name}`")));
+                true
+            }
+            Resolve::Enum { .. } | Resolve::Struct { .. } | Resolve::Missing => false,
+        }
+    }
+
+    fn rewrite_type(&mut self, path: &mut syn::Path) {
+        if self.error.is_some() || path.leading_colon.is_some() || path.segments.len() <= 1 {
+            return;
+        }
+        let segments = path_idents(path);
+        let resolved = self.index.resolve_type(self.module, &segments);
+        if self.fail(&resolved) {
+            return;
+        }
+        if let Some(name) = resolved_name(&resolved) {
+            self.note(resolved);
+            set_simple_path(path, &name);
+        }
+    }
+
+    fn rewrite_value(&mut self, path: &mut syn::Path) {
+        if self.error.is_some() || path.leading_colon.is_some() || path.segments.len() < 2 {
+            return;
+        }
+        let segments = path_idents(path);
+        let prefix_len = segments.len().saturating_sub(1);
+        let prefix = segments.get(..prefix_len).unwrap_or(&segments);
+        let prefix_resolved = self.index.resolve_type(self.module, prefix);
+        if self.fail(&prefix_resolved) {
+            return;
+        }
+        if let Resolve::Enum { name, .. } = &prefix_resolved {
+            let name = name.clone();
+            self.note(prefix_resolved);
+            set_variant_path(path, &name);
+            return;
+        }
+        let resolved = self.index.resolve_type(self.module, &segments);
+        if self.fail(&resolved) {
+            return;
+        }
+        if let Some(name) = resolved_name(&resolved) {
+            self.note(resolved);
+            set_simple_path(path, &name);
+        }
+    }
+}
+
+impl VisitMut for PathRewriter<'_> {
+    fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
+        if self.error.is_some() {
+            return;
+        }
+        if type_path.qself.is_none() {
+            self.rewrite_type(&mut type_path.path);
+        }
+        if self.error.is_some() {
+            return;
+        }
+        syn::visit_mut::visit_type_path_mut(self, type_path);
+    }
+
+    fn visit_expr_path_mut(&mut self, expr: &mut syn::ExprPath) {
+        if self.error.is_some() {
+            return;
+        }
+        if expr.qself.is_none() {
+            self.rewrite_value(&mut expr.path);
+        }
+        if self.error.is_some() {
+            return;
+        }
+        syn::visit_mut::visit_expr_path_mut(self, expr);
+    }
+
+    fn visit_expr_struct_mut(&mut self, expr: &mut syn::ExprStruct) {
+        if self.error.is_some() {
+            return;
+        }
+        if expr.qself.is_none() {
+            self.rewrite_value(&mut expr.path);
+        }
+        if self.error.is_some() {
+            return;
+        }
+        syn::visit_mut::visit_expr_struct_mut(self, expr);
+    }
+
+    fn visit_pat_struct_mut(&mut self, pat: &mut syn::PatStruct) {
+        if self.error.is_some() {
+            return;
+        }
+        if pat.qself.is_none() {
+            self.rewrite_value(&mut pat.path);
+        }
+        if self.error.is_some() {
+            return;
+        }
+        syn::visit_mut::visit_pat_struct_mut(self, pat);
+    }
+
+    fn visit_pat_tuple_struct_mut(&mut self, pat: &mut syn::PatTupleStruct) {
+        if self.error.is_some() {
+            return;
+        }
+        if pat.qself.is_none() {
+            self.rewrite_value(&mut pat.path);
+        }
+        if self.error.is_some() {
+            return;
+        }
+        syn::visit_mut::visit_pat_tuple_struct_mut(self, pat);
+    }
+}
+
+fn path_idents(path: &syn::Path) -> Vec<String> {
+    path.segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect()
+}
+
+fn resolved_name(resolved: &Resolve) -> Option<String> {
+    match resolved {
+        Resolve::Enum { name, .. } | Resolve::Struct { name, .. } => Some(name.clone()),
+        Resolve::Cfg { .. }
+        | Resolve::Ambiguous { .. }
+        | Resolve::Duplicate { .. }
+        | Resolve::Missing => None,
+    }
+}
+
+fn set_simple_path(path: &mut syn::Path, name: &str) {
+    let arguments = path
+        .segments
+        .last()
+        .map_or(PathArguments::None, |segment| segment.arguments.clone());
+    let span = path
+        .segments
+        .last()
+        .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
+    path.leading_colon = None;
+    path.segments = Punctuated::new();
+    path.segments.push(syn::PathSegment {
+        ident: ident_at(name, span),
+        arguments,
+    });
+}
+
+fn set_variant_path(path: &mut syn::Path, enum_name: &str) {
+    let Some(last) = path.segments.last().cloned() else {
+        return;
+    };
+    let span = path
+        .segments
+        .first()
+        .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
+    path.leading_colon = None;
+    path.segments = Punctuated::new();
+    path.segments.push(syn::PathSegment {
+        ident: ident_at(enum_name, span),
+        arguments: PathArguments::None,
+    });
+    path.segments.push(last);
+}
+
+fn ident_at(name: &str, span: proc_macro2::Span) -> syn::Ident {
+    if let Some(raw) = name.strip_prefix("r#") {
+        return syn::Ident::new_raw(raw, span);
+    }
+    match syn::parse_str::<syn::Ident>(name) {
+        Ok(mut ident) => {
+            ident.set_span(span);
+            ident
+        }
+        Err(_) => syn::Ident::new("Unresolved", span),
+    }
+}
+
+fn rename_ident(ident: &mut syn::Ident, local: &str) {
+    if *ident == local {
+        return;
+    }
+    *ident = ident_at(local, ident.span());
+}
+
+fn cfg_indeterminate(path: &str) -> FrontendError {
+    unsupported(format!("cfg leaves `{path}` indeterminate"))
+}
+
+/// Names the signature parser already understands without a declaration.
+///
+/// A project-mode lookup of one of these would walk the module tree for
+/// every `i64` parameter. `HashMap` is not here: a user struct of that
+/// name in another file is still a declaration.
+fn is_vocabulary(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "str"
+            | "String"
+            | "Option"
+            | "Result"
+            | "Vec"
+            | "Box"
+            | "f32"
+            | "f64"
+            | "Self"
+            | "self"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+    ) || integer_type_bounds(name).is_some()
+        || integer_carrier_gap(name)
 }
 
 fn referenced_names(function: &ItemFn) -> Vec<String> {
@@ -3598,7 +4305,7 @@ fn scalar_payload_type(
         return Ok(lowered);
     }
     if let Some(name) = plain_type_ident(ty)
-        && env.names_a_decl(&name)
+        && !is_vocabulary(&name)
     {
         return env.declared_payload(&name);
     }
@@ -3731,8 +4438,9 @@ fn struct_field_payload(
     if env.pending.contains(&name) {
         return Err(unsupported(recursive_payload(&name)));
     }
-    match env.classify(&name)? {
+    match env.kind_of(&name)? {
         DeclKind::Missing => Err(unsupported(STRUCT_FIELD)),
+        DeclKind::Cfg => Err(cfg_indeterminate(&name)),
         DeclKind::Struct => Err(unsupported(nested_payload(&name))),
         DeclKind::Enum => {
             env.demand_name(&name)?;
@@ -5233,6 +5941,9 @@ struct StructDecl {
 /// Which declaration a payload name refers to, after duplicate checks.
 enum DeclKind {
     Missing,
+    /// Every local declaration of the name is cfg-dropped. Not the same
+    /// as a name the crate does not declare.
+    Cfg,
     Enum,
     Struct,
 }

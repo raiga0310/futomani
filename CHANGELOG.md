@@ -4,6 +4,41 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.51.0 — 2026-12-07
+
+- Project mode resolves declarations across the crate. The crate
+  root's `mod` tree maps a module path to `foo.rs`, `foo/mod.rs`,
+  or the file named by `#[path]`. A visited set and a depth cap of
+  64 stop cycles. Both `foo.rs` and `foo/mod.rs` fail instead of
+  picking one. A declaration is parsed only when a name asks for
+  it. `use` and `pub use` chains settle by iterating unresolved
+  imports, also capped at 64. A name that does not resolve keeps
+  the allowlist sentence. A name removed by `#[cfg]`, or hidden by
+  a predicate this tool cannot evaluate, is
+  `cfg leaves `{path}` indeterminate`. File mode stays inside the
+  given file. Macros, proc-macros, external crates, and
+  build-script output stay out of scope.
+- The phase 48 `is_word` tests both `Tok::Word` and `Tok::Eof`, so
+  it is not the phase 42 shape. The report is
+  `fn is_word(t: Tok) -> bool`, 2 cells, every check Satisfied.
+  The same function and tests in one file say the same thing. A
+  cross-file copy of the phase 42 shape (`Word`, `Num`, `Eof`,
+  tests of Word and Num only) is 3 cells, B1 Violated, with
+  `Unwitnessed cell: t = Tok::Eof` and
+  `Suggested input: is_word(Tok::Eof)`.
+- `is_origin` is `fn is_origin(p: Point) -> bool`, 9 cells. A1, A2,
+  and C are Satisfied. B1 is Violated and B2 is Satisfied. The
+  inferred domains are `p.x in {-1, 0, 1, 2}` and
+  `p.y in {-1, 0, 1, 2}`. Six cells stay unwitnessed, the same
+  lattice as the phase 44 method form and as the same function in
+  one file. `is_word_reexported` follows `pub use` to
+  `fn is_word_reexported(t: Tok) -> bool`, 2 cells, every check
+  Satisfied, including when the function file has no local `use`.
+- `classify_missing` is unavailable with the allowlist sentence
+  and does not say `cfg leaves`. `is_a` on a feature-gated module
+  is unavailable with `cfg leaves `gated::Tok` indeterminate`.
+  Both still exit 0.
+
 ## 0.50.0 — 2026-12-07
 
 - `--fail-on violated` exits 1 when any of A1, A2, B1, B2, partition

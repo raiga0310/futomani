@@ -14,8 +14,9 @@
 //! No specification, annotations, or test harness are needed: the
 //! input is the implementation source and the test source. The
 //! supported signature and body shapes are deliberately narrow —
-//! mostly small functions over scalars, enums declared in the same
-//! file, structs, tuples, slices, and `Vec` — and anything outside
+//! mostly small functions over scalars, enums and structs declared in
+//! the same file (or elsewhere in the crate, in project mode), tuples,
+//! slices, and `Vec` — and anything outside
 //! them is rejected or skipped with a reason rather than silently
 //! misread. The README lists the exact supported shapes.
 //!
@@ -38,6 +39,7 @@ mod depend;
 pub mod execute;
 pub mod frontend;
 pub mod ir;
+mod modules;
 pub mod project;
 pub mod report;
 pub mod semantics;

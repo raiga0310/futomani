@@ -1,0 +1,11 @@
+[package]
+name = "phase48-cfg-project"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "phase48_cfg_project"
+path = "src/lib.rs"
+
+[features]
+extra = []

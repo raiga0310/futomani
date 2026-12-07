@@ -19,9 +19,10 @@ use futomani::{
         FrontendError, associated_types, method_types, parse_embedded_module_tests,
         parse_embedded_module_tests_for_method, parse_embedded_tests,
         parse_embedded_tests_for_method, parse_instantiated, parse_instantiated_assoc,
-        parse_instantiated_method, parse_tests, parse_tests_and_embedded_modules,
-        parse_tests_and_embedded_modules_for_method, parse_tests_for_method, receiver_out_of_scope,
-        return_constants,
+        parse_instantiated_assoc_project, parse_instantiated_method,
+        parse_instantiated_method_project, parse_instantiated_project, parse_tests,
+        parse_tests_and_embedded_modules, parse_tests_and_embedded_modules_for_method,
+        parse_tests_for_method, receiver_out_of_scope, return_constants,
     },
     ir::{Body, Signature, Ty},
     report::{self, TextStyle, UnsupportedReport},
@@ -324,29 +325,48 @@ fn run(args: &AnalyzeArgs) -> RunResult {
     }
     // Without `--type`: a free function, then one readable state
     // method, then one associated function, then one `&self` method.
-    if futomani::state::has_free_function(&implementation_source, &args.function) {
+    route_untyped_file(
+        args,
+        implementation_path,
+        tests_path,
+        &implementation_source,
+        &tests_source,
+    )
+}
+
+/// File mode with no `--type`: free function, state method, associated
+/// function, then an `&self` method.
+fn route_untyped_file(
+    args: &AnalyzeArgs,
+    implementation_path: &std::path::Path,
+    tests_path: &std::path::Path,
+    implementation_source: &str,
+    tests_source: &str,
+) -> RunResult {
+    if futomani::state::has_free_function(implementation_source, &args.function) {
         return diagnose_files(
             args,
             &file_set(
                 implementation_path,
                 tests_path,
-                &implementation_source,
-                &tests_source,
+                implementation_source,
+                tests_source,
                 DiagnosisEntry::FreeFunction,
             ),
             true,
+            None,
         );
     }
     if let Some(result) = route_state_file(
         args,
         implementation_path,
         tests_path,
-        &implementation_source,
-        &tests_source,
+        implementation_source,
+        tests_source,
     ) {
         return result;
     }
-    match associated_types(&implementation_source, &args.function).as_slice() {
+    match associated_types(implementation_source, &args.function).as_slice() {
         [] => {}
         [only] => {
             return diagnose_files(
@@ -354,18 +374,19 @@ fn run(args: &AnalyzeArgs) -> RunResult {
                 &file_set(
                     implementation_path,
                     tests_path,
-                    &implementation_source,
-                    &tests_source,
+                    implementation_source,
+                    tests_source,
                     DiagnosisEntry::Associated {
                         type_name: Some(only.clone()),
                     },
                 ),
                 true,
+                None,
             );
         }
         several => return Err(ambiguous_associated(&args.function, several).into()),
     }
-    match method_types(&implementation_source, &args.function).as_slice() {
+    match method_types(implementation_source, &args.function).as_slice() {
         [] => {}
         [only] => {
             return diagnose_files(
@@ -373,18 +394,19 @@ fn run(args: &AnalyzeArgs) -> RunResult {
                 &file_set(
                     implementation_path,
                     tests_path,
-                    &implementation_source,
-                    &tests_source,
+                    implementation_source,
+                    tests_source,
                     DiagnosisEntry::Method {
                         type_name: only.clone(),
                     },
                 ),
                 true,
+                None,
             );
         }
         several => return Err(ambiguous_method(&args.function, several).into()),
     }
-    if let Some(reason) = receiver_out_of_scope(&implementation_source, &args.function, None) {
+    if let Some(reason) = receiver_out_of_scope(implementation_source, &args.function, None) {
         return report_boundary(args, &reason);
     }
     diagnose_files(
@@ -392,11 +414,12 @@ fn run(args: &AnalyzeArgs) -> RunResult {
         &file_set(
             implementation_path,
             tests_path,
-            &implementation_source,
-            &tests_source,
+            implementation_source,
+            tests_source,
             DiagnosisEntry::FreeFunction,
         ),
         true,
+        None,
     )
 }
 
@@ -419,6 +442,9 @@ struct SourceSet {
     /// the same parse, so `embedded_sources` stays empty there.
     combined_module_tests: bool,
     implementation_path: Option<PathBuf>,
+    /// The on-disk file that defines the target. Project mode sets this
+    /// so declaration lookup reads that module, not the sliced view.
+    module_file: Option<PathBuf>,
     implementation_label: String,
     tests_label: String,
     implementation: String,
@@ -505,26 +531,61 @@ fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, 
     Ok(total)
 }
 
-/// The free-function diagnosis over one source set.
-fn diagnose_files(args: &AnalyzeArgs, set: &SourceSet, allow_execute: bool) -> RunResult {
-    let tests_joined = set.test_texts.join("\n");
-    let mut parsed = match &set.entry {
-        DiagnosisEntry::FreeFunction => {
-            parse_instantiated(&set.implementation, &tests_joined, &args.function)
+/// Parses the target, using the crate index when project mode named a module file.
+fn parse_entry(
+    function: &str,
+    set: &SourceSet,
+    tests_joined: &str,
+    project_root: Option<&std::path::Path>,
+) -> Result<futomani::frontend::Instantiated, FrontendError> {
+    match (&set.entry, project_root, set.module_file.as_deref()) {
+        (DiagnosisEntry::FreeFunction, Some(root), Some(file)) => {
+            parse_instantiated_project(&set.implementation, tests_joined, function, root, file)
         }
-        DiagnosisEntry::Associated { type_name } => parse_instantiated_assoc(
+        (DiagnosisEntry::Associated { type_name }, Some(root), Some(file)) => {
+            parse_instantiated_assoc_project(
+                &set.implementation,
+                tests_joined,
+                function,
+                type_name.as_deref(),
+                root,
+                file,
+            )
+        }
+        (DiagnosisEntry::Method { type_name }, Some(root), Some(file)) => {
+            parse_instantiated_method_project(
+                &set.implementation,
+                tests_joined,
+                function,
+                Some(type_name),
+                root,
+                file,
+            )
+        }
+        (DiagnosisEntry::FreeFunction, _, _) => {
+            parse_instantiated(&set.implementation, tests_joined, function)
+        }
+        (DiagnosisEntry::Associated { type_name }, _, _) => parse_instantiated_assoc(
             &set.implementation,
-            &tests_joined,
-            &args.function,
+            tests_joined,
+            function,
             type_name.as_deref(),
         ),
-        DiagnosisEntry::Method { type_name } => parse_instantiated_method(
-            &set.implementation,
-            &tests_joined,
-            &args.function,
-            Some(type_name),
-        ),
-    };
+        (DiagnosisEntry::Method { type_name }, _, _) => {
+            parse_instantiated_method(&set.implementation, tests_joined, function, Some(type_name))
+        }
+    }
+}
+
+/// The free-function diagnosis over one source set.
+fn diagnose_files(
+    args: &AnalyzeArgs,
+    set: &SourceSet,
+    allow_execute: bool,
+    project_root: Option<&std::path::Path>,
+) -> RunResult {
+    let tests_joined = set.test_texts.join("\n");
+    let mut parsed = parse_entry(&args.function, set, &tests_joined, project_root);
     let mut out = io::stdout().lock();
     let style = args.color.text_style(&out);
 
@@ -799,7 +860,7 @@ fn route_typed_file(
             implementation_source,
             tests_source,
         ) {
-            return diagnose_files(args, &set, true);
+            return diagnose_files(args, &set, true, None);
         }
         return run_state(args, Some(type_name), implementation_source, tests_source);
     }
@@ -819,6 +880,7 @@ fn route_typed_file(
                 },
             ),
             true,
+            None,
         );
     }
     if method_types(implementation_source, &args.function)
@@ -837,6 +899,7 @@ fn route_typed_file(
                 },
             ),
             true,
+            None,
         );
     }
     if let Some(reason) =
@@ -877,6 +940,7 @@ fn file_set(
         embedded_module_only: false,
         combined_module_tests: false,
         implementation_path: Some(implementation_path.to_path_buf()),
+        module_file: None,
         implementation_label: implementation_path.display().to_string(),
         tests_label: tests_path.display().to_string(),
         implementation: implementation.to_owned(),
@@ -908,7 +972,7 @@ fn route_state_file(
         implementation_source,
         tests_source,
     ) {
-        return Some(diagnose_files(args, &set, true));
+        return Some(diagnose_files(args, &set, true, None));
     }
     Some(run_state(args, None, implementation_source, tests_source))
 }
@@ -964,6 +1028,7 @@ fn method_project_set(
         embedded_module_only: true,
         combined_module_tests: true,
         implementation_path: None,
+        module_file: Some(file.path.clone()),
         implementation_label: file.path.display().to_string(),
         tests_label: "the project".to_string(),
         implementation: futomani::project::function_view(&file.source),
@@ -1040,7 +1105,7 @@ fn route_state_project(
     match candidates.as_slice() {
         [(imp, target, file)] => {
             if let Some(set) = project_method_fallback(args, project, imp, *target, file) {
-                return Some(diagnose_files(args, &set, false));
+                return Some(diagnose_files(args, &set, false, Some(&project.root)));
             }
             note_state_flags(args);
             Some(report_state(
@@ -1096,7 +1161,7 @@ fn route_typed_project(
     match candidates.as_slice() {
         [(imp, target, file)] => {
             if let Some(set) = project_method_fallback(args, project, imp, *target, file) {
-                return diagnose_files(args, &set, false);
+                return diagnose_files(args, &set, false, Some(&project.root));
             }
             note_state_flags(args);
             report_state(
@@ -1191,6 +1256,7 @@ fn run_project(args: &AnalyzeArgs) -> RunResult {
                     embedded_module_only: true,
                     combined_module_tests: true,
                     implementation_path: None,
+                    module_file: Some(only.path.clone()),
                     implementation_label: only.path.display().to_string(),
                     tests_label: "the project".to_string(),
                     implementation: futomani::project::function_view(&only.source),
@@ -1198,6 +1264,7 @@ fn run_project(args: &AnalyzeArgs) -> RunResult {
                     embedded_sources: Vec::new(),
                 },
                 false,
+                Some(&project.root),
             )
         }
         [] => {
@@ -1317,6 +1384,7 @@ fn diagnose_associated_sites(
             embedded_module_only: true,
             combined_module_tests: true,
             implementation_path: None,
+            module_file: Some(site.file.path.clone()),
             implementation_label: site.file.path.display().to_string(),
             tests_label: "the project".to_string(),
             implementation: futomani::project::function_view(&site.file.source),
@@ -1324,6 +1392,7 @@ fn diagnose_associated_sites(
             embedded_sources: Vec::new(),
         },
         false,
+        Some(&project.root),
     )
 }
 
@@ -1413,6 +1482,7 @@ fn diagnose_method_sites(
             embedded_module_only: true,
             combined_module_tests: true,
             implementation_path: None,
+            module_file: Some(site.file.path.clone()),
             implementation_label: site.file.path.display().to_string(),
             tests_label: "the project".to_string(),
             implementation: futomani::project::function_view(&site.file.source),
@@ -1420,6 +1490,7 @@ fn diagnose_method_sites(
             embedded_sources: Vec::new(),
         },
         false,
+        Some(&project.root),
     )
 }
 

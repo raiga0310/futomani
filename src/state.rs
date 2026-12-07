@@ -1,10 +1,16 @@
 //! Diagnosis of unit tests for a stateful type.
 //!
-//! The target is a struct with at most one `HashMap` or `BTreeMap`
-//! field, at least one field in all, and methods over that state.
-//! Scalar fields (an integer, `bool`, `char`, or string) may stand
-//! alone or sit beside the map. A struct with no fields is not a
-//! state type. Map keys and values are integers or strings.
+//! The target is a struct with at least one field and methods over that
+//! state. Each `HashMap` or `BTreeMap` field is its own component, and so
+//! is a same-crate struct whose methods match the map vocabulary by
+//! signature (insert a key, get a key, remove a key, length). A custom
+//! collection is simulated as an abstract map: get returns the first
+//! value inserted for a key, and length is a feature only when the
+//! declared `len` is that key count. Scalar fields (an integer, `bool`,
+//! `char`, or string) may stand alone or sit beside the maps. A struct
+//! with no fields is not a state type. Map keys and values are integers
+//! or strings. A single standard map keeps the cells it had when one
+//! map was the whole vocabulary.
 //! A test is a trace from a constructor. A `for _ in 0..N` loop whose
 //! body is only calls on that receiver is unrolled, at most 64 times;
 //! a larger bound is unrolled up to that cap and reported as truncated.
@@ -36,7 +42,7 @@ use crate::semantics::eval_arith;
 /// Whether stored map values are integers or strings.
 ///
 /// A missing key still has to become `None` of the right optional
-/// shape, so the kind lives on the store rather than on a present entry.
+/// shape, so the kind lives on the component rather than on a present entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MapValueKind {
     /// Integer values. Observations use [`Value::OptionInt`].
@@ -45,22 +51,169 @@ enum MapValueKind {
     Str,
 }
 
-/// The concrete store a trace builds: one map and the scalar fields.
+/// How one map component behaves under insert and `len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapModel {
+    /// `HashMap` or `BTreeMap`. Insert replaces. `len` is the key count.
+    Std,
+    /// A same-crate struct read as an abstract map.
+    ///
+    /// Get returns the first value inserted for a key. A later insert
+    /// does not replace it. `len_is_key_count` is whether every
+    /// length method on the struct returns that key count.
+    Abstract {
+        /// Use length as a feature only when this is true.
+        len_is_key_count: bool,
+    },
+}
+
+/// One map-like field: a standard map, or a custom collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapComponent {
+    /// The field name on the state struct.
+    name: String,
+    /// Key type. An integer or a string.
+    key_ty: Ty,
+    /// Stored value type. An integer or a string.
+    value_ty: Ty,
+    /// Standard overwrite map, or an abstract custom collection.
+    model: MapModel,
+    /// Why length is not a feature, when the collection declares a `len`
+    /// that is not the abstract map's key count.
+    len_note: Option<String>,
+    /// Method names whose signature is an insert.
+    insert: Vec<String>,
+    /// Method names whose signature is a get.
+    get: Vec<String>,
+    /// Method names whose signature is a remove.
+    remove: Vec<String>,
+    /// `clear` on a standard map. Custom collections are not given this
+    /// name: a zero-argument `&mut self` method is too easy to misread.
+    clear: Vec<String>,
+    /// `contains_key` on a standard map.
+    contains: Vec<String>,
+    /// Method names whose signature is a length.
+    len: Vec<String>,
+    /// `is_empty` on a standard map.
+    is_empty: Vec<String>,
+}
+
+impl MapComponent {
+    fn value_kind(&self) -> MapValueKind {
+        if self.value_ty.is_str_carrier() {
+            MapValueKind::Str
+        } else {
+            MapValueKind::Int
+        }
+    }
+
+    fn first_wins(&self) -> bool {
+        matches!(self.model, MapModel::Abstract { .. })
+    }
+
+    /// Whether a body that reads `len` may split cells on emptiness.
+    fn len_is_feature(&self) -> bool {
+        match self.model {
+            MapModel::Std => true,
+            MapModel::Abstract { len_is_key_count } => len_is_key_count,
+        }
+    }
+
+    fn std(name: String, key_ty: Ty, value_ty: Ty) -> Self {
+        MapComponent {
+            name,
+            key_ty,
+            value_ty,
+            model: MapModel::Std,
+            len_note: None,
+            insert: vec!["insert".to_string()],
+            get: vec!["get".to_string()],
+            remove: vec!["remove".to_string()],
+            clear: vec!["clear".to_string()],
+            contains: vec!["contains_key".to_string()],
+            len: vec!["len".to_string()],
+            is_empty: vec!["is_empty".to_string()],
+        }
+    }
+}
+
+/// The entries of one component inside a [`Store`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapSlot {
+    entries: BTreeMap<Value, Value>,
+    kind: MapValueKind,
+    /// Keep the first value written for a key.
+    first: bool,
+}
+
+impl MapSlot {
+    fn empty(component: &MapComponent) -> Self {
+        MapSlot {
+            entries: BTreeMap::new(),
+            kind: component.value_kind(),
+            first: component.first_wins(),
+        }
+    }
+
+    fn optional(&self, value: Option<Value>) -> Value {
+        optional_value(self.kind, value)
+    }
+}
+
+fn optional_value(kind: MapValueKind, value: Option<Value>) -> Value {
+    match kind {
+        MapValueKind::Str => Value::Fin(value.map(Box::new)),
+        MapValueKind::Int => match value {
+            Some(Value::Int(number)) => Value::OptionInt(Some(number)),
+            None => Value::OptionInt(None),
+            Some(other) => Value::Fin(Some(Box::new(other))),
+        },
+    }
+}
+
+/// The concrete store a trace builds: one slot per map component, plus scalars.
+///
+/// [`Store::entries`] mirrors the sole component when the type has exactly
+/// one map, which is the store a single-map diagnosis has always exposed.
+/// With several maps the field stays empty; each component lives in `maps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Store {
-    /// Map entries. Keys and values are [`Value::Int`] or [`Value::Str`].
+    /// Entries of the sole map component.
+    ///
+    /// Keys and values are [`Value::Int`] or [`Value::Str`]. Empty when
+    /// the type has no map or more than one.
     pub entries: BTreeMap<Value, Value>,
     /// Scalar fields by name, including fields the target body ignores.
     pub scalars: BTreeMap<String, Value>,
     kind: MapValueKind,
+    maps: BTreeMap<String, MapSlot>,
 }
 
 impl Store {
-    fn empty(kind: MapValueKind) -> Self {
-        Store {
+    fn from_components(components: &[MapComponent]) -> Self {
+        let mut maps = BTreeMap::new();
+        for component in components {
+            maps.insert(component.name.clone(), MapSlot::empty(component));
+        }
+        let kind = components
+            .first()
+            .map_or(MapValueKind::Int, MapComponent::value_kind);
+        let mut store = Store {
             entries: BTreeMap::new(),
             scalars: BTreeMap::new(),
             kind,
+            maps,
+        };
+        store.sync_primary();
+        store
+    }
+
+    fn sync_primary(&mut self) {
+        if self.maps.len() == 1 {
+            if let Some(slot) = self.maps.values().next() {
+                self.entries.clone_from(&slot.entries);
+                self.kind = slot.kind;
+            }
         }
     }
 
@@ -71,18 +224,13 @@ impl Store {
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-
-    fn optional(&self, value: Option<Value>) -> Value {
-        match self.kind {
-            MapValueKind::Str => Value::Fin(value.map(Box::new)),
-            MapValueKind::Int => match value {
-                Some(Value::Int(number)) => Value::OptionInt(Some(number)),
-                None => Value::OptionInt(None),
-                Some(other) => Value::Fin(Some(Box::new(other))),
-            },
-        }
-    }
 }
+
+/// Most cells a product of component features is allowed to build.
+///
+/// The same cap the anchored decomposition uses. A larger product is not
+/// built, and the report says so instead of dropping cells quietly.
+const STATE_CELL_CAP: usize = 4096;
 
 /// An expression over parameters, literals, and scalar fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,31 +305,37 @@ pub struct StateMethod {
     pub body: StateBody,
 }
 
-/// The target type: at most one map field, its scalar fields, and its methods.
+/// The target type: its map components, its scalar fields, and its methods.
 #[derive(Debug, Clone)]
 pub struct StateImpl {
     /// The type name.
     pub type_name: String,
-    /// The map field name.
+    /// The first map component's field name.
     ///
     /// Empty when the type has no map. A scalar-only struct is still a
-    /// state type when it has at least one scalar field.
+    /// state type when it has at least one scalar field. With several
+    /// maps this is the first component, so a non-empty name still means
+    /// the type has a map.
     pub field: String,
-    /// Key type. An integer or a string, or [`Ty::Unit`] when there is no map.
+    /// Key type of [`Self::field`]. An integer or a string, or [`Ty::Unit`]
+    /// when there is no map.
     pub key_ty: Ty,
-    /// Stored value type. An integer or a string, or [`Ty::Unit`] when there is no map.
+    /// Stored value type of [`Self::field`]. An integer or a string, or
+    /// [`Ty::Unit`] when there is no map.
     pub value_ty: Ty,
-    /// Scalar fields beside the map, in source order.
+    /// Scalar fields beside the maps, in source order.
     ///
     /// A field the target body does not read stays here so constructors
     /// can still initialize it. It does not become a cell.
     pub scalars: Vec<ScalarField>,
-    /// Associated functions with no receiver that build an empty map.
+    /// Associated functions with no receiver that build empty maps.
     pub constructors: Vec<String>,
     /// All readable methods, in source order.
     pub methods: Vec<StateMethod>,
     /// How each constructor initializes the scalar fields.
     ctor_specs: Vec<CtorSpec>,
+    /// Map components in source order. Empty for a scalar-only type.
+    maps: Vec<MapComponent>,
 }
 
 impl StateImpl {
@@ -189,14 +343,6 @@ impl StateImpl {
     #[must_use]
     pub fn method(&self, name: &str) -> Option<&StateMethod> {
         self.methods.iter().find(|method| method.name == name)
-    }
-
-    fn value_kind(&self) -> MapValueKind {
-        if self.value_ty.is_str_carrier() {
-            MapValueKind::Str
-        } else {
-            MapValueKind::Int
-        }
     }
 
     fn scalar_ty(&self, name: &str) -> Option<&Ty> {
@@ -207,15 +353,20 @@ impl StateImpl {
     }
 
     fn has_map(&self) -> bool {
-        !self.field.is_empty()
+        !self.maps.is_empty()
     }
 }
 
-/// A mutation of the map or of a scalar field.
+/// A mutation of one map component or of a scalar field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapOp {
-    /// `insert(key, value)`; returns the old value.
+    /// `insert(key, value)`.
+    ///
+    /// A standard map returns the old value and replaces it. An abstract
+    /// collection keeps the first value and returns no replaced value.
     Insert {
+        /// The map component's field name.
+        field: String,
         /// Key expression over the method's parameters.
         key: ScalarExpr,
         /// Value expression over the method's parameters.
@@ -223,11 +374,16 @@ pub enum MapOp {
     },
     /// `remove(key)`; returns the old value.
     Remove {
+        /// The map component's field name.
+        field: String,
         /// Key expression over the method's parameters.
         key: ScalarExpr,
     },
     /// `clear()`.
-    Clear,
+    Clear {
+        /// The map component's field name.
+        field: String,
+    },
     /// `self.field = expr`, including `+=` and `-=` rewritten as arithmetic.
     SetField {
         /// The scalar field name.
@@ -237,17 +393,33 @@ pub enum MapOp {
     },
 }
 
-/// A read of the map with no effect.
+/// A read of one map component with no effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapObs {
     /// `get(key)`, as an optional integer or string.
-    Get(ScalarExpr),
+    Get {
+        /// The map component's field name.
+        field: String,
+        /// Key expression over the method's parameters.
+        key: ScalarExpr,
+    },
     /// `contains_key(key)`.
-    Contains(ScalarExpr),
+    Contains {
+        /// The map component's field name.
+        field: String,
+        /// Key expression over the method's parameters.
+        key: ScalarExpr,
+    },
     /// `len()`.
-    Len,
+    Len {
+        /// The map component's field name.
+        field: String,
+    },
     /// `is_empty()`.
-    IsEmpty,
+    IsEmpty {
+        /// The map component's field name.
+        field: String,
+    },
 }
 
 /// The value an observation is compared against.
@@ -291,12 +463,24 @@ struct FieldAtom {
 /// A condition over the pre-state and the method's parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateCond {
-    /// `contains_key(key)`.
-    Contains(ScalarExpr),
+    /// `contains_key(key)` on one component.
+    Contains {
+        /// The map component's field name.
+        field: String,
+        /// Key expression over the method's parameters.
+        key: ScalarExpr,
+    },
     /// An observation equals a value.
     ObsEq(MapObs, ObsValue),
-    /// `len()` compared against a literal.
-    LenCmp(CmpOp, i128),
+    /// `len()` of one component compared against a literal.
+    LenCmp {
+        /// The map component's field name.
+        field: String,
+        /// The comparison.
+        op: CmpOp,
+        /// The literal length.
+        literal: i128,
+    },
     /// A scalar field compared with a literal.
     Field {
         /// The field name.
@@ -413,27 +597,57 @@ pub fn simulate(body: &StateBody, state: &mut Store, args: &[Value]) -> Result<V
 
 fn apply_op(op: &MapOp, state: &mut Store, args: &[Value]) -> Result<Value, String> {
     match op {
-        MapOp::Insert { key, value } => {
+        MapOp::Insert { field, key, value } => {
             let key = eval_key(key, state, args)?;
             let value = eval_stored(value, state, args)?;
-            let old = state.entries.insert(key, value);
-            Ok(state.optional(old))
+            with_slot(state, field, |slot| {
+                let old = if slot.first && slot.entries.contains_key(&key) {
+                    None
+                } else {
+                    slot.entries.insert(key, value)
+                };
+                Ok(slot.optional(old))
+            })
         }
-        MapOp::Remove { key } => {
+        MapOp::Remove { field, key } => {
             let key = eval_key(key, state, args)?;
-            let old = state.entries.remove(&key);
-            Ok(state.optional(old))
+            with_slot(state, field, |slot| {
+                let old = slot.entries.remove(&key);
+                Ok(slot.optional(old))
+            })
         }
-        MapOp::Clear => {
-            state.entries.clear();
+        MapOp::Clear { field } => with_slot(state, field, |slot| {
+            slot.entries.clear();
             Ok(Value::Unit)
-        }
+        }),
         MapOp::SetField { name, value } => {
             let value = eval_scalar(value, state, args)?;
             state.scalars.insert(name.clone(), value);
             Ok(Value::Unit)
         }
     }
+}
+
+/// Mutates one component and, when it is the only map, mirrors it into [`Store::entries`].
+fn with_slot<T>(
+    state: &mut Store,
+    field: &str,
+    body: impl FnOnce(&mut MapSlot) -> Result<T, String>,
+) -> Result<T, String> {
+    let mirror = state.maps.len() == 1;
+    let (result, snapshot) = {
+        let Some(slot) = state.maps.get_mut(field) else {
+            return Err(format!("map field `{field}` is not in the store"));
+        };
+        let result = body(slot)?;
+        let snapshot = mirror.then(|| (slot.entries.clone(), slot.kind));
+        (result, snapshot)
+    };
+    if let Some((entries, kind)) = snapshot {
+        state.entries = entries;
+        state.kind = kind;
+    }
+    Ok(result)
 }
 
 fn eval_key(key: &ScalarExpr, state: &Store, args: &[Value]) -> Result<Value, String> {
@@ -513,18 +727,44 @@ fn expect_int(value: Value) -> Result<i128, String> {
     }
 }
 
+fn slot_of<'a>(state: &'a Store, field: &str) -> Result<&'a MapSlot, String> {
+    state
+        .maps
+        .get(field)
+        .ok_or_else(|| format!("map field `{field}` is not in the store"))
+}
+
 fn eval_obs(obs: &MapObs, state: &Store, args: &[Value]) -> Result<Value, String> {
     match obs {
-        MapObs::Get(key) => {
+        MapObs::Get { field, key } => {
             let key = eval_key(key, state, args)?;
-            Ok(state.optional(state.entries.get(&key).cloned()))
+            let slot = slot_of(state, field)?;
+            Ok(slot.optional(slot.entries.get(&key).cloned()))
         }
-        MapObs::Contains(key) => {
+        MapObs::Contains { field, key } => {
             let key = eval_key(key, state, args)?;
-            Ok(Value::Bool(state.entries.contains_key(&key)))
+            let slot = slot_of(state, field)?;
+            Ok(Value::Bool(slot.entries.contains_key(&key)))
         }
-        MapObs::Len => Ok(Value::Int(i128::try_from(state.len()).unwrap_or(i128::MAX))),
-        MapObs::IsEmpty => Ok(Value::Bool(state.is_empty())),
+        MapObs::Len { field } => {
+            let slot = slot_of(state, field)?;
+            Ok(Value::Int(
+                i128::try_from(slot.entries.len()).unwrap_or(i128::MAX),
+            ))
+        }
+        MapObs::IsEmpty { field } => {
+            let slot = slot_of(state, field)?;
+            Ok(Value::Bool(slot.entries.is_empty()))
+        }
+    }
+}
+
+fn obs_field(obs: &MapObs) -> &str {
+    match obs {
+        MapObs::Get { field, .. }
+        | MapObs::Contains { field, .. }
+        | MapObs::Len { field }
+        | MapObs::IsEmpty { field } => field,
     }
 }
 
@@ -543,7 +783,7 @@ fn eval_result(
             .ok_or_else(|| format!("parameter {index} is out of range")),
         StateResult::Arith(arith) => eval_arith(arith, args).map(Value::Int),
         StateResult::SomeArith(arith) => {
-            eval_arith(arith, args).map(|value| state.optional(Some(Value::Int(value))))
+            eval_arith(arith, args).map(|value| optional_value(state.kind, Some(Value::Int(value))))
         }
         StateResult::Observation(obs) => eval_obs(obs, state, args),
         StateResult::Field(name) => state
@@ -556,28 +796,39 @@ fn eval_result(
 
 fn eval_cond(cond: &StateCond, state: &Store, args: &[Value]) -> bool {
     match cond {
-        StateCond::Contains(key) => {
-            eval_key(key, state, args).is_ok_and(|key| state.entries.contains_key(&key))
-        }
+        StateCond::Contains { field, key } => eval_key(key, state, args).is_ok_and(|key| {
+            state
+                .maps
+                .get(field)
+                .is_some_and(|slot| slot.entries.contains_key(&key))
+        }),
         StateCond::ObsEq(obs, expected) => {
             let Ok(actual) = eval_obs(obs, state, args) else {
                 return false;
             };
+            let kind = state
+                .maps
+                .get(obs_field(obs))
+                .map_or(state.kind, |slot| slot.kind);
             let expected = match expected {
                 ObsValue::Literal(value) => value.clone(),
                 ObsValue::Param(index) => match args.get(*index) {
-                    Some(Value::Int(value)) if matches!(state.kind, MapValueKind::Int) => {
-                        state.optional(Some(Value::Int(*value)))
+                    Some(Value::Int(value)) if matches!(kind, MapValueKind::Int) => {
+                        optional_value(kind, Some(Value::Int(*value)))
                     }
-                    Some(Value::Str(value)) => state.optional(Some(Value::Str(value.clone()))),
+                    Some(Value::Str(value)) => {
+                        optional_value(kind, Some(Value::Str(value.clone())))
+                    }
                     Some(other) => other.clone(),
                     None => return false,
                 },
             };
             actual == expected
         }
-        StateCond::LenCmp(op, literal) => {
-            let len = i128::try_from(state.len()).unwrap_or(i128::MAX);
+        StateCond::LenCmp { field, op, literal } => {
+            let len = state.maps.get(field).map_or(0, |slot| {
+                i128::try_from(slot.entries.len()).unwrap_or(i128::MAX)
+            });
             cmp_int(*op, len, *literal)
         }
         StateCond::Field { name, op, literal } => state
@@ -658,9 +909,9 @@ fn unsupported(message: impl Into<String>) -> FrontendError {
 ///
 /// # Errors
 ///
-/// Returns an error when the type is not a single-map struct, a method
-/// uses types outside the state vocabulary, or the named method is not
-/// a readable method of the type.
+/// Returns an error when the type is not a state struct, a method uses
+/// types outside the state vocabulary, or the named method is not a
+/// readable method of the type.
 fn parse_state_type(source: &str, type_name: &str) -> Result<StateImpl, FrontendError> {
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
     parse_state_type_in(&file, type_name)
@@ -669,7 +920,7 @@ fn parse_state_type(source: &str, type_name: &str) -> Result<StateImpl, Frontend
 /// [`parse_state_type`] over an already parsed file, so discovery
 /// can try every struct in a file against one parse.
 fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, FrontendError> {
-    let mut found: Option<(String, Ty, Ty, Vec<ScalarField>)> = None;
+    let mut found: Option<(Vec<MapComponent>, Vec<ScalarField>)> = None;
     for item in &file.items {
         let Item::Struct(strukt) = item else { continue };
         if strukt.ident != type_name {
@@ -681,10 +932,18 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
             )));
         }
         let named = named_state_fields(&strukt.fields, type_name)?;
-        found = Some(split_state_fields(&named.named, type_name)?);
+        found = Some(split_state_fields(file, &named.named, type_name)?);
     }
-    let Some((field, key_ty, value_ty, scalars)) = found else {
+    let Some((maps, scalars)) = found else {
         return Err(unsupported(format!("no struct `{type_name}`")));
+    };
+    let (field, key_ty, value_ty) = match maps.first() {
+        Some(component) => (
+            component.name.clone(),
+            component.key_ty.clone(),
+            component.value_ty.clone(),
+        ),
+        None => (String::new(), Ty::Unit, Ty::Unit),
     };
     let mut methods = Vec::new();
     let mut constructors = Vec::new();
@@ -704,8 +963,8 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
                 .iter()
                 .any(|input| matches!(input, syn::FnArg::Receiver(_)));
             if has_receiver {
-                methods.push(parse_state_method(method, &field, &scalars, type_name)?);
-            } else if let Some(spec) = parse_constructor(method, &field, &scalars, type_name)? {
+                methods.push(parse_state_method(method, &maps, &scalars, type_name)?);
+            } else if let Some(spec) = parse_constructor(method, &maps, &scalars, type_name)? {
                 constructors.push(spec.name.clone());
                 ctor_specs.push(spec);
             }
@@ -728,6 +987,7 @@ fn parse_state_type_in(file: &syn::File, type_name: &str) -> Result<StateImpl, F
         constructors,
         methods,
         ctor_specs,
+        maps,
     })
 }
 
@@ -761,14 +1021,19 @@ pub fn parse_state_implementation(
     }
     let file = syn::parse_file(source).map_err(FrontendError::Parse)?;
     let mut parsed: Vec<StateImpl> = Vec::new();
+    let mut declared_failures: Vec<FrontendError> = Vec::new();
     for item in &file.items {
         let Item::Struct(strukt) = item else { continue };
         let name = strukt.ident.to_string();
         if parsed.iter().any(|imp| imp.type_name == name) {
             continue;
         }
-        if let Ok(imp) = parse_state_type_in(&file, &name) {
-            parsed.push(imp);
+        match parse_state_type_in(&file, &name) {
+            Ok(imp) => parsed.push(imp),
+            Err(error) if struct_declares_method(&file, &name, method_name) => {
+                declared_failures.push(error);
+            }
+            Err(_) => {}
         }
     }
     let candidates: Vec<&StateImpl> = parsed
@@ -785,6 +1050,17 @@ pub fn parse_state_implementation(
             Ok(((*imp).clone(), target))
         }
         [] => {
+            if declared_failures.len() == 1 {
+                return Err(declared_failures.remove(0));
+            }
+            if declared_failures.len() > 1 {
+                let reasons = declared_failures
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(unsupported(reasons));
+            }
             if let [only] = parsed.as_slice() {
                 return Err(unsupported(format!(
                     "state type `{}` has no readable method `{method_name}`",
@@ -793,7 +1069,7 @@ pub fn parse_state_implementation(
             }
             if parsed.is_empty() {
                 return Err(unsupported(
-                    "no struct with at most one HashMap or BTreeMap field, at least one field, and a constructor",
+                    "no struct with a map or scalar field and a constructor",
                 ));
             }
             let names = parsed
@@ -877,6 +1153,20 @@ fn option_argument(ty: &Type) -> Option<&Type> {
     inners.next().is_none().then_some(inner)
 }
 
+fn struct_declares_method(file: &syn::File, type_name: &str, method_name: &str) -> bool {
+    file.items.iter().any(|item| {
+        let Item::Impl(imp) = item else {
+            return false;
+        };
+        if imp.trait_.is_some() || !is_self_type(&imp.self_ty, type_name) {
+            return false;
+        }
+        imp.items.iter().any(|impl_item| {
+            matches!(impl_item, ImplItem::Fn(method) if method.sig.ident == method_name)
+        })
+    })
+}
+
 fn is_self_type(ty: &Type, type_name: &str) -> bool {
     let Type::Path(path) = ty else { return false };
     path.path
@@ -910,15 +1200,18 @@ fn no_fields_reason(type_name: &str) -> String {
     format!("a type with no fields is not a state type; `{type_name}` has no fields")
 }
 
-/// Splits the struct into its map field, if it has one, and its scalar fields.
+/// Splits the struct into map components and scalar fields.
 ///
 /// Zero maps is a state type when at least one scalar field remains.
-/// Two maps stay outside the vocabulary.
+/// A same-crate struct is a map component when its methods match the
+/// map vocabulary by signature. A type that does not match falls through
+/// to the shared type parser, which is the existing rejection.
 fn split_state_fields(
+    file: &syn::File,
     fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
     type_name: &str,
-) -> Result<(String, Ty, Ty, Vec<ScalarField>), FrontendError> {
-    let mut maps: Vec<(String, &Type)> = Vec::new();
+) -> Result<(Vec<MapComponent>, Vec<ScalarField>), FrontendError> {
+    let mut maps = Vec::new();
     let mut scalars = Vec::new();
     for field in fields {
         let name = field
@@ -927,7 +1220,12 @@ fn split_state_fields(
             .map(ToString::to_string)
             .unwrap_or_default();
         if map_type_name(&field.ty).is_some() {
-            maps.push((name, &field.ty));
+            let (key_ty, value_ty) = map_field_types(&field.ty, type_name, &name)?;
+            maps.push(MapComponent::std(name, key_ty, value_ty));
+            continue;
+        }
+        if let Some(component) = custom_component(file, &name, &field.ty) {
+            maps.push(component);
             continue;
         }
         let ty = parse_type(&field.ty, &name, &[], &[], &[])?;
@@ -939,20 +1237,10 @@ fn split_state_fields(
             "field `{name}` of `{type_name}` is not a HashMap, a BTreeMap, or a scalar (integer, bool, char, or string)"
         )));
     }
-    if maps.len() > 1 {
-        return Err(unsupported(format!(
-            "state type `{type_name}` has {} map fields; diagnosis covers one HashMap or BTreeMap, with scalar fields beside it",
-            maps.len()
-        )));
+    if maps.is_empty() && scalars.is_empty() {
+        return Err(unsupported(no_fields_reason(type_name)));
     }
-    let Some((field_name, field_ty)) = maps.into_iter().next() else {
-        if scalars.is_empty() {
-            return Err(unsupported(no_fields_reason(type_name)));
-        }
-        return Ok((String::new(), Ty::Unit, Ty::Unit, scalars));
-    };
-    let (key_ty, value_ty) = map_field_types(field_ty, type_name)?;
-    Ok((field_name, key_ty, value_ty, scalars))
+    Ok((maps, scalars))
 }
 
 fn map_type_name(ty: &Type) -> Option<String> {
@@ -975,10 +1263,14 @@ fn is_string_ty(ty: &Ty) -> bool {
     ty.is_str_carrier()
 }
 
-fn map_field_types(ty: &Type, type_name: &str) -> Result<(Ty, Ty), FrontendError> {
+fn map_field_types(
+    ty: &Type,
+    type_name: &str,
+    field_name: &str,
+) -> Result<(Ty, Ty), FrontendError> {
     let Type::Path(path) = ty else {
         return Err(unsupported(format!(
-            "the map field of `{type_name}` must be a HashMap or BTreeMap"
+            "the map field `{field_name}` of `{type_name}` must be a HashMap or BTreeMap"
         )));
     };
     let Some(segment) = path.path.segments.last() else {
@@ -986,7 +1278,7 @@ fn map_field_types(ty: &Type, type_name: &str) -> Result<(Ty, Ty), FrontendError
     };
     if segment.ident != "HashMap" && segment.ident != "BTreeMap" {
         return Err(unsupported(format!(
-            "the map field of `{type_name}` must be a HashMap or BTreeMap"
+            "the map field `{field_name}` of `{type_name}` must be a HashMap or BTreeMap"
         )));
     }
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
@@ -1022,6 +1314,425 @@ fn map_field_types(ty: &Type, type_name: &str) -> Result<(Ty, Ty), FrontendError
     Ok((key_ty, value_ty))
 }
 
+/// Which map operation a method's signature is, independent of its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VocabOp {
+    /// `&mut self`, a key, and a value. Returns `()` or `Option` of the value.
+    Insert,
+    /// `&self` and a key. Returns `Option` of the value.
+    Get,
+    /// `&mut self` and a key. Returns `()` or `Option` of the value.
+    Remove,
+    /// `&self` with no arguments. Returns an integer.
+    Len,
+}
+
+/// One method of a candidate custom collection.
+#[derive(Debug, Clone)]
+struct VocabMethod {
+    name: String,
+    kind: VocabOp,
+    key: Option<Ty>,
+    value: Option<Ty>,
+}
+
+/// The return shapes the map vocabulary cares about.
+enum RetKind {
+    Unit,
+    Option(Ty),
+    Int,
+    Other,
+}
+
+/// A same-crate struct whose methods match the map vocabulary by signature.
+///
+/// The method's name is not consulted. A struct qualifies when at least
+/// one insert and one get agree on a single key type and value type.
+/// Anything else returns `None`, and the caller keeps the ordinary
+/// "not a state field" rejection.
+fn custom_component(file: &syn::File, field_name: &str, ty: &Type) -> Option<MapComponent> {
+    let struct_name = plain_type_name(ty)?;
+    let declared = file.items.iter().any(|item| {
+        matches!(item, Item::Struct(strukt) if strukt.ident == struct_name && strukt.generics.params.is_empty())
+    });
+    if !declared {
+        return None;
+    }
+    let shapes = collection_methods(file, &struct_name);
+    let mut carriers: Vec<(Ty, Ty)> = Vec::new();
+    for insert in shapes.iter().filter(|shape| shape.kind == VocabOp::Insert) {
+        let (Some(key), Some(value)) = (&insert.key, &insert.value) else {
+            continue;
+        };
+        let agreed = shapes.iter().any(|shape| {
+            shape.kind == VocabOp::Get
+                && shape
+                    .key
+                    .as_ref()
+                    .is_some_and(|get_key| same_carrier(get_key, key))
+                && shape
+                    .value
+                    .as_ref()
+                    .is_some_and(|get_value| same_carrier(get_value, value))
+        });
+        if agreed
+            && !carriers.iter().any(|(seen_key, seen_value)| {
+                same_carrier(seen_key, key) && same_carrier(seen_value, value)
+            })
+        {
+            carriers.push((key.clone(), value.clone()));
+        }
+    }
+    let [(key_ty, value_ty)] = carriers.as_slice() else {
+        return None;
+    };
+    let names = |kind: VocabOp| {
+        shapes
+            .iter()
+            .filter(|shape| shape.kind == kind && vocab_matches(shape, key_ty, value_ty))
+            .map(|shape| shape.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let len_names = names(VocabOp::Len);
+    let (len_is_key_count, len_note) = len_feature(file, &struct_name, field_name, &len_names);
+    Some(MapComponent {
+        name: field_name.to_string(),
+        key_ty: key_ty.clone(),
+        value_ty: value_ty.clone(),
+        model: MapModel::Abstract { len_is_key_count },
+        len_note,
+        insert: names(VocabOp::Insert),
+        get: names(VocabOp::Get),
+        remove: names(VocabOp::Remove),
+        clear: Vec::new(),
+        contains: Vec::new(),
+        len: len_names,
+        is_empty: Vec::new(),
+    })
+}
+
+/// Whether a classified method uses the chosen key and value.
+fn vocab_matches(shape: &VocabMethod, key: &Ty, value: &Ty) -> bool {
+    match shape.kind {
+        VocabOp::Insert | VocabOp::Get => {
+            shape
+                .key
+                .as_ref()
+                .is_some_and(|seen| same_carrier(seen, key))
+                && shape
+                    .value
+                    .as_ref()
+                    .is_some_and(|seen| same_carrier(seen, value))
+        }
+        VocabOp::Remove => {
+            shape
+                .key
+                .as_ref()
+                .is_some_and(|seen| same_carrier(seen, key))
+                && shape
+                    .value
+                    .as_ref()
+                    .is_none_or(|seen| same_carrier(seen, value))
+        }
+        VocabOp::Len => true,
+    }
+}
+
+fn plain_type_name(ty: &Type) -> Option<String> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path.path.segments.last()?;
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    Some(segment.ident.to_string())
+}
+
+fn same_carrier(left: &Ty, right: &Ty) -> bool {
+    match (left, right) {
+        (Ty::Int { name: left, .. }, Ty::Int { name: right, .. }) => left == right,
+        (Ty::Str | Ty::String, Ty::Str | Ty::String) => true,
+        _ => false,
+    }
+}
+
+fn is_map_carrier(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int { .. }) || is_string_ty(ty)
+}
+
+fn collection_methods(file: &syn::File, struct_name: &str) -> Vec<VocabMethod> {
+    let mut methods = Vec::new();
+    for item in &file.items {
+        let Item::Impl(imp) = item else { continue };
+        if imp.trait_.is_some() || !is_self_type(&imp.self_ty, struct_name) {
+            continue;
+        }
+        for impl_item in &imp.items {
+            let ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            if let Some(vocab) = classify_method(method) {
+                methods.push(vocab);
+            }
+        }
+    }
+    methods
+}
+
+fn classify_method(method: &syn::ImplItemFn) -> Option<VocabMethod> {
+    let mut mutable = false;
+    let mut saw_receiver = false;
+    let mut params = Vec::new();
+    for input in &method.sig.inputs {
+        match input {
+            syn::FnArg::Receiver(receiver) => {
+                receiver.reference.as_ref()?;
+                saw_receiver = true;
+                mutable = receiver.mutability.is_some();
+            }
+            syn::FnArg::Typed(typed) => {
+                let Pat::Ident(ident) = typed.pat.as_ref() else {
+                    return None;
+                };
+                let ty = parse_type(&typed.ty, &ident.ident.to_string(), &[], &[], &[]).ok()?;
+                params.push(ty);
+            }
+        }
+    }
+    if !saw_receiver {
+        return None;
+    }
+    let ret = classify_return(&method.sig.output);
+    let name = method.sig.ident.to_string();
+    let key = params.first().cloned();
+    let value = params.get(1).cloned();
+    if mutable
+        && params.len() == 2
+        && key.as_ref().is_some_and(is_map_carrier)
+        && value.as_ref().is_some_and(is_map_carrier)
+        && match &ret {
+            RetKind::Unit => true,
+            RetKind::Option(inner) => value
+                .as_ref()
+                .is_some_and(|value| same_carrier(inner, value)),
+            RetKind::Int | RetKind::Other => false,
+        }
+    {
+        return Some(VocabMethod {
+            name,
+            kind: VocabOp::Insert,
+            key,
+            value,
+        });
+    }
+    if !mutable
+        && params.len() == 1
+        && key.as_ref().is_some_and(is_map_carrier)
+        && let RetKind::Option(inner) = &ret
+        && is_map_carrier(inner)
+    {
+        return Some(VocabMethod {
+            name,
+            kind: VocabOp::Get,
+            key,
+            value: Some(inner.clone()),
+        });
+    }
+    if mutable && params.len() == 1 && key.as_ref().is_some_and(is_map_carrier) {
+        let value = match &ret {
+            RetKind::Unit => None,
+            RetKind::Option(inner) if is_map_carrier(inner) => Some(inner.clone()),
+            RetKind::Option(_) | RetKind::Int | RetKind::Other => return None,
+        };
+        return Some(VocabMethod {
+            name,
+            kind: VocabOp::Remove,
+            key,
+            value,
+        });
+    }
+    if !mutable && params.is_empty() && matches!(ret, RetKind::Int) {
+        return Some(VocabMethod {
+            name,
+            kind: VocabOp::Len,
+            key: None,
+            value: None,
+        });
+    }
+    None
+}
+
+fn classify_return(output: &ReturnType) -> RetKind {
+    let ReturnType::Type(_, ty) = output else {
+        return RetKind::Unit;
+    };
+    if matches!(ty.as_ref(), Type::Tuple(tuple) if tuple.elems.is_empty()) {
+        return RetKind::Unit;
+    }
+    if let Some(inner) = option_argument(ty) {
+        return match parse_type(inner, "return", &[], &[], &[]) {
+            Ok(parsed) => RetKind::Option(parsed),
+            Err(_) => RetKind::Other,
+        };
+    }
+    match parse_type(ty, "return", &[], &[], &[]) {
+        Ok(Ty::Int { .. }) => RetKind::Int,
+        Ok(Ty::Unit) => RetKind::Unit,
+        _ => RetKind::Other,
+    }
+}
+
+/// Whether every declared length is the key count of an inner standard map.
+///
+/// An empty list is not a match: there is no `len` to use, and no note.
+/// A `Vec`'s length, or any body that is not `self.<map>.len()`, does not
+/// match, and the note says so.
+fn len_feature(
+    file: &syn::File,
+    struct_name: &str,
+    field_name: &str,
+    len_names: &[String],
+) -> (bool, Option<String>) {
+    if len_names.is_empty() {
+        return (false, None);
+    }
+    let mut failures = Vec::new();
+    for name in len_names {
+        if len_reads_std_map(file, struct_name, name) {
+            continue;
+        }
+        failures.push(len_mismatch_note(file, struct_name, field_name, name));
+    }
+    if failures.is_empty() {
+        (true, None)
+    } else {
+        (false, Some(failures.join("; ")))
+    }
+}
+
+fn len_reads_std_map(file: &syn::File, struct_name: &str, method_name: &str) -> bool {
+    let Some(storage) = len_storage_field(file, struct_name, method_name) else {
+        return false;
+    };
+    struct_field_ty(file, struct_name, &storage).is_some_and(|ty| map_type_name(ty).is_some())
+}
+
+fn len_mismatch_note(
+    file: &syn::File,
+    struct_name: &str,
+    field_name: &str,
+    method_name: &str,
+) -> String {
+    let storage = len_storage_field(file, struct_name, method_name);
+    let counts_entries = storage.as_ref().is_some_and(|name| {
+        struct_field_ty(file, struct_name, name).is_some_and(|ty| {
+            let Type::Path(path) = ty else {
+                return false;
+            };
+            path.path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "Vec")
+        })
+    });
+    if counts_entries && let Some(storage) = storage {
+        format!(
+            "`{field_name}` is an abstract map; `{struct_name}::{method_name}` counts entries of `{storage}`, not distinct keys, so length is not a feature"
+        )
+    } else {
+        format!(
+            "`{field_name}` is an abstract map; `{struct_name}::{method_name}` was not read as the number of distinct keys, so length is not a feature"
+        )
+    }
+}
+
+fn len_storage_field(file: &syn::File, struct_name: &str, method_name: &str) -> Option<String> {
+    let method = find_impl_method(file, struct_name, method_name)?;
+    let expr = match method.block.stmts.as_slice() {
+        [Stmt::Expr(expr, _)] => peel_return(expr),
+        _ => return None,
+    };
+    let RustExpr::MethodCall(call) = strip_refs(expr) else {
+        return None;
+    };
+    if call.method != "len" || !call.args.is_empty() {
+        return None;
+    }
+    let RustExpr::Field(field) = strip_refs(&call.receiver) else {
+        return None;
+    };
+    let base_is_self = matches!(
+        field.base.as_ref(),
+        RustExpr::Path(path) if path.path.is_ident("self")
+    );
+    if !base_is_self {
+        return None;
+    }
+    let syn::Member::Named(name) = &field.member else {
+        return None;
+    };
+    Some(name.to_string())
+}
+
+fn peel_return(expr: &RustExpr) -> &RustExpr {
+    match strip_refs(expr) {
+        RustExpr::Return(ret) => ret.expr.as_deref().map_or(expr, strip_refs),
+        other => other,
+    }
+}
+
+fn find_impl_method<'a>(
+    file: &'a syn::File,
+    struct_name: &str,
+    method_name: &str,
+) -> Option<&'a syn::ImplItemFn> {
+    for item in &file.items {
+        let Item::Impl(imp) = item else { continue };
+        if imp.trait_.is_some() || !is_self_type(&imp.self_ty, struct_name) {
+            continue;
+        }
+        for impl_item in &imp.items {
+            let ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            if method.sig.ident == method_name {
+                return Some(method);
+            }
+        }
+    }
+    None
+}
+
+fn struct_field_ty<'a>(
+    file: &'a syn::File,
+    struct_name: &str,
+    field_name: &str,
+) -> Option<&'a Type> {
+    for item in &file.items {
+        let Item::Struct(strukt) = item else { continue };
+        if strukt.ident != struct_name {
+            continue;
+        }
+        let syn::Fields::Named(named) = &strukt.fields else {
+            return None;
+        };
+        for field in &named.named {
+            if field
+                .ident
+                .as_ref()
+                .is_some_and(|ident| ident == field_name)
+            {
+                return Some(&field.ty);
+            }
+        }
+    }
+    None
+}
+
 /// Reads a constructor when `method` builds `Self` with an empty map.
 ///
 /// Returns `Ok(None)` when the function is not a constructor. A function
@@ -1029,7 +1740,7 @@ fn map_field_types(ty: &Type, type_name: &str) -> Result<(Ty, Ty), FrontendError
 /// is an error: the trace would otherwise start from an unknown store.
 fn parse_constructor(
     method: &syn::ImplItemFn,
-    map_field: &str,
+    maps: &[MapComponent],
     scalars: &[ScalarField],
     type_name: &str,
 ) -> Result<Option<CtorSpec>, FrontendError> {
@@ -1056,29 +1767,28 @@ fn parse_constructor(
     let params = constructor_params(method, type_name)?;
     let ctx = MethodCtx {
         params: params.clone(),
-        field: map_field.to_owned(),
+        maps: maps.to_vec(),
         scalars: scalars
             .iter()
             .map(|field| (field.name.clone(), field.ty.clone()))
             .collect(),
         returns: StateReturn::Unit,
     };
-    let requires_map = !map_field.is_empty();
-    let mut saw_map = false;
+    let mut saw_maps = Vec::new();
     let mut inits = Vec::new();
     for assignment in &literal.fields {
         let syn::Member::Named(member) = &assignment.member else {
             return Err(unsupported("a state constructor initializes named fields"));
         };
         let name = member.to_string();
-        if requires_map && name == map_field {
+        if maps.iter().any(|component| component.name == name) {
             if !is_empty_map_init(&assignment.expr) {
                 return Err(unsupported(format!(
                     "constructor `{}` of `{type_name}` must build an empty map with `new` or `default`",
                     method.sig.ident
                 )));
             }
-            saw_map = true;
+            saw_maps.push(name);
             continue;
         }
         if ctx.scalar_ty(&name).is_none() {
@@ -1089,11 +1799,13 @@ fn parse_constructor(
         }
         inits.push((name, scalar_expr(&assignment.expr, &ctx)?));
     }
-    if requires_map && !saw_map {
-        return Err(unsupported(format!(
-            "constructor `{}` of `{type_name}` must initialize the map field `{map_field}`",
-            method.sig.ident
-        )));
+    for component in maps {
+        if !saw_maps.iter().any(|name| name == &component.name) {
+            return Err(unsupported(format!(
+                "constructor `{}` of `{type_name}` must initialize the map field `{}`",
+                method.sig.ident, component.name
+            )));
+        }
     }
     for field in scalars {
         if !inits.iter().any(|(name, _)| name == &field.name) {
@@ -1167,12 +1879,16 @@ fn is_param_ty(ty: &Ty) -> bool {
 
 struct MethodCtx {
     params: Vec<(String, Ty)>,
-    field: String,
+    maps: Vec<MapComponent>,
     scalars: Vec<(String, Ty)>,
     returns: StateReturn,
 }
 
 impl MethodCtx {
+    fn component(&self, name: &str) -> Option<&MapComponent> {
+        self.maps.iter().find(|component| component.name == name)
+    }
+
     fn param_index(&self, name: &str) -> Option<usize> {
         self.params.iter().position(|(param, _)| param == name)
     }
@@ -1199,7 +1915,7 @@ impl MethodCtx {
 
 fn parse_state_method(
     method: &syn::ImplItemFn,
-    field: &str,
+    maps: &[MapComponent],
     scalars: &[ScalarField],
     type_name: &str,
 ) -> Result<StateMethod, FrontendError> {
@@ -1242,7 +1958,7 @@ fn parse_state_method(
     };
     let ctx = MethodCtx {
         params: params.clone(),
-        field: field.to_owned(),
+        maps: maps.to_vec(),
         scalars: scalars
             .iter()
             .map(|scalar| (scalar.name.clone(), scalar.ty.clone()))
@@ -1447,14 +2163,22 @@ fn parse_state_result(expr: &RustExpr, ctx: &MethodCtx) -> Result<StateResult, F
     }
 }
 
-fn is_self_field(expr: &RustExpr, ctx: &MethodCtx) -> bool {
+/// The map component named by `self.field`, when `field` is one.
+fn component_of_receiver(expr: &RustExpr, ctx: &MethodCtx) -> Option<String> {
     let RustExpr::Field(field) = expr else {
-        return false;
+        return None;
     };
     let is_self = matches!(field.base.as_ref(), RustExpr::Path(path)
         if path.path.segments.len() == 1
             && path.path.segments.iter().next().is_some_and(|segment| segment.ident == "self"));
-    is_self && matches!(&field.member, syn::Member::Named(ident) if ident == &ctx.field)
+    if !is_self {
+        return None;
+    }
+    let syn::Member::Named(ident) = &field.member else {
+        return None;
+    };
+    let name = ident.to_string();
+    ctx.component(&name).is_some().then_some(name)
 }
 
 fn strip_refs(expr: &RustExpr) -> &RustExpr {
@@ -1470,35 +2194,52 @@ fn map_op_call(expr: &RustExpr, ctx: &MethodCtx) -> Result<Option<MapOp>, Fronte
     let RustExpr::MethodCall(call) = strip_refs(expr) else {
         return Ok(None);
     };
-    if !is_self_field(&call.receiver, ctx) {
+    let Some(field) = component_of_receiver(&call.receiver, ctx) else {
         return Ok(None);
-    }
+    };
+    let Some(component) = ctx.component(&field) else {
+        return Ok(None);
+    };
     let method = call.method.to_string();
-    match method.as_str() {
-        "insert" if call.args.len() == 2 => {
-            let mut args = call.args.iter();
-            let (Some(key), Some(value)) = (args.next(), args.next()) else {
-                return Err(unsupported("map operation `insert` needs two arguments"));
-            };
-            Ok(Some(MapOp::Insert {
-                key: scalar_expr(key, ctx)?,
-                value: scalar_expr(value, ctx)?,
-            }))
+    if component.insert.iter().any(|name| name == &method) {
+        if call.args.len() != 2 {
+            return Err(unsupported(format!(
+                "map operation `{method}` is called with the wrong number of arguments"
+            )));
         }
-        "remove" if call.args.len() == 1 => {
-            let Some(key) = call.args.iter().next() else {
-                return Err(unsupported("map operation `remove` needs one argument"));
-            };
-            Ok(Some(MapOp::Remove {
-                key: scalar_expr(key, ctx)?,
-            }))
-        }
-        "clear" if call.args.is_empty() => Ok(Some(MapOp::Clear)),
-        "insert" | "remove" | "clear" => Err(unsupported(format!(
-            "map operation `{method}` is called with the wrong number of arguments"
-        ))),
-        _ => Ok(None),
+        let mut args = call.args.iter();
+        let (Some(key), Some(value)) = (args.next(), args.next()) else {
+            return Err(unsupported("map operation `insert` needs two arguments"));
+        };
+        return Ok(Some(MapOp::Insert {
+            field,
+            key: scalar_expr(key, ctx)?,
+            value: scalar_expr(value, ctx)?,
+        }));
     }
+    if component.remove.iter().any(|name| name == &method) {
+        if call.args.len() != 1 {
+            return Err(unsupported(format!(
+                "map operation `{method}` is called with the wrong number of arguments"
+            )));
+        }
+        let Some(key) = call.args.iter().next() else {
+            return Err(unsupported("map operation `remove` needs one argument"));
+        };
+        return Ok(Some(MapOp::Remove {
+            field,
+            key: scalar_expr(key, ctx)?,
+        }));
+    }
+    if component.clear.iter().any(|name| name == &method) {
+        if !call.args.is_empty() {
+            return Err(unsupported(format!(
+                "map operation `{method}` is called with the wrong number of arguments"
+            )));
+        }
+        return Ok(Some(MapOp::Clear { field }));
+    }
+    Ok(None)
 }
 
 fn map_obs_call(expr: &RustExpr, ctx: &MethodCtx) -> Result<Option<MapObs>, FrontendError> {
@@ -1507,28 +2248,43 @@ fn map_obs_call(expr: &RustExpr, ctx: &MethodCtx) -> Result<Option<MapObs>, Fron
     };
     let method = call.method.to_string();
     if (method == "copied" || method == "cloned") && call.args.is_empty() {
-        if let Some(MapObs::Get(key)) = map_obs_call(&call.receiver, ctx)? {
-            return Ok(Some(MapObs::Get(key)));
+        if let Some(MapObs::Get { field, key }) = map_obs_call(&call.receiver, ctx)? {
+            return Ok(Some(MapObs::Get { field, key }));
         }
         return Ok(None);
     }
-    if !is_self_field(&call.receiver, ctx) {
+    let Some(field) = component_of_receiver(&call.receiver, ctx) else {
         return Ok(None);
-    }
+    };
+    let Some(component) = ctx.component(&field) else {
+        return Ok(None);
+    };
     let first_arg = call.args.iter().next();
-    match method.as_str() {
-        "get" if call.args.len() == 1 => match first_arg {
-            Some(key) => Ok(Some(MapObs::Get(scalar_expr(key, ctx)?))),
-            None => Ok(None),
-        },
-        "contains_key" if call.args.len() == 1 => match first_arg {
-            Some(key) => Ok(Some(MapObs::Contains(scalar_expr(key, ctx)?))),
-            None => Ok(None),
-        },
-        "len" if call.args.is_empty() => Ok(Some(MapObs::Len)),
-        "is_empty" if call.args.is_empty() => Ok(Some(MapObs::IsEmpty)),
-        _ => Ok(None),
+    if component.get.iter().any(|name| name == &method) && call.args.len() == 1 {
+        let Some(key) = first_arg else {
+            return Ok(None);
+        };
+        return Ok(Some(MapObs::Get {
+            field,
+            key: scalar_expr(key, ctx)?,
+        }));
     }
+    if component.contains.iter().any(|name| name == &method) && call.args.len() == 1 {
+        let Some(key) = first_arg else {
+            return Ok(None);
+        };
+        return Ok(Some(MapObs::Contains {
+            field,
+            key: scalar_expr(key, ctx)?,
+        }));
+    }
+    if component.len.iter().any(|name| name == &method) && call.args.is_empty() {
+        return Ok(Some(MapObs::Len { field }));
+    }
+    if component.is_empty.iter().any(|name| name == &method) && call.args.is_empty() {
+        return Ok(Some(MapObs::IsEmpty { field }));
+    }
+    Ok(None)
 }
 
 /// `self.field = expr`, or `self.field += expr` / `-=` over an integer field.
@@ -1708,10 +2464,11 @@ fn parse_state_cond(expr: &RustExpr, ctx: &MethodCtx) -> Result<StateCond, Front
         expr => {
             if let Some(obs) = map_obs_call(expr, ctx)? {
                 return Ok(match obs {
-                    MapObs::Contains(key) => StateCond::Contains(key),
-                    MapObs::IsEmpty => {
-                        StateCond::ObsEq(MapObs::IsEmpty, ObsValue::Literal(Value::Bool(true)))
-                    }
+                    MapObs::Contains { field, key } => StateCond::Contains { field, key },
+                    MapObs::IsEmpty { field } => StateCond::ObsEq(
+                        MapObs::IsEmpty { field },
+                        ObsValue::Literal(Value::Bool(true)),
+                    ),
                     _ => {
                         return Err(unsupported(
                             "only contains_key and is_empty observations can be conditions as they stand",
@@ -1770,10 +2527,15 @@ fn parse_binary_cond(
                 [(&binary.left, &binary.right), (&binary.right, &binary.left)]
             {
                 if let Some(obs) = map_obs_call(obs_side, ctx)? {
-                    let cond = if let MapObs::Len = obs
+                    let cond = if let MapObs::Len { field } = &obs
                         && let Some(literal) = const_int(value_side)
                     {
-                        StateCond::ObsEq(MapObs::Len, ObsValue::Literal(Value::Int(literal)))
+                        StateCond::ObsEq(
+                            MapObs::Len {
+                                field: field.clone(),
+                            },
+                            ObsValue::Literal(Value::Int(literal)),
+                        )
                     } else {
                         StateCond::ObsEq(obs, obs_value(value_side, ctx)?)
                     };
@@ -1795,12 +2557,12 @@ fn parse_binary_cond(
                 BinOp::Lt(_) => CmpOp::Lt,
                 _ => CmpOp::Le,
             };
-            if let Some(MapObs::Len) = map_obs_call(&binary.left, ctx)?
+            if let Some(MapObs::Len { field }) = map_obs_call(&binary.left, ctx)?
                 && let Some(literal) = const_int(&binary.right)
             {
-                return Ok(StateCond::LenCmp(op, literal));
+                return Ok(StateCond::LenCmp { field, op, literal });
             }
-            if let Some(MapObs::Len) = map_obs_call(&binary.right, ctx)?
+            if let Some(MapObs::Len { field }) = map_obs_call(&binary.right, ctx)?
                 && let Some(literal) = const_int(&binary.left)
             {
                 let flipped = match op {
@@ -1809,7 +2571,11 @@ fn parse_binary_cond(
                     CmpOp::Lt => CmpOp::Gt,
                     CmpOp::Le => CmpOp::Ge,
                 };
-                return Ok(StateCond::LenCmp(flipped, literal));
+                return Ok(StateCond::LenCmp {
+                    field,
+                    op: flipped,
+                    literal,
+                });
             }
             if let Some(cond) = field_order(binary, ctx, op)? {
                 return Ok(cond);
@@ -2512,7 +3278,7 @@ fn constructor_binding(stmt: &Stmt, imp: &StateImpl) -> Option<(String, Store)> 
     for (expr, (_, ty)) in call.args.iter().zip(&spec.params) {
         args.push(arg_literal(expr, ty)?);
     }
-    let mut state = Store::empty(imp.value_kind());
+    let mut state = Store::from_components(&imp.maps);
     for (name, init) in &spec.inits {
         let value = eval_scalar(init, &state, &args).ok()?;
         state.scalars.insert(name.clone(), value);
@@ -2865,9 +3631,9 @@ fn option_literal(expr: &RustExpr, kind: MapValueKind) -> Option<Value> {
 /// `len()` / `is_empty()` when the impl does not declare them.
 ///
 /// A declared method is left to simulation, so a `len` that returns
-/// something other than the map length still wins. With no declaration,
-/// the call observes the one map: that is the length the decomposition
-/// already uses.
+/// something other than the map length still wins. With no declaration
+/// and exactly one map, the call observes that map. Several maps have
+/// no single length to answer with, so the call is not invented.
 fn undeclared_map_query(
     name: &str,
     arg_exprs: &[&RustExpr],
@@ -2875,6 +3641,9 @@ fn undeclared_map_query(
     imp: &StateImpl,
 ) -> Option<Value> {
     if !arg_exprs.is_empty() || imp.methods.iter().any(|method| method.name == name) {
+        return None;
+    }
+    if imp.maps.len() != 1 {
         return None;
     }
     match name {
@@ -2935,13 +3704,24 @@ enum Presence {
 /// The feature vector a cell is identified by.
 ///
 /// Scalar atoms are the cuts of the branch that reached this cell.
-/// `presence` and `len_zero` are set only when that branch consults
-/// the key or the length. A guard that does not consult them leaves
-/// those axes unset, so the product is not materialized.
+/// Each consulted map component contributes a presence and, when the
+/// body reads a length that is the key count, an emptiness bit. A
+/// component the branch does not consult is left out of `maps`, so
+/// an unread map does not multiply the cells.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Features {
     scalars: Vec<FieldAtom>,
+    maps: Vec<MapFeat>,
+}
+
+/// Presence and emptiness of one map component inside a cell.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MapFeat {
+    /// The component's field name.
+    field: String,
+    /// Whether the key is present, when this branch consults a key.
     presence: Option<Presence>,
+    /// Whether the component is empty, when length is a feature here.
     len_zero: Option<bool>,
 }
 
@@ -3002,6 +3782,12 @@ pub struct StateAnalysis {
     /// written bound, and omitted from JSON in that case.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub truncated_loops: Vec<String>,
+    /// Why a component's length is not a feature, when that happens.
+    ///
+    /// Empty when every declared length is the key count (or no length
+    /// is declared). Omitted from JSON in that case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 fn expr_param(expr: &ScalarExpr) -> Option<usize> {
@@ -3026,24 +3812,32 @@ fn arith_param(arith: &Arith) -> Option<usize> {
     }
 }
 
-fn key_param(body: &StateBody) -> Option<usize> {
-    fn from_obs(obs: &MapObs) -> Option<usize> {
+fn key_param(body: &StateBody, field: &str) -> Option<usize> {
+    fn from_obs(obs: &MapObs, field: &str) -> Option<usize> {
         match obs {
-            MapObs::Get(key) | MapObs::Contains(key) => expr_param(key),
-            MapObs::Len | MapObs::IsEmpty => None,
+            MapObs::Get { field: name, key } | MapObs::Contains { field: name, key }
+                if name == field =>
+            {
+                expr_param(key)
+            }
+            MapObs::Get { .. }
+            | MapObs::Contains { .. }
+            | MapObs::Len { .. }
+            | MapObs::IsEmpty { .. } => None,
         }
     }
-    fn from_cond(cond: &StateCond) -> Option<usize> {
+    fn from_cond(cond: &StateCond, field: &str) -> Option<usize> {
         match cond {
-            StateCond::Contains(key) => expr_param(key),
-            StateCond::ObsEq(obs, _) => from_obs(obs),
-            StateCond::Not(inner) => from_cond(inner),
+            StateCond::Contains { field: name, key } if name == field => expr_param(key),
+            StateCond::ObsEq(obs, _) => from_obs(obs, field),
+            StateCond::Not(inner) => from_cond(inner, field),
             StateCond::And(left, right) | StateCond::Or(left, right) => {
-                from_cond(left).or_else(|| from_cond(right))
+                from_cond(left, field).or_else(|| from_cond(right, field))
             }
-            StateCond::Field { .. }
+            StateCond::Contains { .. }
+            | StateCond::Field { .. }
             | StateCond::FieldParam { .. }
-            | StateCond::LenCmp(..)
+            | StateCond::LenCmp { .. }
             | StateCond::Param(_)
             | StateCond::Lit(_) => None,
         }
@@ -3051,56 +3845,66 @@ fn key_param(body: &StateBody) -> Option<usize> {
     match body {
         StateBody::Block { ops, result } => {
             for op in ops {
-                match op {
-                    MapOp::Insert { key, .. } | MapOp::Remove { key } => {
-                        if let Some(index) = expr_param(key) {
-                            return Some(index);
-                        }
-                    }
-                    MapOp::Clear | MapOp::SetField { .. } => {}
+                if let Some(index) = op_key_index(op, field) {
+                    return Some(index);
                 }
             }
             match result {
-                StateResult::Observation(obs) => from_obs(obs),
+                StateResult::Observation(obs) => from_obs(obs, field),
                 _ => None,
             }
         }
         StateBody::Seq { ops, rest } => {
             for op in ops {
-                match op {
-                    MapOp::Insert { key, .. } | MapOp::Remove { key } => {
-                        if let Some(index) = expr_param(key) {
-                            return Some(index);
-                        }
-                    }
-                    MapOp::Clear | MapOp::SetField { .. } => {}
+                if let Some(index) = op_key_index(op, field) {
+                    return Some(index);
                 }
             }
-            key_param(rest)
+            key_param(rest, field)
         }
         StateBody::If {
             cond,
             then_body,
             else_body,
-        } => from_cond(cond)
-            .or_else(|| key_param(then_body))
-            .or_else(|| key_param(else_body)),
+        } => from_cond(cond, field)
+            .or_else(|| key_param(then_body, field))
+            .or_else(|| key_param(else_body, field)),
     }
 }
 
-fn value_param(body: &StateBody) -> Option<usize> {
-    fn walk(body: &StateBody) -> Option<usize> {
+fn op_key_index(op: &MapOp, field: &str) -> Option<usize> {
+    match op {
+        MapOp::Insert {
+            field: name, key, ..
+        }
+        | MapOp::Remove { field: name, key }
+            if name == field =>
+        {
+            expr_param(key)
+        }
+        MapOp::Insert { .. }
+        | MapOp::Remove { .. }
+        | MapOp::Clear { .. }
+        | MapOp::SetField { .. } => None,
+    }
+}
+
+fn value_param(body: &StateBody, field: &str) -> Option<usize> {
+    fn walk(body: &StateBody, field: &str) -> Option<usize> {
         match body {
             StateBody::Block { ops, .. } | StateBody::Seq { ops, .. } => {
                 for op in ops {
-                    if let MapOp::Insert { value, .. } = op
+                    if let MapOp::Insert {
+                        field: name, value, ..
+                    } = op
+                        && name == field
                         && let Some(index) = expr_param(value)
                     {
                         return Some(index);
                     }
                 }
                 match body {
-                    StateBody::Seq { rest, .. } => walk(rest),
+                    StateBody::Seq { rest, .. } => walk(rest, field),
                     _ => None,
                 }
             }
@@ -3108,10 +3912,10 @@ fn value_param(body: &StateBody) -> Option<usize> {
                 then_body,
                 else_body,
                 ..
-            } => walk(then_body).or_else(|| walk(else_body)),
+            } => walk(then_body, field).or_else(|| walk(else_body, field)),
         }
     }
-    walk(body)
+    walk(body, field)
 }
 
 /// Whether the stored value at the key can change the method's outcome.
@@ -3120,72 +3924,97 @@ fn value_param(body: &StateBody) -> Option<usize> {
 /// body, or a condition compares the stored value against the value
 /// parameter. A method that only branches on presence, like
 /// `put_if_absent`, does not split the present cell by the stored value.
-fn value_split(body: &StateBody, value_index: usize) -> bool {
-    fn cond_splits(cond: &StateCond, value_index: usize) -> bool {
+fn value_split(body: &StateBody, field: &str, value_index: usize) -> bool {
+    fn cond_splits(cond: &StateCond, field: &str, value_index: usize) -> bool {
         match cond {
-            StateCond::ObsEq(MapObs::Get(_), ObsValue::Param(index)) => *index == value_index,
-            StateCond::Not(inner) => cond_splits(inner, value_index),
-            StateCond::And(left, right) | StateCond::Or(left, right) => {
-                cond_splits(left, value_index) || cond_splits(right, value_index)
+            StateCond::ObsEq(MapObs::Get { field: name, .. }, ObsValue::Param(index)) => {
+                name == field && *index == value_index
             }
-            _ => false,
+            StateCond::Not(inner) => cond_splits(inner, field, value_index),
+            StateCond::And(left, right) | StateCond::Or(left, right) => {
+                cond_splits(left, field, value_index) || cond_splits(right, field, value_index)
+            }
+            StateCond::Contains { .. }
+            | StateCond::ObsEq(..)
+            | StateCond::LenCmp { .. }
+            | StateCond::Field { .. }
+            | StateCond::FieldParam { .. }
+            | StateCond::Param(_)
+            | StateCond::Lit(_) => false,
         }
     }
     match body {
         StateBody::Block { ops, result } => {
             matches!(result, StateResult::OpResult)
                 && ops.iter().any(|op| {
-                    matches!(op, MapOp::Insert { value, .. } if expr_param(value) == Some(value_index))
+                    matches!(op, MapOp::Insert { field: name, value, .. }
+                        if name == field && expr_param(value) == Some(value_index))
                 })
         }
-        StateBody::Seq { rest, .. } => value_split(rest, value_index),
+        StateBody::Seq { rest, .. } => value_split(rest, field, value_index),
         StateBody::If {
             cond,
             then_body,
             else_body,
         } => {
-            cond_splits(cond, value_index)
-                || value_split(then_body, value_index)
-                || value_split(else_body, value_index)
+            cond_splits(cond, field, value_index)
+                || value_split(then_body, field, value_index)
+                || value_split(else_body, field, value_index)
         }
     }
 }
 
-fn body_reads_len(body: &StateBody) -> bool {
-    fn obs_reads(obs: &MapObs) -> bool {
-        matches!(obs, MapObs::Len | MapObs::IsEmpty)
+fn body_reads_len(body: &StateBody, field: &str) -> bool {
+    fn obs_reads(obs: &MapObs, field: &str) -> bool {
+        match obs {
+            MapObs::Len { field: name } | MapObs::IsEmpty { field: name } => name == field,
+            MapObs::Get { .. } | MapObs::Contains { .. } => false,
+        }
     }
-    fn cond_reads(cond: &StateCond) -> bool {
+    fn cond_reads(cond: &StateCond, field: &str) -> bool {
         match cond {
-            StateCond::ObsEq(obs, _) => obs_reads(obs),
-            StateCond::LenCmp(..) => true,
-            StateCond::Not(inner) => cond_reads(inner),
+            StateCond::ObsEq(obs, _) => obs_reads(obs, field),
+            StateCond::LenCmp { field: name, .. } => name == field,
+            StateCond::Not(inner) => cond_reads(inner, field),
             StateCond::And(left, right) | StateCond::Or(left, right) => {
-                cond_reads(left) || cond_reads(right)
+                cond_reads(left, field) || cond_reads(right, field)
             }
-            _ => false,
+            StateCond::Contains { .. }
+            | StateCond::Field { .. }
+            | StateCond::FieldParam { .. }
+            | StateCond::Param(_)
+            | StateCond::Lit(_) => false,
         }
     }
     match body {
         StateBody::Block { result, .. } => match result {
-            StateResult::Observation(obs) => obs_reads(obs),
-            _ => false,
+            StateResult::Observation(obs) => obs_reads(obs, field),
+            StateResult::OpResult
+            | StateResult::Const(_)
+            | StateResult::Param(_)
+            | StateResult::Arith(_)
+            | StateResult::SomeArith(_)
+            | StateResult::Field(_) => false,
         },
-        StateBody::Seq { rest, .. } => body_reads_len(rest),
+        StateBody::Seq { rest, .. } => body_reads_len(rest, field),
         StateBody::If {
             cond,
             then_body,
             else_body,
-        } => cond_reads(cond) || body_reads_len(then_body) || body_reads_len(else_body),
+        } => {
+            cond_reads(cond, field)
+                || body_reads_len(then_body, field)
+                || body_reads_len(else_body, field)
+        }
     }
 }
 
 fn features_of(imp: &StateImpl, body: &StateBody, sample: &Sample) -> Features {
-    walk_features(imp, body, sample, Vec::new(), None)
+    walk_features(imp, body, sample, Vec::new(), &BTreeMap::new())
 }
 
-fn cell_set(imp: &StateImpl, body: &StateBody) -> BTreeSet<Features> {
-    cells_under(imp, body, Vec::new(), None)
+fn cell_set(imp: &StateImpl, body: &StateBody) -> Result<BTreeSet<Features>, String> {
+    cells_under(imp, body, Vec::new(), &BTreeMap::new())
 }
 
 fn walk_features(
@@ -3193,12 +4022,13 @@ fn walk_features(
     body: &StateBody,
     sample: &Sample,
     prefix: Vec<FieldAtom>,
-    forced_key: Option<usize>,
+    forced: &BTreeMap<String, usize>,
 ) -> Features {
     match body {
         StateBody::Seq { ops, rest } => {
-            let forced = forced_key.or_else(|| ops_key(ops));
-            walk_features(imp, rest, sample, prefix, forced)
+            let owned = extend_keys(forced, ops);
+            let next = owned.as_ref().unwrap_or(forced);
+            walk_features(imp, rest, sample, prefix, next)
         }
         StateBody::If {
             cond,
@@ -3209,17 +4039,17 @@ fn walk_features(
                 if eval_cond(cond, &sample.pre, &sample.args) {
                     let mut next = prefix;
                     next.push(yes);
-                    walk_features(imp, then_body, sample, next, forced_key)
+                    walk_features(imp, then_body, sample, next, forced)
                 } else {
                     let mut next = prefix;
                     next.push(no);
-                    walk_features(imp, else_body, sample, next, forced_key)
+                    walk_features(imp, else_body, sample, next, forced)
                 }
             } else {
-                region_feature(imp, body, sample, prefix, forced_key)
+                region_feature(imp, body, sample, prefix, forced)
             }
         }
-        StateBody::Block { .. } => region_feature(imp, body, sample, prefix, forced_key),
+        StateBody::Block { .. } => region_feature(imp, body, sample, prefix, forced),
     }
 }
 
@@ -3227,12 +4057,13 @@ fn cells_under(
     imp: &StateImpl,
     body: &StateBody,
     prefix: Vec<FieldAtom>,
-    forced_key: Option<usize>,
-) -> BTreeSet<Features> {
+    forced: &BTreeMap<String, usize>,
+) -> Result<BTreeSet<Features>, String> {
     match body {
         StateBody::Seq { ops, rest } => {
-            let forced = forced_key.or_else(|| ops_key(ops));
-            cells_under(imp, rest, prefix, forced)
+            let owned = extend_keys(forced, ops);
+            let next = owned.as_ref().unwrap_or(forced);
+            cells_under(imp, rest, prefix, next)
         }
         StateBody::If {
             cond,
@@ -3244,22 +4075,46 @@ fn cells_under(
                 then_prefix.push(yes);
                 let mut else_prefix = prefix;
                 else_prefix.push(no);
-                let mut cells = cells_under(imp, then_body, then_prefix, forced_key);
-                cells.extend(cells_under(imp, else_body, else_prefix, forced_key));
-                cells
+                let mut cells = cells_under(imp, then_body, then_prefix, forced)?;
+                cells.extend(cells_under(imp, else_body, else_prefix, forced)?);
+                guard_cap(imp, cells)
             } else {
-                region_cells(imp, body, &prefix, forced_key)
+                region_cells(imp, body, &prefix, forced)
             }
         }
-        StateBody::Block { .. } => region_cells(imp, body, &prefix, forced_key),
+        StateBody::Block { .. } => region_cells(imp, body, &prefix, forced),
     }
 }
 
-fn ops_key(ops: &[MapOp]) -> Option<usize> {
-    ops.iter().find_map(|op| match op {
-        MapOp::Insert { key, .. } | MapOp::Remove { key } => expr_param(key),
-        MapOp::Clear | MapOp::SetField { .. } => None,
-    })
+/// Keys written by the operations that precede a region, per component.
+///
+/// The first operation that names a parameter wins, matching the single
+/// map's "the setup insert's key is the cell's key".
+fn ops_keys(ops: &[MapOp]) -> BTreeMap<String, usize> {
+    let mut keys = BTreeMap::new();
+    for op in ops {
+        let (field, key) = match op {
+            MapOp::Insert { field, key, .. } | MapOp::Remove { field, key } => (field, key),
+            MapOp::Clear { .. } | MapOp::SetField { .. } => continue,
+        };
+        let Some(index) = expr_param(key) else {
+            continue;
+        };
+        keys.entry(field.clone()).or_insert(index);
+    }
+    keys
+}
+
+fn extend_keys(forced: &BTreeMap<String, usize>, ops: &[MapOp]) -> Option<BTreeMap<String, usize>> {
+    let extra = ops_keys(ops);
+    if extra.is_empty() {
+        return None;
+    }
+    let mut merged = forced.clone();
+    for (field, index) in extra {
+        merged.entry(field).or_insert(index);
+    }
+    Some(merged)
 }
 
 fn region_feature(
@@ -3267,12 +4122,22 @@ fn region_feature(
     body: &StateBody,
     sample: &Sample,
     mut prefix: Vec<FieldAtom>,
-    forced_key: Option<usize>,
+    forced: &BTreeMap<String, usize>,
 ) -> Features {
-    let shape = region_shape(body, forced_key);
-    let presence = shape
-        .key
-        .map(|index| presence_of(sample, index, shape.value, shape.split));
+    let mut maps = Vec::new();
+    for shape in component_shapes(imp, body, forced) {
+        let presence = shape
+            .key
+            .map(|index| presence_of(sample, &shape.field, index, shape.value, shape.split));
+        let len_zero = shape
+            .len
+            .then(|| component_is_empty(&sample.pre, &shape.field));
+        maps.push(MapFeat {
+            field: shape.field,
+            presence,
+            len_zero,
+        });
+    }
     for name in distinguished_bools(imp, body, &prefix) {
         let Some(Value::Bool(value)) = sample.pre.scalars.get(&name) else {
             continue;
@@ -3281,8 +4146,7 @@ fn region_feature(
     }
     finish_features(Features {
         scalars: prefix,
-        presence,
-        len_zero: shape.len.then_some(sample.pre.is_empty()),
+        maps,
     })
 }
 
@@ -3290,39 +4154,30 @@ fn region_cells(
     imp: &StateImpl,
     body: &StateBody,
     prefix: &[FieldAtom],
-    forced_key: Option<usize>,
-) -> BTreeSet<Features> {
-    let shape = region_shape(body, forced_key);
-    let presences: Vec<Option<Presence>> = match (shape.key, shape.split) {
-        (None, _) => vec![None],
-        (Some(_), true) => vec![
-            Some(Presence::Absent),
-            Some(Presence::PresentSame),
-            Some(Presence::PresentDifferent),
-        ],
-        (Some(_), false) => vec![Some(Presence::Absent), Some(Presence::Present)],
-    };
-    let lens: Vec<Option<bool>> = if shape.len {
-        vec![Some(true), Some(false)]
-    } else {
-        vec![None]
-    };
-    let bool_rows = bool_rows(&distinguished_bools(imp, body, prefix));
+    forced: &BTreeMap<String, usize>,
+) -> Result<BTreeSet<Features>, String> {
+    let shapes = component_shapes(imp, body, forced);
+    let axes: Vec<Vec<MapFeat>> = shapes.iter().map(feat_axis).collect();
+    let extras = bool_rows(&distinguished_bools(imp, body, prefix));
+    if shapes.len() > 1 {
+        let mut count = 1usize;
+        for axis in &axes {
+            count = within_cap(count, axis.len()).ok_or_else(cap_reason)?;
+        }
+        within_cap(count, extras.len()).ok_or_else(cap_reason)?;
+    }
     let mut cells = BTreeSet::new();
-    for presence in presences {
-        for len_zero in &lens {
-            for extra in &bool_rows {
-                let mut scalars = prefix.to_vec();
-                scalars.extend(extra.iter().cloned());
-                cells.insert(finish_features(Features {
-                    scalars,
-                    presence,
-                    len_zero: *len_zero,
-                }));
-            }
+    for maps in map_rows(&axes) {
+        for extra in &extras {
+            let mut scalars = prefix.to_vec();
+            scalars.extend(extra.iter().cloned());
+            cells.insert(finish_features(Features {
+                scalars,
+                maps: maps.clone(),
+            }));
         }
     }
-    cells
+    guard_cap(imp, cells)
 }
 
 fn literal_atom(field: String, op: FieldOp, literal: Value) -> FieldAtom {
@@ -3440,31 +4295,118 @@ fn bool_rows(names: &[String]) -> Vec<Vec<FieldAtom>> {
     rows
 }
 
-struct RegionShape {
+/// One map component's contribution to a region.
+struct CompShape {
+    field: String,
     key: Option<usize>,
     value: Option<usize>,
     split: bool,
     len: bool,
 }
 
-fn region_shape(body: &StateBody, forced_key: Option<usize>) -> RegionShape {
-    let value = value_param(body);
-    RegionShape {
-        key: forced_key.or_else(|| key_param(body)),
-        split: value.is_some_and(|index| value_split(body, index)),
-        value,
-        len: body_reads_len(body),
+/// Components this region consults. An unread map is omitted, so it does
+/// not multiply the cells. Length is a feature only when it is the key count.
+fn component_shapes(
+    imp: &StateImpl,
+    body: &StateBody,
+    forced: &BTreeMap<String, usize>,
+) -> Vec<CompShape> {
+    let mut shapes = Vec::new();
+    for component in &imp.maps {
+        let key = forced
+            .get(&component.name)
+            .copied()
+            .or_else(|| key_param(body, &component.name));
+        let value = value_param(body, &component.name);
+        let split = value.is_some_and(|index| value_split(body, &component.name, index));
+        let len = body_reads_len(body, &component.name) && component.len_is_feature();
+        if key.is_none() && !len {
+            continue;
+        }
+        shapes.push(CompShape {
+            field: component.name.clone(),
+            key,
+            value,
+            split,
+            len,
+        });
+    }
+    shapes
+}
+
+fn feat_axis(shape: &CompShape) -> Vec<MapFeat> {
+    let presences: Vec<Option<Presence>> = match (shape.key.is_some(), shape.split) {
+        (false, _) => vec![None],
+        (true, true) => vec![
+            Some(Presence::Absent),
+            Some(Presence::PresentSame),
+            Some(Presence::PresentDifferent),
+        ],
+        (true, false) => vec![Some(Presence::Absent), Some(Presence::Present)],
+    };
+    let lens: Vec<Option<bool>> = if shape.len {
+        vec![Some(true), Some(false)]
+    } else {
+        vec![None]
+    };
+    let mut feats = Vec::new();
+    for presence in presences {
+        for len_zero in &lens {
+            feats.push(MapFeat {
+                field: shape.field.clone(),
+                presence,
+                len_zero: *len_zero,
+            });
+        }
+    }
+    feats
+}
+
+fn map_rows(axes: &[Vec<MapFeat>]) -> Vec<Vec<MapFeat>> {
+    let mut rows = vec![Vec::new()];
+    for axis in axes {
+        let mut next = Vec::new();
+        for row in &rows {
+            for feat in axis {
+                let mut extended = row.clone();
+                extended.push(feat.clone());
+                next.push(extended);
+            }
+        }
+        rows = next;
+    }
+    rows
+}
+
+fn cap_reason() -> String {
+    format!("the cell product exceeds {STATE_CELL_CAP}, so the cells were not built")
+}
+
+fn within_cap(count: usize, factor: usize) -> Option<usize> {
+    count
+        .checked_mul(factor)
+        .filter(|count| *count <= STATE_CELL_CAP)
+}
+
+fn guard_cap(imp: &StateImpl, cells: BTreeSet<Features>) -> Result<BTreeSet<Features>, String> {
+    if imp.maps.len() > 1 && cells.len() > STATE_CELL_CAP {
+        Err(cap_reason())
+    } else {
+        Ok(cells)
     }
 }
 
 fn presence_of(
     sample: &Sample,
+    field: &str,
     key_index: usize,
     value_index: Option<usize>,
     split: bool,
 ) -> Presence {
     let key = sample.args.get(key_index).and_then(map_slot);
-    let stored = key.as_ref().and_then(|key| sample.pre.entries.get(key));
+    let stored = key
+        .as_ref()
+        .and_then(|key| stored_value(&sample.pre, field, key));
     match stored {
         None => Presence::Absent,
         Some(stored) => match value_index {
@@ -3484,6 +4426,25 @@ fn presence_of(
     }
 }
 
+fn stored_value<'a>(store: &'a Store, field: &str, key: &Value) -> Option<&'a Value> {
+    if let Some(slot) = store.maps.get(field) {
+        return slot.entries.get(key);
+    }
+    if store.maps.is_empty() {
+        store.entries.get(key)
+    } else {
+        None
+    }
+}
+
+fn component_is_empty(store: &Store, field: &str) -> bool {
+    if let Some(slot) = store.maps.get(field) {
+        slot.entries.is_empty()
+    } else {
+        store.entries.is_empty()
+    }
+}
+
 fn map_slot(value: &Value) -> Option<Value> {
     match value {
         Value::Int(number) => Some(Value::Int(*number)),
@@ -3494,6 +4455,7 @@ fn map_slot(value: &Value) -> Option<Value> {
 
 fn finish_features(mut features: Features) -> Features {
     features.scalars.sort();
+    features.maps.sort();
     features
 }
 
@@ -3536,9 +4498,9 @@ fn scalar_split(imp: &StateImpl, cond: &StateCond) -> Option<(FieldAtom, FieldAt
             let (yes, no) = scalar_split(imp, inner)?;
             Some((no, yes))
         }
-        StateCond::Contains(_)
+        StateCond::Contains { .. }
         | StateCond::ObsEq(..)
-        | StateCond::LenCmp(..)
+        | StateCond::LenCmp { .. }
         | StateCond::Param(_)
         | StateCond::Lit(_)
         | StateCond::And(..)
@@ -3570,7 +4532,20 @@ fn complement(op: FieldOp, literal: &Value, unsigned_zero: bool) -> (FieldOp, Va
 
 fn describe_cell(features: &Features) -> String {
     let mut parts: Vec<String> = features.scalars.iter().map(describe_atom).collect();
-    match features.presence {
+    let qualify = features.maps.len() > 1;
+    for feat in &features.maps {
+        parts.extend(describe_map(feat, qualify));
+    }
+    if parts.is_empty() {
+        "any state".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn describe_map(feat: &MapFeat, qualify: bool) -> Vec<String> {
+    let mut parts = Vec::new();
+    match feat.presence {
         Some(Presence::Absent) => parts.push("key absent".to_string()),
         Some(Presence::Present) => parts.push("key present".to_string()),
         Some(Presence::PresentSame) => {
@@ -3581,16 +4556,17 @@ fn describe_cell(features: &Features) -> String {
         }
         None => {}
     }
-    match features.len_zero {
+    match feat.len_zero {
         Some(true) => parts.push("store empty".to_string()),
         Some(false) => parts.push("store non-empty".to_string()),
         None => {}
     }
-    if parts.is_empty() {
-        "any state".to_string()
-    } else {
-        parts.join(", ")
+    if qualify {
+        for part in &mut parts {
+            *part = format!("`{}`: {part}", feat.field);
+        }
     }
+    parts
 }
 
 fn describe_atom(atom: &FieldAtom) -> String {
@@ -3766,7 +4742,14 @@ fn conformance_check(imp: &StateImpl, method: &StateMethod, set: &TraceSet) -> S
 /// Runs the state checks for the target method over the read traces.
 #[must_use]
 pub fn analyze_state(imp: &StateImpl, method: &StateMethod, set: &TraceSet) -> StateAnalysis {
-    let cells = cell_set(imp, &method.body);
+    let notes = component_notes(imp);
+    if let Some(reason) = abstraction_gap(imp, &method.body) {
+        return undecided(imp, method, set, &reason, notes);
+    }
+    let cells = match cell_set(imp, &method.body) {
+        Ok(cells) => cells,
+        Err(reason) => return undecided(imp, method, set, &reason, notes),
+    };
     let sample_features: Vec<Features> = set
         .samples
         .iter()
@@ -3799,6 +4782,144 @@ pub fn analyze_state(imp: &StateImpl, method: &StateMethod, set: &TraceSet) -> S
         partition_determination: partition,
         implementation_conformance: conformance,
         truncated_loops: set.truncated_loops.clone(),
+        notes,
+    }
+}
+
+fn component_notes(imp: &StateImpl) -> Vec<String> {
+    imp.maps
+        .iter()
+        .filter_map(|component| component.len_note.clone())
+        .collect()
+}
+
+/// A distinction the component product cannot draw.
+///
+/// A key that is another field, or a length that is not the abstract
+/// map's key count, is not given a cell. The diagnosis says so instead
+/// of claiming the coarser cells are exhaustive.
+fn abstraction_gap(imp: &StateImpl, body: &StateBody) -> Option<String> {
+    if let Some(reason) = field_key_gap(body) {
+        return Some(reason);
+    }
+    for component in &imp.maps {
+        if body_reads_len(body, &component.name) && !component.len_is_feature() {
+            return Some(component.len_note.clone().unwrap_or_else(|| {
+                format!(
+                    "`{}` length is not the number of distinct keys, so length is not a feature",
+                    component.name
+                )
+            }));
+        }
+    }
+    None
+}
+
+fn field_key_gap(body: &StateBody) -> Option<String> {
+    fn key_gap(field: &str, key: &ScalarExpr) -> Option<String> {
+        mentions_field(key).map(|scalar| {
+            format!(
+                "the key of `{field}` depends on field `{scalar}`, which the component features do not distinguish"
+            )
+        })
+    }
+    fn obs_gap(obs: &MapObs) -> Option<String> {
+        match obs {
+            MapObs::Get { field, key } | MapObs::Contains { field, key } => key_gap(field, key),
+            MapObs::Len { .. } | MapObs::IsEmpty { .. } => None,
+        }
+    }
+    fn cond_gap(cond: &StateCond) -> Option<String> {
+        match cond {
+            StateCond::Contains { field, key } => key_gap(field, key),
+            StateCond::ObsEq(obs, _) => obs_gap(obs),
+            StateCond::Not(inner) => cond_gap(inner),
+            StateCond::And(left, right) | StateCond::Or(left, right) => {
+                cond_gap(left).or_else(|| cond_gap(right))
+            }
+            StateCond::LenCmp { .. }
+            | StateCond::Field { .. }
+            | StateCond::FieldParam { .. }
+            | StateCond::Param(_)
+            | StateCond::Lit(_) => None,
+        }
+    }
+    fn op_gap(op: &MapOp) -> Option<String> {
+        match op {
+            MapOp::Insert { field, key, .. } | MapOp::Remove { field, key } => key_gap(field, key),
+            MapOp::Clear { .. } | MapOp::SetField { .. } => None,
+        }
+    }
+    fn walk(body: &StateBody) -> Option<String> {
+        match body {
+            StateBody::Block { ops, result } => {
+                for op in ops {
+                    if let Some(reason) = op_gap(op) {
+                        return Some(reason);
+                    }
+                }
+                match result {
+                    StateResult::Observation(obs) => obs_gap(obs),
+                    StateResult::OpResult
+                    | StateResult::Const(_)
+                    | StateResult::Param(_)
+                    | StateResult::Arith(_)
+                    | StateResult::SomeArith(_)
+                    | StateResult::Field(_) => None,
+                }
+            }
+            StateBody::Seq { ops, rest } => {
+                for op in ops {
+                    if let Some(reason) = op_gap(op) {
+                        return Some(reason);
+                    }
+                }
+                walk(rest)
+            }
+            StateBody::If {
+                cond,
+                then_body,
+                else_body,
+            } => cond_gap(cond)
+                .or_else(|| walk(then_body))
+                .or_else(|| walk(else_body)),
+        }
+    }
+    walk(body)
+}
+
+fn mentions_field(expr: &ScalarExpr) -> Option<&str> {
+    match expr {
+        ScalarExpr::Field(name) => Some(name.as_str()),
+        ScalarExpr::Neg(inner) | ScalarExpr::Not(inner) => mentions_field(inner),
+        ScalarExpr::Calc(_, left, right) => mentions_field(left).or_else(|| mentions_field(right)),
+        ScalarExpr::Int(_)
+        | ScalarExpr::StrLit(_)
+        | ScalarExpr::StrParam(_)
+        | ScalarExpr::Bool(_)
+        | ScalarExpr::Char(_) => None,
+    }
+}
+
+fn undecided(
+    imp: &StateImpl,
+    method: &StateMethod,
+    set: &TraceSet,
+    reason: &str,
+    notes: Vec<String>,
+) -> StateAnalysis {
+    StateAnalysis {
+        target: format!("{}::{}", imp.type_name, method.name),
+        cells: 0,
+        samples: set.samples.len(),
+        traces: set.traces,
+        skipped_traces: set.skipped.len(),
+        consistency: StateCheck::unknown(reason),
+        anchored_feasibility: StateCheck::unknown(reason),
+        partition_determination: StateCheck::unknown(reason),
+        implementation_conformance: StateCheck::unknown(reason),
+        truncated_loops: set.truncated_loops.clone(),
+        notes,
     }
 }
 
@@ -3828,12 +4949,32 @@ fn proposal(imp: &StateImpl, method: &StateMethod, cell: &Features, set: &TraceS
 }
 
 fn key_setup(cell: &Features, set: &TraceSet) -> Option<String> {
+    let qualify = cell.maps.len() > 1;
+    let mut parts = Vec::new();
+    for feat in &cell.maps {
+        let Some(sentence) = one_key_setup(feat, set) else {
+            continue;
+        };
+        if qualify {
+            parts.push(format!("for `{}`, {sentence}", feat.field));
+        } else {
+            parts.push(sentence);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn one_key_setup(feat: &MapFeat, set: &TraceSet) -> Option<String> {
     let value_rep = set
         .samples
         .iter()
         .find_map(|sample| sample.args.get(1).cloned())
         .unwrap_or(Value::Int(10));
-    match cell.presence {
+    match feat.presence {
         Some(Presence::PresentSame) => Some(format!(
             "build a store holding the key (for example insert it first, storing {})",
             value_rep.render()
@@ -3845,14 +4986,14 @@ fn key_setup(cell: &Features, set: &TraceSet) -> Option<String> {
         Some(Presence::Present) => {
             Some("build a store holding the key (insert it first)".to_string())
         }
-        Some(Presence::Absent) if cell.len_zero == Some(false) => {
+        Some(Presence::Absent) if feat.len_zero == Some(false) => {
             Some("use a store with at least one other entry, without the key".to_string())
         }
         Some(Presence::Absent) => {
             Some("use a store without the key (for example a fresh store)".to_string())
         }
-        None if cell.len_zero == Some(false) => Some("use a non-empty store".to_string()),
-        None if cell.len_zero == Some(true) => Some("use an empty store".to_string()),
+        None if feat.len_zero == Some(false) => Some("use a non-empty store".to_string()),
+        None if feat.len_zero == Some(true) => Some("use an empty store".to_string()),
         None => None,
     }
 }
@@ -3871,7 +5012,7 @@ fn scalar_setup(imp: &StateImpl, method: &StateMethod, cell: &Features) -> Strin
     if let Some(constructed) = constructor_proposal(imp, &cell.scalars) {
         return constructed;
     }
-    let scalar_only = cell.presence.is_none() && cell.len_zero.is_none();
+    let scalar_only = cell.maps.is_empty();
     if scalar_only && let Some(repeated) = repeated_setup(imp, method, &cell.scalars) {
         return repeated;
     }
@@ -3960,7 +5101,7 @@ fn repeated_setup(imp: &StateImpl, target: &StateMethod, atoms: &[FieldAtom]) ->
 }
 
 fn store_from_spec(imp: &StateImpl, spec: &CtorSpec) -> Option<Store> {
-    let mut state = Store::empty(imp.value_kind());
+    let mut state = Store::from_components(&imp.maps);
     for (name, init) in &spec.inits {
         let value = eval_scalar(init, &state, &[]).ok()?;
         state.scalars.insert(name.clone(), value);
@@ -4063,6 +5204,9 @@ pub fn render_state_text(analysis: &StateAnalysis) -> String {
     );
     for note in &analysis.truncated_loops {
         let _ = writeln!(out, "Truncated: {note}");
+    }
+    for note in &analysis.notes {
+        let _ = writeln!(out, "Note: {note}");
     }
     let sections = [
         ("A1. Test Consistency", &analysis.consistency),

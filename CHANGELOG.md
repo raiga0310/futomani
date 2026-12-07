@@ -4,6 +4,68 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.57.0 — 2026-12-07
+
+- A state type may have several `HashMap` or `BTreeMap` fields. Each
+  map is its own component, with the same features as before (key
+  presence, stored value, length). Cells are the product of the
+  features the body actually consults. An unread map does not multiply
+  the cells. A type with exactly one map is unchanged, including its
+  cell labels (`key absent`, `key present`, and the value and length
+  wordings). A cell that consults more than one map prefixes each
+  feature with the field name.
+- The product is not built when it would exceed 4096 cells and the type
+  has more than one map. The four checks are Unknown with
+  `the cell product exceeds 4096, so the cells were not built`.
+  That cap is applied only when there is more than one map, so a single
+  map keeps its previous cell set. An undeclared `len` or `is_empty`
+  in a trace is the map's length only when the type has exactly one map.
+- `two-maps` / `Db::get_user` consults only `users`. 2 cells, 4 samples,
+  1 trace. Every check is Satisfied. Notes are empty. The report does
+  not mention `scores`. Inserting into `scores` does not change the
+  `users` cells. A Satisfied partition does not print the cell labels;
+  both presence situations are in the trace, and conformance is
+  Satisfied.
+- A same-crate struct field is a map component when its methods match
+  the map vocabulary by signature shape: insert takes `&mut self`, a
+  key, and a value, and returns `()` or `Option` of the value; get
+  takes `&self` and a key and returns `Option` of the value; remove
+  and length are optional. Names are not consulted. A similarly named
+  method with a different shape is not a map operation. A type that
+  does not match is still rejected by the shared parser:
+  `expected an unannotated bool, Option<bool>, &str, declared enum, or integer parameter`.
+- A custom collection is simulated as an abstract map. Insert keeps the
+  first value for a key, and get returns that value. Length is a
+  feature only when every declared `len` is
+  `self.<HashMap or BTreeMap field>.len()`. Otherwise length is not a
+  feature and the report carries a note, printed as `Note: …` after
+  the truncation lines. JSON omits an empty note list. If the target
+  body reads that length, the four checks are Unknown with the note.
+  A mismatched `len` the target does not read stays a note, and the
+  checks can still be Satisfied.
+- `custom-collection` / `Store::get` (`MultiMap` backed by
+  `Vec<(i64, String)>`) is 2 cells and 4 samples. Every check is
+  Satisfied. The second `put` of key 1 still returns `"a"`. The note is
+  `` `m` is an abstract map; `MultiMap::len` counts entries of `entries`, not distinct keys, so length is not a feature ``.
+  `get` does not call `len`.
+- `custom-not-map` / `Holder::bump` rejects `Counter` with that shared
+  parser sentence, both when `Holder` is named and when the type is
+  discovered.
+- A map key that mentions another field is not distinguished.
+  `Db::get_current` (`users.get(&self.current)`) has 0 cells. All four
+  checks are Unknown with
+  `` the key of `users` depends on field `current`, which the component features do not distinguish ``.
+- Phase 40's `two-maps-out` used to be rejected because the type has
+  2 map fields. It now parses. `insert` reads only `a`, so the cells
+  are the same 3 as a single-map insert. The one sample witnesses only
+  the absent cell, so Partition is Violated: unwitnessed
+  `key present, storing the value argument` and
+  `key present, storing a different value`. The report does not contain
+  `2 map fields`. This is the scope change. The other Phase 28–50 state
+  pins did not move.
+- Equivalence of post-states (a canonical component tuple, hashed, so
+  equivalent trace prefixes fold) is not in this release.
+
 ## 0.56.0 — 2026-12-07
 
 - An integer axis, including a field or an enum payload, is closed to

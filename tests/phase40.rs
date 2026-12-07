@@ -98,16 +98,28 @@ fn an_unwitnessed_scalar_cell_is_proposed() {
 }
 
 #[test]
-fn two_map_fields_stay_out_of_scope() {
-    let dir = case("two-maps-out");
-    let implementation = fs::read_to_string(dir.join("impl.rs")).unwrap();
-    let error = parse_state_implementation(&implementation, Some("Db"), "insert")
-        .expect_err("two map fields are outside the state vocabulary");
-    let message = error.to_string();
-    assert!(
-        message.contains("2 map fields"),
-        "the reason should name the boundary: {message}"
+fn two_map_fields_are_separate_components() {
+    // Phase 54 (D71) admits every map field. `insert` reads only `a`, so
+    // `b` does not multiply the cells. The one sample still witnesses
+    // only the absent cell, the same three cells as a single map.
+    let analysis = diagnose("two-maps-out", "insert");
+    let report = render_state_text(&analysis);
+    assert_eq!(analysis.cells, 3, "{report}");
+    assert_eq!(
+        analysis.partition_determination.status,
+        DiagnosticStatus::Violated,
+        "{report}"
     );
+    let lines = analysis.partition_determination.lines.join("\n");
+    assert!(
+        lines.contains("unwitnessed cell: key present, storing the value argument"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("unwitnessed cell: key present, storing a different value"),
+        "{lines}"
+    );
+    assert!(!report.contains("2 map fields"), "{report}");
 }
 
 #[test]

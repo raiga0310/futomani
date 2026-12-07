@@ -14,11 +14,11 @@ use std::{
 use futomani::{
     analyzer::{Analysis, analyze_primary},
     contract::{
-        DiagnosticStatus::{Satisfied, Unknown, Unsupported, Violated},
+        DiagnosticStatus::{Satisfied, Violated},
         SkippedReason, TestCase,
     },
     frontend::{FrontendError, parse_implementation, parse_instantiated, parse_tests},
-    ir::Value,
+    ir::{Body, Value, render_expr},
 };
 use serde_json::Value as Json;
 
@@ -219,7 +219,7 @@ fn gfirst_reads_the_quadrant_on_the_concrete_struct() {
 }
 
 #[test]
-fn gfits_keeps_the_concrete_axes_and_the_existing_body_limit() {
+fn gfits_keeps_the_concrete_axes_and_reads_the_field_relations() {
     let run = acceptance("gfits", "fits");
     assert_eq!(
         run.params,
@@ -255,12 +255,21 @@ fn gfits_keeps_the_concrete_axes_and_the_existing_body_limit() {
             ),
         ]
     );
-    assert!(!run.analysis.decomposition.complete);
+    // Phase 51 reads the expanded integer fields. The two pairs are
+    // disjoint clusters, so the product is nine cells. D38's index-vs-index
+    // limit does not apply to those fields.
+    assert_gfits_relations(&run);
+    assert_gfits_body_matches_direct();
+}
+
+fn assert_gfits_relations(run: &Run) {
+    assert!(run.analysis.decomposition.complete);
+    assert_eq!(run.analysis.decomposition.cell_count, Some(9));
     assert_eq!(run.analysis.consistency.status, Satisfied);
-    assert_eq!(run.analysis.anchored_feasibility.status, Unknown);
+    assert_eq!(run.analysis.anchored_feasibility.status, Satisfied);
     assert_eq!(
         run.analysis.type_determination.as_ref().expect("B1").status,
-        Unknown
+        Violated
     );
     assert_eq!(
         run.analysis
@@ -268,41 +277,85 @@ fn gfits_keeps_the_concrete_axes_and_the_existing_body_limit() {
             .as_ref()
             .expect("B2")
             .status,
-        Unknown
+        Satisfied
     );
-    assert_eq!(run.analysis.implementation_conformance.status, Unsupported);
-    let reason = run
-        .analysis
-        .anchored_feasibility
-        .reason
-        .as_deref()
-        .expect("extraction reason");
-    assert!(
-        reason.contains("抽出の限界")
-            && reason.contains("expected an integer parameter compared against an integer literal"),
-        "{reason}"
-    );
-    assert!(run.text.contains("抽出の限界"), "{}", run.text);
+    assert_eq!(run.analysis.implementation_conformance.status, Satisfied);
+    for (cell, suggestion) in GFITS_GAPS {
+        assert!(
+            run.text.contains(&format!("Unwitnessed cell: {cell}")),
+            "{cell}\n{}",
+            run.text
+        );
+        assert!(
+            run.text.contains(&format!("Suggested input: {suggestion}")),
+            "{suggestion}\n{}",
+            run.text
+        );
+    }
+    for domain in [
+        "s.w in {9, 10, 11} (cut points 10 split the domain; the remaining values each sample one interval)",
+        "p.x in {4, 5, 6, 11, 12} (cut points 5, 11 split the domain; the remaining values each sample one interval)",
+        "p.y in {4, 5, 6} (cut points 5 split the domain; the remaining values each sample one interval)",
+    ] {
+        assert!(run.text.contains(domain), "{domain}\n{}", run.text);
+    }
+}
 
+const GFITS_GAPS: [(&str, &str); 7] = [
+    (
+        "p.x < s.w, p.y == s.h",
+        "fits(s.w: 0, s.h: 0, p.x: -1, p.y: 0)",
+    ),
+    (
+        "p.x < s.w, p.y > s.h",
+        "fits(s.w: 0, s.h: 0, p.x: -1, p.y: 1)",
+    ),
+    (
+        "p.x == s.w, p.y < s.h",
+        "fits(s.w: 0, s.h: 0, p.x: 0, p.y: -1)",
+    ),
+    (
+        "p.x == s.w, p.y == s.h",
+        "fits(s.w: 0, s.h: 0, p.x: 0, p.y: 0)",
+    ),
+    (
+        "p.x == s.w, p.y > s.h",
+        "fits(s.w: 0, s.h: 0, p.x: 0, p.y: 1)",
+    ),
+    (
+        "p.x > s.w, p.y == s.h",
+        "fits(s.w: 0, s.h: 0, p.x: 1, p.y: 0)",
+    ),
+    (
+        "p.x > s.w, p.y > s.h",
+        "fits(s.w: 0, s.h: 0, p.x: 1, p.y: 1)",
+    ),
+];
+
+fn assert_gfits_body_matches_direct() {
     let concrete = "\
 struct Point { x: i32, y: i32 }
 struct Size { w: i32, h: i32 }
 fn fits(s: Size, p: Point) -> bool { p.x <= s.w && p.y <= s.h }
 ";
     let direct = parse_implementation(concrete, "fits").unwrap();
-    let direct_reason = direct.body.as_ref().unwrap_err().to_string();
-    let generic_reason = parse_instantiated(
+    let generic = parse_instantiated(
         &wishlist("gfits", "impl.rs"),
         &wishlist("gfits", "tests.rs"),
         "fits",
     )
-    .unwrap()
-    .implementation
-    .body
-    .as_ref()
-    .unwrap_err()
-    .to_string();
-    assert_eq!(generic_reason, direct_reason);
+    .unwrap();
+    let Body::Bool(direct_body) = direct.body.as_ref().expect("direct body") else {
+        panic!("direct fits should return bool");
+    };
+    let Body::Bool(generic_body) = generic.implementation.body.as_ref().expect("generic body")
+    else {
+        panic!("instantiated fits should return bool");
+    };
+    assert_eq!(
+        render_expr(generic_body, generic.implementation.signature.params()),
+        render_expr(direct_body, direct.signature.params())
+    );
 }
 
 #[test]

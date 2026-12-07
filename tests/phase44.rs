@@ -4,17 +4,24 @@
 //! an enum is a variant axis. Integer equality is still three intervals,
 //! so `Point::is_origin` is nine cells, the same lattice as
 //! `fn is_origin(x: i32, y: i32)`. Comparing a field of `self` with
-//! another argument is the existing extraction limit.
+//! another integer argument is a difference constraint (Phase 51).
+//! `contains` is nine cells. `lo` and `hi` stay independent, so B1
+//! is Violated. That pin moved on purpose.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use futomani::contract::SkippedReason;
-use futomani::frontend::{
-    parse_instantiated, parse_instantiated_method, parse_tests_for_method, receiver_out_of_scope,
+use futomani::analyzer::analyze_primary;
+use futomani::contract::{
+    DiagnosticStatus::{Satisfied, Violated},
+    SkippedReason, TestCase,
 };
-use futomani::ir::Value;
+use futomani::frontend::{
+    parse_implementation, parse_instantiated_method, parse_tests, parse_tests_for_method,
+    receiver_out_of_scope,
+};
+use futomani::ir::{Body, Value};
 
 fn wishlist(case: &str, file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -126,46 +133,209 @@ fn struct_literal_receivers_keep_the_integer_lattice() {
 }
 
 #[test]
-fn constructor_receivers_are_read_and_axis_comparison_stops() {
+fn constructor_receivers_are_read_as_difference_constraints() {
     let text = assert_success("ctor-self", "contains", &[]);
     assert!(
         text.contains("Signature: fn contains(self: Range, v: i32) -> bool"),
         "{text}"
     );
     assert!(
-        text.contains("Decomposition: extraction incomplete"),
+        text.contains("Decomposition: 9 cells (extraction complete)"),
         "{text}"
     );
-    assert!(
-        text.contains("expected an integer parameter compared against an integer literal"),
-        "{text}"
-    );
-    assert!(text.contains("self.lo"), "{text}");
-    assert!(text.contains("self.hi"), "{text}");
     assert!(
         text.contains("v in {-2, -1, 0, 1, 5, 6, 10, 11, 12}"),
         "the five calls should be samples:\n{text}"
     );
     assert!(!text.contains("Skipped tests"), "{text}");
     assert!(text.contains("A1. Test Consistency: Satisfied"), "{text}");
-    assert!(text.contains("A2. Anchored feasibility: Unknown"), "{text}");
+    assert!(
+        text.contains("A2. Anchored feasibility: Satisfied"),
+        "{text}"
+    );
+    assert!(text.contains("B1. Type determination: Violated"), "{text}");
+    assert!(
+        text.contains("B2. Coordinate determination: Satisfied"),
+        "{text}"
+    );
+    assert!(
+        text.contains("C. Implementation–Test Conformance: Satisfied"),
+        "{text}"
+    );
+    for (cell, suggestion) in CONTAINS_GAPS {
+        assert!(
+            text.contains(&format!("Unwitnessed cell: {cell}")),
+            "{cell}\n{text}"
+        );
+        assert!(
+            text.contains(&format!("Suggested input: {suggestion}")),
+            "{suggestion}\n{text}"
+        );
+    }
+    assert_contains_matches_free_function();
+}
+
+const CONTAINS_GAPS: [(&str, &str); 4] = [
+    (
+        "v < self.lo, v == self.hi",
+        "contains(self.lo: 0, self.hi: -1, v: -1)",
+    ),
+    (
+        "v < self.lo, v > self.hi",
+        "contains(self.lo: 0, self.hi: -2, v: -1)",
+    ),
+    (
+        "v == self.lo, v == self.hi",
+        "contains(self.lo: 0, self.hi: 0, v: 0)",
+    ),
+    (
+        "v == self.lo, v > self.hi",
+        "contains(self.lo: 0, self.hi: -1, v: 0)",
+    ),
+];
+
+fn assert_contains_matches_free_function() {
     let implementation = fs::read_to_string(wishlist("ctor-self", "impl.rs")).unwrap();
     let tests = fs::read_to_string(wishlist("ctor-self", "tests.rs")).unwrap();
-    let method = parse_instantiated_method(&implementation, &tests, "contains", None)
+    let mut method = parse_instantiated_method(&implementation, &tests, "contains", None)
         .unwrap_or_else(|error| panic!("method: {error}"));
-    let free = parse_instantiated(
+    let read = parse_tests_for_method(
+        &tests,
+        &method.implementation.signature,
+        &implementation,
+        "Range",
+    )
+    .unwrap_or_else(|error| panic!("method tests: {error}"));
+    method
+        .implementation
+        .finalize_domains(&read.cases)
+        .unwrap_or_else(|error| panic!("method domains: {error}"));
+    let method_analysis = analyze_of(&method.implementation, &read.cases, &read.skipped);
+    let free_analysis = analyze_free_contains();
+    assert!(method_analysis.decomposition.complete);
+    assert_eq!(method_analysis.decomposition.cell_count, Some(9));
+    assert_eq!(
+        method_analysis.decomposition.cell_count,
+        free_analysis.decomposition.cell_count
+    );
+    assert_same_statuses(&method_analysis, &free_analysis);
+    assert!(matches!(
+        method.implementation.body.as_ref(),
+        Ok(Body::Bool(_))
+    ));
+    assert_eq!(
+        suggestions_of(&free_analysis),
+        [
+            "contains(0, -1, -1)",
+            "contains(0, -2, -1)",
+            "contains(0, 0, 0)",
+            "contains(0, -1, 0)",
+        ]
+    );
+    assert!(
+        suggestions_of(&method_analysis)
+            .iter()
+            .all(|suggestion| suggestion.contains("self.lo")),
+        "{:?}",
+        suggestions_of(&method_analysis)
+    );
+}
+
+fn analyze_free_contains() -> futomani::analyzer::Analysis {
+    let mut free = parse_implementation(
         "fn contains(lo: i32, hi: i32, v: i32) -> bool { v >= lo && v <= hi }\n",
-        "#[test]\nfn t() { assert!(contains(0, 10, 5)); }\n",
         "contains",
     )
     .unwrap_or_else(|error| panic!("free: {error}"));
-    let method_reason = method.implementation.body.as_ref().unwrap_err().to_string();
-    let free_reason = free.implementation.body.as_ref().unwrap_err().to_string();
-    assert!(
-        method_reason.contains("expected an integer parameter compared against an integer literal"),
-        "{method_reason}"
+    let free_tests = parse_tests(
+        "#[test]\nfn t() {\n    assert!(contains(0, 10, 0));\n    assert!(contains(0, 10, 10));\n    assert!(contains(0, 10, 5));\n    assert!(!contains(0, 10, -1));\n    assert!(!contains(0, 10, 11));\n}\n",
+        &free.signature,
+    )
+    .unwrap_or_else(|error| panic!("free tests: {error}"));
+    free.finalize_domains(&free_tests.cases)
+        .unwrap_or_else(|error| panic!("free domains: {error}"));
+    assert!(matches!(free.body.as_ref(), Ok(Body::Bool(_))));
+    analyze_of(&free, &free_tests.cases, &free_tests.skipped)
+}
+
+fn assert_same_statuses(
+    method: &futomani::analyzer::Analysis,
+    free: &futomani::analyzer::Analysis,
+) {
+    assert_eq!(method.consistency.status, free.consistency.status);
+    assert_eq!(method.consistency.status, Satisfied);
+    assert_eq!(
+        method.anchored_feasibility.status,
+        free.anchored_feasibility.status
     );
-    assert_eq!(method_reason, free_reason);
+    assert_eq!(method.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        method
+            .type_determination
+            .as_ref()
+            .expect("method B1")
+            .status,
+        free.type_determination.as_ref().expect("free B1").status
+    );
+    assert_eq!(
+        method
+            .type_determination
+            .as_ref()
+            .expect("method B1")
+            .status,
+        Violated
+    );
+    assert_eq!(
+        method
+            .coordinate_determination
+            .as_ref()
+            .expect("method B2")
+            .status,
+        free.coordinate_determination
+            .as_ref()
+            .expect("free B2")
+            .status
+    );
+    assert_eq!(
+        method
+            .coordinate_determination
+            .as_ref()
+            .expect("method B2")
+            .status,
+        Satisfied
+    );
+    assert_eq!(
+        method.implementation_conformance.status,
+        free.implementation_conformance.status
+    );
+    assert_eq!(method.implementation_conformance.status, Satisfied);
+}
+
+fn analyze_of(
+    implementation: &futomani::frontend::ParsedImplementation,
+    cases: &[TestCase],
+    skipped: &[futomani::contract::SkippedTest],
+) -> futomani::analyzer::Analysis {
+    let body = implementation.body.as_ref().map_err(ToString::to_string);
+    analyze_primary(
+        &implementation.signature,
+        body.as_ref().map_err(String::as_str).copied(),
+        cases,
+        skipped,
+        7,
+        100_000,
+    )
+}
+
+fn suggestions_of(analysis: &futomani::analyzer::Analysis) -> Vec<&str> {
+    analysis
+        .decomposition
+        .cells
+        .as_ref()
+        .expect("cells")
+        .iter()
+        .filter_map(|cell| cell.suggestion.as_deref())
+        .collect()
 }
 
 #[test]

@@ -4,6 +4,49 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.54.0 — 2026-12-07
+
+- Integer parameters compared with each other (`<`, `<=`, `==`, `!=`,
+  `>=`, `>`) are difference constraints. Axes that occur together form
+  one cluster. A cluster is feasible when its difference-bound matrix
+  has no negative cycle. Each pair is split three ways (`left < right`,
+  `left == right`, `left > right`), including the boundary, whatever
+  operator the source wrote. A representative prefers 0 inside the
+  feasible range. Axes outside a cluster stay on the existing
+  factorization. A literal cut on a clustered parameter stays inside
+  the cluster. A sign change is a cell, not a B2 gap.
+- `Range::contains` (`v >= self.lo && v <= self.hi`) is 9 cells, not
+  3 regions. `lo` and `hi` are independent, so `v < lo` and `v > hi`
+  is feasible when `lo > hi`. The fixture witnesses 5 cells. B1 is
+  Violated. B2 is Satisfied. A1, A2, and C are Satisfied. The same
+  body as `fn contains(lo, hi, v)` matches on cell count and statuses.
+  The phase 44 `ctor-self` pin moves on purpose to this measurement.
+- `a < b` is 3 cells. Tests on all three relations leave every check
+  Satisfied. Without the equality test, B1 is Violated and the
+  suggestion is `between(0, 0)`.
+- `a < b && a > 0` is 6 cells. The literal cut renders as `a < 1`.
+  Unwitnessed cells suggest `g(0, 0)` and `g(0, -1)`. B1 is Violated
+  and B2 is Satisfied.
+- A sum of integer parameters (`a + b > 10`) is an extraction limit
+  whose reason is
+  `a sum of integer parameters is outside difference constraints`.
+  Comparisons between bool, char, or string parameters use
+  `comparisons between bool, char, or string parameters are outside difference constraints`.
+  Option/Result parameter comparisons, `a.min(b)`, length comparisons,
+  slice indices, and subtraction stay on their previous wording.
+  A variable index (`p[i] > 0`) stays
+  `expected an integer parameter compared against an integer literal`.
+  A fixed array element compared with another element (`p[0] < p[1]`)
+  is a relation. Expanded struct fields in `fits`
+  (`p.x <= s.w && p.y <= s.h`) are two clusters and 9 cells.
+- The cell-product cap stays the existing undetermined message
+  `the cell product exceeds 4096, so the cells were not built`.
+  The count `3^pairs × interval counts` is checked before enumeration.
+  There is no partial truncated decomposition. State diagnosis does
+  not gain field-vs-field relations. A remainder on a clustered
+  parameter, and a parameter absorbed into a slice relation that is
+  also compared with another parameter, are extraction limits.
+
 ## 0.53.0 — 2026-12-07
 
 - A state trace may unroll `for _ in 0..N` when `N` is an integer

@@ -368,6 +368,17 @@ enum AxisKind {
     },
     /// One cell for a sum the body does not observe.
     Any,
+    /// One region of a difference-constraint cluster.
+    ///
+    /// `signs` is `-1`, `0`, or `1` for each pair (left compared with right).
+    /// `intervals` and `orders` are parallel to the cluster variables.
+    /// `values` is a feasible representative.
+    Zone {
+        signs: Vec<i8>,
+        intervals: Vec<Interval>,
+        orders: Vec<usize>,
+        values: Vec<i128>,
+    },
 }
 
 struct AxisCell {
@@ -415,6 +426,17 @@ enum AxisSource {
     Inner {
         /// Parameter index in signature order.
         param: usize,
+    },
+    /// Integer parameters joined by difference constraints.
+    Zone {
+        /// Signature indices, in signature order.
+        params: Vec<usize>,
+        /// Display names, parallel to `params`.
+        names: Vec<String>,
+        /// Carrier of each variable.
+        spans: Vec<crate::ir::IntSpan>,
+        /// Pair indices into `params`, in the order the source first wrote them.
+        pairs: Vec<(usize, usize)>,
     },
 }
 
@@ -493,6 +515,9 @@ struct Collected {
     /// Enum variants named by an equality atom, per parameter.
     /// Variants absent from this set are behaviorally identical.
     variants: BTreeMap<usize, BTreeSet<String>>,
+    /// Integer-parameter comparisons, in first-seen operand order.
+    /// The operator does not change the geometry.
+    rels: Vec<(usize, usize)>,
 }
 
 fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
@@ -515,6 +540,7 @@ fn build_model(signature: &Signature, body: &Body) -> Result<Model, Limit> {
         index_flips: BTreeMap::new(),
         index_finite: BTreeSet::new(),
         variants: BTreeMap::new(),
+        rels: Vec::new(),
     };
     if let Some(precondition) = signature.precondition() {
         collect_expr(precondition, &mut collected);
@@ -600,6 +626,12 @@ fn collect_expr(expr: &Expr, collected: &mut Collected) {
         Expr::Cmp(index, op, value) => {
             for flip in cmp_flips(*op, *value) {
                 collected.flips.push((*index, flip));
+            }
+        }
+        Expr::Rel(left, _, right) => {
+            let pair = (*left, *right);
+            if !collected.rels.contains(&pair) {
+                collected.rels.push(pair);
             }
         }
         Expr::Rem {
@@ -744,6 +776,7 @@ fn collect_observed(expr: &Expr, collected: &mut Collected) {
         | Expr::Var(_)
         | Expr::Is(_, _)
         | Expr::Cmp(_, _, _)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::LenCmp { .. }
         | Expr::LenEq { .. }
@@ -777,13 +810,393 @@ fn cmp_flips(op: CmpOp, value: i128) -> Vec<i128> {
     }
 }
 
+/// One connected component of integer parameters that are compared with each other.
+struct ZoneCluster {
+    /// Lowest signature index. The zone axis is emitted there.
+    lead: usize,
+    /// Members, in signature order.
+    members: Vec<usize>,
+    /// Pairs in first-seen operand order. An unordered pair is kept once.
+    pairs: Vec<(usize, usize)>,
+}
+
+fn clusters_of(rels: &[(usize, usize)]) -> Vec<ZoneCluster> {
+    let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+    for (left, right) in rels {
+        parent.entry(*left).or_insert(*left);
+        parent.entry(*right).or_insert(*right);
+        let left_root = zone_find(&parent, *left);
+        let right_root = zone_find(&parent, *right);
+        if left_root != right_root {
+            parent.insert(right_root, left_root);
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let keys: Vec<usize> = parent.keys().copied().collect();
+    for key in keys {
+        groups.entry(zone_find(&parent, key)).or_default().push(key);
+    }
+    let mut clusters = Vec::new();
+    for (_, mut members) in groups {
+        members.sort_unstable();
+        let Some(lead) = members.first().copied() else {
+            continue;
+        };
+        let owned: BTreeSet<usize> = members.iter().copied().collect();
+        clusters.push(ZoneCluster {
+            lead,
+            members,
+            pairs: dedup_pairs(rels, &owned),
+        });
+    }
+    clusters.sort_by_key(|cluster| cluster.lead);
+    clusters
+}
+
+fn zone_find(parent: &BTreeMap<usize, usize>, mut node: usize) -> usize {
+    while let Some(next) = parent.get(&node).copied() {
+        if next == node {
+            break;
+        }
+        node = next;
+    }
+    node
+}
+
+/// Keeps the first orientation of each unordered pair whose ends are both in `members`.
+fn dedup_pairs(rels: &[(usize, usize)], members: &BTreeSet<usize>) -> Vec<(usize, usize)> {
+    let mut seen = BTreeSet::new();
+    let mut pairs = Vec::new();
+    for (left, right) in rels {
+        if !members.contains(left) || !members.contains(right) {
+            continue;
+        }
+        let key = if left <= right {
+            (*left, *right)
+        } else {
+            (*right, *left)
+        };
+        if seen.insert(key) {
+            pairs.push((*left, *right));
+        }
+    }
+    pairs
+}
+
+fn build_zone_axis(
+    signature: &Signature,
+    cluster: &ZoneCluster,
+    collected: &Collected,
+) -> Result<Axis, Limit> {
+    if cluster
+        .members
+        .iter()
+        .any(|member| signature.absorbed.contains(member))
+    {
+        return Err(Limit::Extraction(
+            "a parameter absorbed into a slice relation is also compared with another parameter, which is outside difference constraints"
+                .to_owned(),
+        ));
+    }
+    for member in &cluster.members {
+        if collected.rems.iter().any(|(param, _)| param == member) {
+            let name = signature.params().get(*member).map_or("_", String::as_str);
+            return Err(Limit::Extraction(format!(
+                "a remainder predicate on `{name}`, which is also compared with another parameter, is outside difference constraints"
+            )));
+        }
+    }
+    let mut names = Vec::new();
+    let mut spans = Vec::new();
+    let mut intervals_per_var = Vec::new();
+    for member in &cluster.members {
+        let name = signature
+            .params()
+            .get(*member)
+            .map_or("_", String::as_str)
+            .to_owned();
+        let Some(ty) = signature.param_types().get(*member) else {
+            return Err(Limit::Extraction(format!(
+                "parameter `{name}` is outside the signature"
+            )));
+        };
+        let Some(span) = ty.anchor_span() else {
+            let type_name = ty.unclaimed_type_name().unwrap_or("integer");
+            return Err(Limit::Extraction(crate::ir::unclaimed_bound_reason(
+                &name, type_name,
+            )));
+        };
+        let intervals = param_intervals(*member, span, collected);
+        names.push(name);
+        spans.push(span);
+        intervals_per_var.push(intervals);
+    }
+    let local_pairs = local_pair_indices(cluster);
+    ensure_zone_cap(&local_pairs, &intervals_per_var)?;
+    let cells = zone_cells(&names, &spans, &intervals_per_var, &local_pairs);
+    Ok(Axis {
+        name: names.join(", "),
+        source: AxisSource::Zone {
+            params: cluster.members.clone(),
+            names,
+            spans,
+            pairs: local_pairs,
+        },
+        cells,
+        rem_atoms: Vec::new(),
+        span: None,
+        guard: None,
+    })
+}
+
+fn local_pair_indices(cluster: &ZoneCluster) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (left, right) in &cluster.pairs {
+        let Some(left_at) = cluster.members.iter().position(|member| member == left) else {
+            continue;
+        };
+        let Some(right_at) = cluster.members.iter().position(|member| member == right) else {
+            continue;
+        };
+        pairs.push((left_at, right_at));
+    }
+    pairs
+}
+
+fn param_intervals(index: usize, span: crate::ir::IntSpan, collected: &Collected) -> Vec<Interval> {
+    let mut flips: Vec<i128> = collected
+        .flips
+        .iter()
+        .filter(|(param, _)| *param == index)
+        .map(|(_, flip)| *flip)
+        .collect();
+    flips.sort_unstable();
+    flips.dedup();
+    clip_intervals(&intervals_from_flips(&flips), span)
+}
+
+fn ensure_zone_cap(pairs: &[(usize, usize)], intervals: &[Vec<Interval>]) -> Result<(), Limit> {
+    let mut count = 1_usize;
+    for _ in pairs {
+        count = count
+            .checked_mul(3)
+            .filter(|count| *count <= CELL_CAP)
+            .ok_or_else(cap_limit)?;
+    }
+    for var_intervals in intervals {
+        count = count
+            .checked_mul(var_intervals.len())
+            .filter(|count| *count <= CELL_CAP)
+            .ok_or_else(cap_limit)?;
+    }
+    Ok(())
+}
+
+fn cap_limit() -> Limit {
+    Limit::Undetermined(format!(
+        "the cell product exceeds {CELL_CAP}, so the cells were not built"
+    ))
+}
+
+fn zone_cells(
+    names: &[String],
+    spans: &[crate::ir::IntSpan],
+    intervals_per_var: &[Vec<Interval>],
+    pairs: &[(usize, usize)],
+) -> Vec<AxisCell> {
+    let mut cells = Vec::new();
+    for signs in sign_rows(pairs.len()) {
+        for choice in interval_rows(intervals_per_var) {
+            let chosen: Vec<Interval> = choice.iter().map(|(interval, _)| *interval).collect();
+            let orders: Vec<usize> = choice.iter().map(|(_, order)| *order).collect();
+            let diffs = zone_diffs(spans, &chosen, pairs, &signs);
+            let Some(values) = crate::dbm::solve(names.len(), &diffs) else {
+                continue;
+            };
+            if !values_fit(&values, spans, &chosen) {
+                continue;
+            }
+            let representative = values.first().copied().unwrap_or(0);
+            cells.push(AxisCell {
+                label: zone_label(names, pairs, &signs, intervals_per_var, &chosen),
+                representative: Value::Int(representative),
+                kind: AxisKind::Zone {
+                    signs: signs.clone(),
+                    intervals: chosen,
+                    orders,
+                    values,
+                },
+            });
+        }
+    }
+    cells
+}
+
+fn values_fit(values: &[i128], spans: &[crate::ir::IntSpan], intervals: &[Interval]) -> bool {
+    values
+        .iter()
+        .zip(spans)
+        .zip(intervals)
+        .all(|((value, span), interval)| interval_contains(*interval, *value, *span))
+}
+
+fn zone_label(
+    names: &[String],
+    pairs: &[(usize, usize)],
+    signs: &[i8],
+    intervals_per_var: &[Vec<Interval>],
+    chosen: &[Interval],
+) -> String {
+    let mut parts = Vec::new();
+    for (sign, (left, right)) in signs.iter().zip(pairs) {
+        let left_name = names.get(*left).map_or("_", String::as_str);
+        let right_name = names.get(*right).map_or("_", String::as_str);
+        let op = match sign {
+            -1 => "<",
+            0 => "==",
+            _ => ">",
+        };
+        parts.push(format!("{left_name} {op} {right_name}"));
+    }
+    for (name, (all, interval)) in names.iter().zip(intervals_per_var.iter().zip(chosen)) {
+        if all.len() <= 1 {
+            continue;
+        }
+        parts.push(render_interval(name, *interval));
+    }
+    if parts.is_empty() {
+        "the relation".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn sign_rows(pair_count: usize) -> Vec<Vec<i8>> {
+    let mut rows = vec![Vec::new()];
+    for _ in 0..pair_count {
+        let mut next = Vec::new();
+        for row in &rows {
+            for sign in [-1_i8, 0, 1] {
+                let mut extended = row.clone();
+                extended.push(sign);
+                next.push(extended);
+            }
+        }
+        rows = next;
+    }
+    rows
+}
+
+fn interval_rows(intervals_per_var: &[Vec<Interval>]) -> Vec<Vec<(Interval, usize)>> {
+    let mut rows = vec![Vec::new()];
+    for var_intervals in intervals_per_var {
+        let mut next = Vec::new();
+        for row in &rows {
+            for (order, interval) in var_intervals.iter().enumerate() {
+                let mut extended = row.clone();
+                extended.push((*interval, order));
+                next.push(extended);
+            }
+        }
+        rows = next;
+    }
+    rows
+}
+
+fn zone_diffs(
+    spans: &[crate::ir::IntSpan],
+    intervals: &[Interval],
+    pairs: &[(usize, usize)],
+    signs: &[i8],
+) -> Vec<crate::dbm::Diff> {
+    let mut diffs = Vec::new();
+    for (var, span) in spans.iter().enumerate() {
+        push_lower(&mut diffs, var, span.min);
+        if let Some(max) = span.max {
+            push_upper(&mut diffs, var, max);
+        }
+        let Some(interval) = intervals.get(var) else {
+            continue;
+        };
+        if let Some(lo) = interval.lo {
+            push_lower(&mut diffs, var, lo);
+        }
+        if let Some(hi) = interval.hi {
+            push_upper(&mut diffs, var, hi);
+        }
+    }
+    for (sign, (left, right)) in signs.iter().zip(pairs) {
+        match sign {
+            -1 => diffs.push(crate::dbm::Diff {
+                left: Some(*left),
+                right: Some(*right),
+                constant: -1,
+            }),
+            0 => {
+                diffs.push(crate::dbm::Diff {
+                    left: Some(*left),
+                    right: Some(*right),
+                    constant: 0,
+                });
+                diffs.push(crate::dbm::Diff {
+                    left: Some(*right),
+                    right: Some(*left),
+                    constant: 0,
+                });
+            }
+            1 => diffs.push(crate::dbm::Diff {
+                left: Some(*right),
+                right: Some(*left),
+                constant: -1,
+            }),
+            _ => {}
+        }
+    }
+    diffs
+}
+
+/// `var >= bound`, skipped when negating `bound` does not fit in `i128`.
+fn push_lower(diffs: &mut Vec<crate::dbm::Diff>, var: usize, bound: i128) {
+    let Some(constant) = bound.checked_neg() else {
+        return;
+    };
+    diffs.push(crate::dbm::Diff {
+        left: None,
+        right: Some(var),
+        constant,
+    });
+}
+
+/// `var <= bound`, skipped at `i128::MAX` where the bound is the whole carrier.
+fn push_upper(diffs: &mut Vec<crate::dbm::Diff>, var: usize, bound: i128) {
+    if bound == i128::MAX {
+        return;
+    }
+    diffs.push(crate::dbm::Diff {
+        left: Some(var),
+        right: None,
+        constant: bound,
+    });
+}
+
 fn build_axes(
     signature: &Signature,
     collected: &Collected,
     plans: &[IndexPlan],
 ) -> Result<Vec<Axis>, Limit> {
+    let clusters = clusters_of(&collected.rels);
     let mut axes = Vec::new();
     for (index, ty) in signature.param_types().iter().enumerate() {
+        if let Some(cluster) = clusters.iter().find(|cluster| cluster.lead == index) {
+            axes.push(build_zone_axis(signature, cluster, collected)?);
+            continue;
+        }
+        if clusters
+            .iter()
+            .any(|cluster| cluster.members.contains(&index))
+        {
+            continue;
+        }
         if signature.absorbed.contains(&index) {
             continue;
         }
@@ -2967,7 +3380,10 @@ fn product(
         .iter()
         .any(|ty| matches!(ty, Ty::Slice { .. }))
         || !signature.absorbed.is_empty();
-    if sliced {
+    let zoned = axes
+        .iter()
+        .any(|axis| matches!(axis.source, AxisSource::Zone { .. }));
+    if sliced || zoned {
         return project_product(signature, body, axes, classes, cache);
     }
     let mut count: usize = 1;
@@ -3237,6 +3653,18 @@ fn realize(
                     adjust_payload_relation(slot, *left, *right, want_equal);
                 }
             }
+            AxisSource::Zone { params, .. } => {
+                let AxisKind::Zone { values, .. } = &cell.kind else {
+                    continue;
+                };
+                for (param, value) in params.iter().zip(values) {
+                    if let Some(slot) = slots.get_mut(*param)
+                        && slot.is_none()
+                    {
+                        *slot = Some(Value::Int(*value));
+                    }
+                }
+            }
             AxisSource::Length(_)
             | AxisSource::Sorted(_)
             | AxisSource::Contains { .. }
@@ -3338,7 +3766,8 @@ fn projection_of(axes: &[Axis], axis_index: &[usize], param: usize) -> SliceProj
             | AxisSource::Payload { .. }
             | AxisSource::PayloadRel { .. }
             | AxisSource::Index { .. }
-            | AxisSource::Inner { .. } => {}
+            | AxisSource::Inner { .. }
+            | AxisSource::Zone { .. } => {}
         }
     }
     projection
@@ -4010,10 +4439,63 @@ fn choice_holds(axes: &[Axis], position: usize, chosen: usize, inputs: &[Value])
     let Some(cell) = factor.cells.get(chosen) else {
         return false;
     };
+    if matches!(factor.source, AxisSource::Zone { .. }) {
+        return zone_contains(factor, cell, inputs);
+    }
     let Some(value) = project_value(factor, inputs) else {
         return false;
     };
     axis_contains(factor, cell, &value)
+}
+
+/// Whether `inputs` sits in this difference-constraint region.
+fn zone_contains(axis: &Axis, cell: &AxisCell, inputs: &[Value]) -> bool {
+    let AxisSource::Zone {
+        params,
+        spans,
+        pairs,
+        ..
+    } = &axis.source
+    else {
+        return false;
+    };
+    let AxisKind::Zone {
+        signs, intervals, ..
+    } = &cell.kind
+    else {
+        return false;
+    };
+    let mut numbers = Vec::with_capacity(params.len());
+    for (param, span) in params.iter().zip(spans) {
+        let Some(Value::Int(number)) = inputs.get(*param) else {
+            return false;
+        };
+        numbers.push((*number, *span));
+    }
+    for (interval, (number, span)) in intervals.iter().zip(&numbers) {
+        if !interval_contains(*interval, *number, *span) {
+            return false;
+        }
+    }
+    for (sign, (left, right)) in signs.iter().zip(pairs) {
+        let Some((left_value, _)) = numbers.get(*left) else {
+            return false;
+        };
+        let Some((right_value, _)) = numbers.get(*right) else {
+            return false;
+        };
+        let actual = left_value.cmp(right_value);
+        let want = match sign {
+            -1 => std::cmp::Ordering::Less,
+            0 => std::cmp::Ordering::Equal,
+            1 => std::cmp::Ordering::Greater,
+            _ => return false,
+        };
+        if actual != want {
+            return false;
+        }
+    }
+    true
 }
 
 fn guard_holds(axes: &[Axis], factor: &Axis, inputs: &[Value]) -> bool {
@@ -4101,6 +4583,7 @@ fn project_value(axis: &Axis, inputs: &[Value]) -> Option<Value> {
             };
             Some(Value::Int(slice::quant_code(elements, *kind, pred)))
         }
+        AxisSource::Zone { .. } => None,
     }
 }
 
@@ -4207,7 +4690,8 @@ fn coordinate_of(axis: &Axis, inputs: &[Value]) -> Option<i128> {
         | AxisSource::Contains { .. }
         | AxisSource::Quant { .. }
         | AxisSource::Relation { .. }
-        | AxisSource::PayloadRel { .. } => None,
+        | AxisSource::PayloadRel { .. }
+        | AxisSource::Zone { .. } => None,
     }
 }
 
@@ -4265,6 +4749,8 @@ fn axis_contains(axis: &Axis, cell: &AxisCell, value: &Value) -> bool {
         }
         AxisKind::Tag { kind } => tag_matches(value, *kind),
         AxisKind::Any => true,
+        // A zone region is a relation on the whole input, not one projected value.
+        AxisKind::Zone { .. } => false,
     }
 }
 
@@ -4638,7 +5124,8 @@ fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
                 | AxisKind::StringOther { .. }
                 | AxisKind::FloatOther { .. }
                 | AxisKind::Tag { .. }
-                | AxisKind::Any => None,
+                | AxisKind::Any
+                | AxisKind::Zone { .. } => None,
             })
             .max();
         let Some(max_order) = max_order else {
@@ -4652,7 +5139,224 @@ fn boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
             left_index = left_index.saturating_add(1);
         }
     }
+    found.extend(zone_literal_boundaries(model, located));
     found
+}
+
+/// Literal cuts inside a difference-constraint cluster.
+///
+/// Sign changes are cells, not coordinate gaps. Only an interval split
+/// of one cluster variable can leave slack.
+fn zone_literal_boundaries(model: &Model, located: &[(usize, &TestCase)]) -> Vec<Boundary> {
+    let mut found = Vec::new();
+    for (axis_at, axis) in model.axes.iter().enumerate() {
+        let AxisSource::Zone { params, .. } = &axis.source else {
+            continue;
+        };
+        for var in 0..params.len() {
+            let Some(max_order) = zone_max_order(axis, var) else {
+                continue;
+            };
+            let mut left_index = 0_usize;
+            while left_index < max_order {
+                if let Some(boundary) = one_zone_boundary(axis_at, var, left_index, model, located)
+                {
+                    found.push(boundary);
+                }
+                left_index = left_index.saturating_add(1);
+            }
+        }
+    }
+    found
+}
+
+fn zone_max_order(axis: &Axis, var: usize) -> Option<usize> {
+    axis.cells
+        .iter()
+        .filter_map(|cell| {
+            let AxisKind::Zone { orders, .. } = &cell.kind else {
+                return None;
+            };
+            orders.get(var).copied()
+        })
+        .max()
+}
+
+fn one_zone_boundary(
+    axis_at: usize,
+    var: usize,
+    order_index: usize,
+    model: &Model,
+    located: &[(usize, &TestCase)],
+) -> Option<Boundary> {
+    let mut acc: Option<(i128, i128)> = None;
+    let mut pivot = None;
+    let mut template = None;
+    let mut saw = false;
+    for (left_at, left) in model.cells.iter().enumerate() {
+        for (right_at, right) in model.cells.iter().enumerate() {
+            if !zone_adjacent(model, left, right, axis_at, var, order_index) {
+                continue;
+            }
+            if left.behavior == right.behavior {
+                continue;
+            }
+            if !cell_is_clean(left_at, &left.behavior, located)
+                || !cell_is_clean(right_at, &right.behavior, located)
+            {
+                continue;
+            }
+            let Some(last_left) = zone_extreme(model, located, left_at, axis_at, var, true) else {
+                continue;
+            };
+            let Some(first_right) = zone_extreme(model, located, right_at, axis_at, var, false)
+            else {
+                continue;
+            };
+            let Some(lo) = last_left.checked_add(1) else {
+                continue;
+            };
+            let Some(hi) = first_right.checked_sub(1) else {
+                continue;
+            };
+            saw = true;
+            if lo > hi {
+                return None;
+            }
+            acc = Some(match acc {
+                None => (lo, hi),
+                Some((acc_lo, acc_hi)) => (acc_lo.max(lo), acc_hi.min(hi)),
+            });
+            if pivot.is_none() {
+                pivot = zone_right_bound(model, right, axis_at, var);
+                template = Some(right.representative.clone());
+            }
+        }
+    }
+    if !saw {
+        return None;
+    }
+    let (lo, hi) = acc?;
+    if lo > hi {
+        return None;
+    }
+    let pivot = pivot?;
+    let template = template?;
+    let axis = model.axes.get(axis_at)?;
+    let AxisSource::Zone { params, names, .. } = &axis.source else {
+        return None;
+    };
+    let param = *params.get(var)?;
+    let name = names.get(var).cloned().unwrap_or_else(|| axis.name.clone());
+    Some(Boundary {
+        name,
+        pivot,
+        lo,
+        hi,
+        template,
+        write: SuggestWrite::IntSlot(param),
+    })
+}
+
+fn zone_adjacent(
+    model: &Model,
+    left: &ProductCell,
+    right: &ProductCell,
+    axis_at: usize,
+    var: usize,
+    order_index: usize,
+) -> bool {
+    for (index, axis) in model.axes.iter().enumerate() {
+        let Some(left_index) = left.axis_index.get(index).copied() else {
+            return false;
+        };
+        let Some(right_index) = right.axis_index.get(index).copied() else {
+            return false;
+        };
+        if index != axis_at {
+            if left_index != right_index {
+                return false;
+            }
+            continue;
+        }
+        let Some(left_cell) = axis.cells.get(left_index) else {
+            return false;
+        };
+        let Some(right_cell) = axis.cells.get(right_index) else {
+            return false;
+        };
+        let (
+            AxisKind::Zone {
+                signs: left_signs,
+                orders: left_orders,
+                ..
+            },
+            AxisKind::Zone {
+                signs: right_signs,
+                orders: right_orders,
+                ..
+            },
+        ) = (&left_cell.kind, &right_cell.kind)
+        else {
+            return false;
+        };
+        if left_signs != right_signs {
+            return false;
+        }
+        let next = order_index.saturating_add(1);
+        for (position, (left_order, right_order)) in
+            left_orders.iter().zip(right_orders).enumerate()
+        {
+            if position == var {
+                if *left_order != order_index || *right_order != next {
+                    return false;
+                }
+            } else if left_order != right_order {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn zone_right_bound(model: &Model, cell: &ProductCell, axis_at: usize, var: usize) -> Option<i128> {
+    let axis = model.axes.get(axis_at)?;
+    let index = *cell.axis_index.get(axis_at)?;
+    let axis_cell = axis.cells.get(index)?;
+    let AxisKind::Zone { intervals, .. } = &axis_cell.kind else {
+        return None;
+    };
+    intervals.get(var)?.lo
+}
+
+fn zone_extreme(
+    model: &Model,
+    located: &[(usize, &TestCase)],
+    cell: usize,
+    axis_at: usize,
+    var: usize,
+    maximum: bool,
+) -> Option<i128> {
+    let axis = model.axes.get(axis_at)?;
+    let AxisSource::Zone { params, .. } = &axis.source else {
+        return None;
+    };
+    let param = *params.get(var)?;
+    let mut best: Option<i128> = None;
+    for (index, test) in located {
+        if *index != cell {
+            continue;
+        }
+        let Some(Value::Int(value)) = test.inputs.get(param) else {
+            continue;
+        };
+        best = Some(match best {
+            None => *value,
+            Some(previous) if maximum => previous.max(*value),
+            Some(previous) => previous.min(*value),
+        });
+    }
+    best
 }
 
 fn one_boundary(
@@ -4768,7 +5472,8 @@ fn suggest_write(model: &Model, axis: &Axis, template: &[Value]) -> Option<Sugge
         | AxisSource::Contains { .. }
         | AxisSource::Quant { .. }
         | AxisSource::Relation { .. }
-        | AxisSource::PayloadRel { .. } => None,
+        | AxisSource::PayloadRel { .. }
+        | AxisSource::Zone { .. } => None,
     }
 }
 

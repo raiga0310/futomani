@@ -197,6 +197,7 @@ fn walk_expr(expr: &Expr, env: &BTreeMap<usize, i128>, reads: &mut Vec<IndexRead
         | Expr::Var(_)
         | Expr::Is(_, _)
         | Expr::Cmp(_, _, _)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::LenCmp { .. }
         | Expr::LenEq { .. }
@@ -228,6 +229,7 @@ fn lower_bounds(expr: &Expr) -> BTreeMap<usize, i128> {
         | Expr::Var(_)
         | Expr::Is(_, _)
         | Expr::Cmp(_, _, _)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::Sorted(_)
         | Expr::Contains { .. }
@@ -260,6 +262,7 @@ fn negated_lower(expr: &Expr) -> BTreeMap<usize, i128> {
         | Expr::Var(_)
         | Expr::Is(_, _)
         | Expr::Cmp(_, _, _)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::Sorted(_)
         | Expr::Contains { .. }

@@ -35,6 +35,7 @@ pub mod analyzer;
 pub mod anchored;
 pub mod candidate;
 pub mod contract;
+mod dbm;
 mod depend;
 pub mod execute;
 pub mod frontend;

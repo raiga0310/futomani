@@ -216,7 +216,8 @@ fn representatives_never_become_predicate_constants() {
             | Expr::Tag { .. }
             | Expr::PayloadIs { .. }
             | Expr::PayloadSame { .. }
-            | Expr::IndexEq { .. } => {}
+            | Expr::IndexEq { .. }
+            | Expr::Rel(..) => {}
             Expr::Not(child) => constants(child, found),
             Expr::And(left, right) | Expr::Or(left, right) => {
                 constants(left, found);

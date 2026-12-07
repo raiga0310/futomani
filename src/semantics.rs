@@ -49,6 +49,11 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
             };
             op.apply(value, *expected)
         }
+        Expr::Rel(left, op, right) => {
+            let left_value = integer_input(inputs, *left);
+            let right_value = integer_input(inputs, *right);
+            op.apply(left_value, right_value)
+        }
         Expr::Rem {
             param,
             modulus,
@@ -104,6 +109,24 @@ pub fn eval(expr: &Expr, inputs: &[Value]) -> bool {
         Expr::And(left, right) => eval(left, inputs) && eval(right, inputs),
         Expr::Or(left, right) => eval(left, inputs) || eval(right, inputs),
     }
+}
+
+/// The integer or char code at `index`.
+///
+/// # Panics
+///
+/// Panics if `index` is outside `inputs` or does not hold an integer or char.
+fn integer_input(inputs: &[Value], index: usize) -> i128 {
+    let Some(value) = inputs.get(index) else {
+        panic!(
+            "variable index {index} must be below input count {}",
+            inputs.len()
+        );
+    };
+    let Some(value) = integer_or_char(value) else {
+        panic!("variable index {index} must hold an integer or char value");
+    };
+    value
 }
 
 /// The code point of a `char`, or the integer itself.
@@ -173,6 +196,7 @@ fn eval_observed(expr: &Expr, inputs: &[Value]) -> bool {
         | Expr::Var(_)
         | Expr::Is(_, _)
         | Expr::Cmp(_, _, _)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::LenCmp { .. }
         | Expr::LenEq { .. }

@@ -18,9 +18,9 @@ use crate::contract::{ParsedTests, SkippedReason, SkippedTest, TestCase};
 use crate::ir::{
     ArgShape, Arith, ArithOp, Body, CmpOp, ElementPred, EnumVariant, Expr, FloatPoint, FloatWidth,
     Function, IntDomain, MAX_ENUM_VARIANTS, MAX_TUPLE_PAYLOAD_FIELDS, PayloadNest, PayloadSide,
-    Polarity, QuantKind, RecordForm, RemKind, SeqForm, Signature, SumCtor, TagKind, Ty, Value,
-    ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds, option_none,
-    pack_option, unclaimed_bound_reason,
+    Polarity, QuantKind, RecordForm, RelOp, RemKind, SeqForm, Signature, SumCtor, TagKind, Ty,
+    Value, ValueExpr, integer_carrier_gap, integer_carrier_reason, integer_type_bounds,
+    option_none, pack_option, unclaimed_bound_reason,
 };
 use crate::modules::{CrateIndex, Resolve, ambiguous_module_reason};
 use crate::semantics::eval;
@@ -7488,6 +7488,7 @@ fn expr_mentions_only(expr: &Expr, index: usize) -> bool {
         | Expr::PayloadSame { param, .. }
         | Expr::IndexCmp { param, .. }
         | Expr::IndexEq { param, .. } => *param == index,
+        Expr::Rel(left, _, right) => *left == index && *right == index,
         Expr::ContainsParam { slice, key } => *slice == index && *key == index,
         Expr::Not(inner) => expr_mentions_only(inner, index),
         Expr::And(left, right) | Expr::Or(left, right) => {
@@ -9658,9 +9659,7 @@ fn parse_bool_equality(
             continue;
         };
         if bool_parameter(other, signature).is_some() {
-            return Err(unsupported(
-                "comparisons between parameters are unsupported",
-            ));
+            return Err(unsupported(NON_INTEGER_AXES));
         }
         let Ok(literal) = bool_literal(other) else {
             continue;
@@ -9822,6 +9821,10 @@ fn parse_point_predicate(
     signature: &Signature,
     negate: bool,
 ) -> Result<Expr, FrontendError> {
+    let relation = if negate { RelOp::Ne } else { RelOp::Eq };
+    if let Some(expr) = try_relational(left, right, signature, relation)? {
+        return Ok(expr);
+    }
     for (parameter, literal) in [(left, right), (right, left)] {
         let Some(name) = axis_name(parameter) else {
             continue;
@@ -10048,12 +10051,86 @@ fn parse_ordering_predicate(
         };
         return Ok(Expr::Cmp(index, op, value));
     }
+    if let Some(expr) = try_relational(left, right, signature, rel_from_cmp(op))? {
+        return Ok(expr);
+    }
     if mentions_float_param(left, signature) || mentions_float_param(right, signature) {
         return Err(unsupported(FLOAT_PURITY));
     }
     Err(unsupported(
         "expected an integer parameter compared against an integer literal",
     ))
+}
+
+/// A sum of integer parameters is an octagon bound, not a difference constraint.
+const SUM_ATOM: &str = "a sum of integer parameters is outside difference constraints";
+
+/// bool, char, and string axes are not difference constraints.
+const NON_INTEGER_AXES: &str =
+    "comparisons between bool, char, or string parameters are outside difference constraints";
+
+fn rel_from_cmp(op: CmpOp) -> RelOp {
+    match op {
+        CmpOp::Lt => RelOp::Lt,
+        CmpOp::Le => RelOp::Le,
+        CmpOp::Gt => RelOp::Gt,
+        CmpOp::Ge => RelOp::Ge,
+    }
+}
+
+/// Two integer axes become a relation. A sum, or a pair of bool, char, or string axes, is a distinct limit.
+fn try_relational(
+    left: &RustExpr,
+    right: &RustExpr,
+    signature: &Signature,
+    op: RelOp,
+) -> Result<Option<Expr>, FrontendError> {
+    if param_sum(left, signature) || param_sum(right, signature) {
+        return Err(unsupported(SUM_ATOM));
+    }
+    if let (Some((left_index, _)), Some((right_index, _))) =
+        (int_axis(left, signature), int_axis(right, signature))
+    {
+        return Ok(Some(Expr::Rel(left_index, op, right_index)));
+    }
+    if non_integer_axis(left, signature) && non_integer_axis(right, signature) {
+        return Err(unsupported(NON_INTEGER_AXES));
+    }
+    Ok(None)
+}
+
+/// `+` whose both sides mention an integer parameter, including `a + b + c`.
+fn param_sum(expr: &RustExpr, signature: &Signature) -> bool {
+    let RustExpr::Binary(binary) = strip_expr(expr) else {
+        return false;
+    };
+    if !binary.attrs.is_empty() || !matches!(binary.op, BinOp::Add(_)) {
+        return false;
+    }
+    mentions_int_axis(&binary.left, signature) && mentions_int_axis(&binary.right, signature)
+}
+
+fn mentions_int_axis(expr: &RustExpr, signature: &Signature) -> bool {
+    if int_axis(expr, signature).is_some() {
+        return true;
+    }
+    let RustExpr::Binary(binary) = strip_expr(expr) else {
+        return false;
+    };
+    binary.attrs.is_empty()
+        && matches!(binary.op, BinOp::Add(_))
+        && (mentions_int_axis(&binary.left, signature)
+            || mentions_int_axis(&binary.right, signature))
+}
+
+fn non_integer_axis(expr: &RustExpr, signature: &Signature) -> bool {
+    let Some(index) = parameter_index(expr, signature) else {
+        return false;
+    };
+    signature
+        .param_types()
+        .get(index)
+        .is_some_and(|ty| ty.is_bool() || ty.is_char() || ty.is_string() || matches!(ty, Ty::Str))
 }
 
 /// Reads a literal of the given type, in predicate or body position.
@@ -14244,6 +14321,7 @@ fn count_contains_param(expr: &Expr) -> usize {
         | Expr::Var(_)
         | Expr::Is(_, _)
         | Expr::Cmp(_, _, _)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::LenCmp { .. }
         | Expr::LenEq { .. }
@@ -14278,6 +14356,7 @@ fn expr_mentions_param(expr: &Expr, index: usize) -> bool {
         | Expr::PayloadSame { param, .. }
         | Expr::IndexCmp { param, .. }
         | Expr::IndexEq { param, .. } => *param == index,
+        Expr::Rel(left, _, right) => *left == index || *right == index,
         Expr::ContainsParam { slice, key } => *slice == index || *key == index,
         Expr::Lit(_) => false,
         Expr::Not(inner) => expr_mentions_param(inner, index),

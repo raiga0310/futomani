@@ -557,20 +557,81 @@ fn four_elements_are_accepted_and_a_short_literal_is_skipped() {
 }
 
 #[test]
-fn index_comparisons_and_variable_indices_are_extraction_limits() {
+fn a_fixed_index_pair_is_relational_and_a_variable_index_stays_unread() {
+    // Phase 51 reads `p[0] < p[1]` because the expanded elements are
+    // integer axes. A variable index is still not a parameter name.
     let diagonal = diagnose(
         "fn ordered(p: [i32; 2]) -> bool { p[0] < p[1] }",
         "#[test] fn t() { assert!(ordered([1, 2])); }",
         "ordered",
     );
-    assert!(!diagonal.analysis.decomposition.complete);
+    assert!(diagonal.analysis.decomposition.complete);
+    assert_eq!(diagonal.analysis.decomposition.cell_count, Some(3));
     assert_eq!(diagonal.params, ["p[0]".to_owned(), "p[1]".to_owned()]);
     assert!(
         diagonal.source.contains("fn ordered(p: [i32; 2]) -> bool"),
         "{}",
         diagonal.source
     );
-    let b1 = require(diagonal.analysis.type_determination.as_ref(), "B1");
+    let axes = diagonal.analysis.decomposition.axes.as_ref().expect("axes");
+    assert_eq!(axes.len(), 1);
+    assert_eq!(axes[0].parameter, "p[0], p[1]");
+    let labels: Vec<&str> = axes[0]
+        .segments
+        .iter()
+        .map(|segment| segment.label.as_str())
+        .collect();
+    assert_eq!(labels, ["p[0] < p[1]", "p[0] == p[1]", "p[0] > p[1]"]);
+    let cells = diagonal
+        .analysis
+        .decomposition
+        .cells
+        .as_ref()
+        .expect("cells");
+    assert!(cells[0].witnessed);
+    assert!(!cells[1].witnessed);
+    assert!(!cells[2].witnessed);
+    assert_eq!(
+        cells[1].suggestion.as_deref(),
+        Some("ordered(p[0]: 0, p[1]: 0)")
+    );
+    assert_eq!(
+        cells[2].suggestion.as_deref(),
+        Some("ordered(p[0]: 0, p[1]: -1)")
+    );
+    assert_eq!(diagonal.analysis.consistency.status, Satisfied);
+    assert_eq!(diagonal.analysis.anchored_feasibility.status, Satisfied);
+    assert_eq!(
+        require(diagonal.analysis.type_determination.as_ref(), "B1").status,
+        Violated
+    );
+    assert_eq!(
+        require(diagonal.analysis.coordinate_determination.as_ref(), "B2").status,
+        Satisfied
+    );
+    assert_eq!(
+        diagonal.analysis.implementation_conformance.status,
+        Satisfied
+    );
+    let domains = &diagonal.analysis.metadata.inferred_domains;
+    assert_eq!(domains[0].parameter, "p[0]");
+    assert_eq!(domains[0].points, [0, 1, 2]);
+    assert_eq!(domains[0].cut_points, [1]);
+    assert_eq!(domains[1].parameter, "p[1]");
+    assert_eq!(domains[1].points, [1, 2, 3]);
+    assert_eq!(domains[1].cut_points, [2]);
+
+    let indexed = diagnose(
+        "fn ordered(p: [i32; 2], i: i32) -> bool { p[i] > 0 }",
+        "#[test] fn t() { assert!(ordered([1, 2], 0)); }",
+        "ordered",
+    );
+    assert!(!indexed.analysis.decomposition.complete);
+    assert_eq!(
+        indexed.params,
+        ["p[0]".to_owned(), "p[1]".to_owned(), "i".to_owned()]
+    );
+    let b1 = require(indexed.analysis.type_determination.as_ref(), "B1");
     assert_eq!(b1.status, Unknown);
     assert_eq!(b1.reason_tag, Some(ReasonTag::ExtractionLimit));
     let reason = b1.reason.as_deref().unwrap_or("");
@@ -579,19 +640,11 @@ fn index_comparisons_and_variable_indices_are_extraction_limits() {
         reason.contains("expected an integer parameter compared against an integer literal"),
         "{reason}"
     );
-
-    let indexed = diagnose(
-        "fn ordered(p: [i32; 2], i: i32) -> bool { p[i] > 0 }",
-        "#[test] fn t() { assert!(ordered([1, 2], 0)); }",
-        "ordered",
-    );
+    assert_eq!(indexed.analysis.anchored_feasibility.status, Unknown);
     assert_eq!(
-        indexed.params,
-        ["p[0]".to_owned(), "p[1]".to_owned(), "i".to_owned()]
+        require(indexed.analysis.coordinate_determination.as_ref(), "B2").status,
+        Unknown
     );
-    let b1 = require(indexed.analysis.type_determination.as_ref(), "B1");
-    assert_eq!(b1.status, Unknown);
-    assert_eq!(b1.reason_tag, Some(ReasonTag::ExtractionLimit));
     assert!(
         indexed
             .source

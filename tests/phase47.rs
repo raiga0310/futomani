@@ -108,12 +108,18 @@ fn a_violated_check_fails_either_level_and_passes_by_default() {
 
 #[test]
 fn an_unknown_check_fails_only_the_stricter_level() {
-    assert_gate("44", "ctor-self", "contains", [0, 0, 1]);
-    let text = analyze("44", "ctor-self", "contains", &[]).stdout;
+    // Phase 51 reads `Range::contains`, so the Unknown-only gate moved
+    // to the sum atom. `over` has Unknown checks and no Violated check.
+    assert_gate("51", "sum-atom-out", "over", [0, 0, 1]);
+    let text = analyze("51", "sum-atom-out", "over", &[]).stdout;
     assert!(text.contains("A2. Anchored feasibility: Unknown"), "{text}");
     assert!(
+        text.contains("a sum of integer parameters is outside difference constraints"),
+        "{text}"
+    );
+    assert!(
         !text.contains("Violated"),
-        "contains should have no Violated check, or --fail-on violated would be 1:\n{text}"
+        "over should have no Violated check, or --fail-on violated would be 1:\n{text}"
     );
 }
 

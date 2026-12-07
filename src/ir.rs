@@ -1506,6 +1506,8 @@ pub enum Expr {
     Is(usize, Value),
     /// Ordering predicate: the integer parameter at this index compares to the literal by the given operator.
     Cmp(usize, CmpOp, i128),
+    /// Comparison of two integer parameters, in the order the source wrote them.
+    Rel(usize, RelOp, usize),
     /// Negation of its operand.
     Not(Box<Expr>),
     /// Conjunction evaluated from left to right with short-circuiting.
@@ -1846,6 +1848,53 @@ impl CmpOp {
     }
 }
 
+/// A comparison between two integer parameters.
+///
+/// Equality and inequality are included. A literal comparison stays a [`CmpOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RelOp {
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    Le,
+    /// Equal (`==`).
+    Eq,
+    /// Not equal (`!=`).
+    Ne,
+    /// Greater than or equal (`>=`).
+    Ge,
+    /// Greater than (`>`).
+    Gt,
+}
+
+impl RelOp {
+    /// Renders the operator as written in Rust.
+    #[must_use]
+    pub fn rust_source(&self) -> &'static str {
+        match self {
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Ge => ">=",
+            Self::Gt => ">",
+        }
+    }
+
+    /// Applies the comparison to two integer values.
+    #[must_use]
+    pub fn apply(&self, left: i128, right: i128) -> bool {
+        match self {
+            Self::Lt => left < right,
+            Self::Le => left <= right,
+            Self::Eq => left == right,
+            Self::Ne => left != right,
+            Self::Ge => left >= right,
+            Self::Gt => left > right,
+        }
+    }
+}
+
 /// Leaves count as one node. Each operator adds one to the size of its operands.
 #[must_use]
 pub fn node_count(expr: &Expr) -> usize {
@@ -1854,6 +1903,7 @@ pub fn node_count(expr: &Expr) -> usize {
         // Parameter, literal, and the comparison or equality itself.
         Expr::Is(..)
         | Expr::Cmp(..)
+        | Expr::Rel(..)
         | Expr::LenCmp { .. }
         | Expr::LenEq { .. }
         | Expr::Contains { .. }
@@ -1905,6 +1955,14 @@ fn write_expr(out: &mut String, expr: &Expr, params: &[String]) {
         Expr::Is(index, value) => write_eq(out, param_name(params, *index), &value.render()),
         Expr::Cmp(index, op, value) => {
             write_order(out, param_name(params, *index), *op, *value);
+        }
+        Expr::Rel(left, op, right) => {
+            write_rel(
+                out,
+                param_name(params, *left),
+                *op,
+                param_name(params, *right),
+            );
         }
         Expr::Rem {
             param,
@@ -1959,6 +2017,16 @@ fn write_order(out: &mut String, name: &str, op: CmpOp, value: i128) {
     out.push_str(op.rust_source());
     out.push(' ');
     out.push_str(&value.to_string());
+    out.push(')');
+}
+
+fn write_rel(out: &mut String, left: &str, op: RelOp, right: &str) {
+    out.push('(');
+    out.push_str(left);
+    out.push(' ');
+    out.push_str(op.rust_source());
+    out.push(' ');
+    out.push_str(right);
     out.push(')');
 }
 
@@ -2064,6 +2132,7 @@ fn write_projection(out: &mut String, expr: &Expr, params: &[String]) {
         | Expr::Var(_)
         | Expr::Is(..)
         | Expr::Cmp(..)
+        | Expr::Rel(..)
         | Expr::Rem { .. }
         | Expr::Not(_)
         | Expr::And(..)

@@ -1,8 +1,10 @@
 //! Phase 45: a struct with no map is a state type when it has scalar fields (D61).
 //!
-//! Map-bearing types keep the Phase 40 cells. A loop in a trace is still
-//! not read: `counter` therefore leaves the high cell unwitnessed, and the
-//! same threshold written as straight-line calls witnesses both cells.
+//! Map-bearing types keep the Phase 40 cells. Phase 50 unrolls the
+//! `for _ in 0..10` setup in `counter`, so both threshold cells are
+//! witnessed. The same threshold with no loop, in `counter-unwitnessed`,
+//! still leaves the high cell unwitnessed. Straight-line calls witness
+//! both cells, as they did before the unroll.
 
 use std::fs;
 use std::path::PathBuf;
@@ -118,51 +120,46 @@ fn a_bool_field_alone_is_two_cells_and_both_are_witnessed() {
 }
 
 #[test]
-fn a_threshold_on_an_integer_field_is_diagnosed_without_reading_loops() {
+fn a_literal_setup_loop_witnesses_both_threshold_cells() {
     let (analysis, set) = diagnose("counter", "Counter", "reset_if_high");
     assert_eq!(analysis.cells, 2, "{}", render_state_text(&analysis));
-    assert_eq!(
-        analysis.samples, 1,
-        "only the straight-line test is a sample"
-    );
-    assert_eq!(analysis.traces, 1);
-    assert_eq!(
-        set.skipped,
-        vec![
-            "at_threshold: a loop is not read as a trace; the setup has to be a straight line of calls"
-                .to_string()
-        ]
-    );
-    assert_eq!(analysis.consistency.status, DiagnosticStatus::Satisfied);
-    assert_eq!(
-        analysis.anchored_feasibility.status,
-        DiagnosticStatus::Satisfied,
-        "the straight-line incr() == 3 after a refused reset is the post-state check"
-    );
-    assert_eq!(
-        analysis.partition_determination.status,
-        DiagnosticStatus::Violated
-    );
-    assert_eq!(
-        analysis.implementation_conformance.status,
-        DiagnosticStatus::Satisfied
-    );
-    let lines = analysis.partition_determination.lines.join("\n");
-    assert!(lines.contains("unwitnessed cell: count >= 10"), "{lines}");
     assert!(
-        !lines.contains("unwitnessed cell: count < 10"),
-        "the below-threshold test witnesses count < 10:\n{lines}"
+        set.skipped.is_empty(),
+        "for _ in 0..10 is under the unroll cap: {:?}",
+        set.skipped
     );
-    let low = set.samples.first().expect("the one readable sample");
-    assert_eq!(count_of(low), Some(2));
-    assert_eq!(low.asserted, Some(Value::Bool(false)));
+    assert!(
+        set.truncated_loops.is_empty(),
+        "ten iterations are not truncated: {:?}",
+        set.truncated_loops
+    );
+    assert_eq!(analysis.samples, 2);
+    assert_eq!(analysis.traces, 2);
+    assert_satisfied("counter", &analysis);
+    assert!(
+        set.samples.iter().any(
+            |sample| count_of(sample) == Some(2) && sample.asserted == Some(Value::Bool(false))
+        ),
+        "the straight-line test witnesses count < 10"
+    );
+    assert!(
+        set.samples.iter().any(
+            |sample| count_of(sample) == Some(10) && sample.asserted == Some(Value::Bool(true))
+        ),
+        "unrolling ten incr() calls witnesses count >= 10"
+    );
 
     let (unwitnessed, unwitnessed_set) =
         diagnose("counter-unwitnessed", "Counter", "reset_if_high");
     assert_eq!(unwitnessed_set.skipped, Vec::<String>::new());
     assert_eq!(
-        unwitnessed.partition_determination.lines, analysis.partition_determination.lines,
-        "dropping the loop leaves the same unwitnessed cell and the same proposal"
+        unwitnessed.partition_determination.status,
+        DiagnosticStatus::Violated,
+        "without the loop, the high cell is still unwitnessed"
+    );
+    assert_eq!(
+        analysis.partition_determination.status,
+        DiagnosticStatus::Satisfied
     );
 }
 
@@ -188,7 +185,7 @@ fn an_unwitnessed_threshold_proposes_reaching_that_state() {
     let lines = analysis.partition_determination.lines.join("\n");
     assert!(lines.contains("unwitnessed cell: count >= 10"), "{lines}");
     assert!(
-        lines.contains("proposal: reach a state where count >= 10; then call reset_if_high(..) and observe its return value and the fields of Counter afterwards"),
+        lines.contains("proposal: construct `Counter::new()`, then call `incr()` × 10 so that count >= 10; then call reset_if_high(..) and observe its return value and the fields of Counter afterwards"),
         "{lines}"
     );
 }

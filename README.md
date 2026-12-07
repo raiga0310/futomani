@@ -180,10 +180,14 @@ cargo run -- analyze \
   --function insert
 ```
 
-Tests are read as straight-line traces from the constructor. A loop
-in that trace is not read; the setup has to be a straight line of
-calls. Every
-call to the target method is a sample carrying the concrete pre-state
+Tests are read as traces from the constructor. A `for _ in 0..N`
+loop whose body is only calls on that receiver is unrolled, at most
+64 times. A larger `N` is unrolled up to that cap, and the report
+says the loop was truncated. A loop that binds a variable, a range
+that is not an integer literal `0..N`, a body that is not a straight
+line of calls, and any `while` or `loop`, are not read; the trace is
+skipped with a reason. Every call to the target method is a sample
+carrying the concrete pre-state
 its setup built, its arguments, and its asserted return and
 post-state observations. Exhaustiveness is judged over the features
 the implementation distinguishes — for a key argument, whether the

@@ -4,6 +4,51 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.53.0 — 2026-12-07
+
+- A state trace may unroll `for _ in 0..N` when `N` is an integer
+  literal and the body is only method calls on the receiver. The cap
+  is 64 iterations. A larger `N` is unrolled up to the cap, and the
+  text report says
+  `Truncated: {test}: for _ in 0..{N} unrolled 64 of {N} iterations (truncated)`.
+  JSON carries the same notes in `truncated_loops` (omitted when
+  empty). Exactly 64 is not truncated. `while` and `loop` stay
+  skipped with
+  `a loop is not read as a trace; the setup has to be a straight line of calls`.
+- A `for` that binds a variable is skipped with
+  `the loop variable {name} is used, so the loop is not unrolled`.
+  A range that is not an integer literal `0..N` is skipped with
+  `the loop range is not an integer literal 0..N, so the loop is not unrolled`.
+  A body that is not a straight line of calls on the store, including
+  a branch, is skipped with
+  `the loop body is not a straight line of calls on the store, so the loop is not unrolled`.
+  A `let` that is not a discarded call still rejects the trace with
+  `a let binding is not a discarded call on the store`, unless a later
+  loop reports its own reason first. The binding is not substituted.
+- The phase 45 `counter` pin moves on purpose. `for _ in 0..10` is
+  read. The diagnosis is 2 cells, 2 samples, 2 traces, and every
+  check is Satisfied. One sample is `count == 2` returning `false`;
+  the other is `count == 10` returning `true`. Nothing is truncated.
+- `counter-unwitnessed` still has no loop, so `count >= 10` stays
+  unwitnessed and partition stays Violated. The proposal is now
+  `construct Counter::new(), then call incr() × 10 so that count >= 10; then call reset_if_high(..) and observe its return value and the fields of Counter afterwards`.
+  `new()` sets `count` to 0, so constructor arguments cannot reach
+  the threshold. Repeating the zero-argument `incr()` ten times can.
+  That compressed form is used only when a zero-argument method,
+  started from a parameterless constructor, enters the cell within
+  64 calls. A repetition that needs arguments stays
+  `reach a state where ...`.
+- `loop-over-cap` (`for _ in 0..100`) unrolls 64 iterations. The
+  pre-state is `count == 64` and `reset_if_high` returns `true`.
+  The following `incr() == 1` agrees with the store. There are 2
+  cells and 1 sample, so `count < 10` is unwitnessed and partition
+  is Violated. A1, A2, and C are Satisfied. Exit 0. The fixture
+  never calls `reset_if_high` from below the threshold, so both
+  cells are not witnessed. The low cell's proposal is
+  `Counter::new()`, not a repeated call.
+- `loop-var-used`, `loop-nonliteral`, and `loop-branch-body` are
+  skipped with the three reasons above. Each has 0 traces.
+
 ## 0.52.0 — 2026-12-07
 
 - A lowering failure of a declaration copied from another file

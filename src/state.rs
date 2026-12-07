@@ -5,10 +5,13 @@
 //! Scalar fields (an integer, `bool`, `char`, or string) may stand
 //! alone or sit beside the map. A struct with no fields is not a
 //! state type. Map keys and values are integers or strings.
-//! A test is a straight-line trace from a constructor; every call to
-//! the target method is a sample carrying the concrete pre-state the
-//! setup built, the arguments, and the asserted return and
-//! post-state observations. Exhaustiveness is judged over the
+//! A test is a trace from a constructor. A `for _ in 0..N` loop whose
+//! body is only calls on that receiver is unrolled, at most 64 times;
+//! a larger bound is unrolled up to that cap and reported as truncated.
+//! Any other loop skips the trace with a reason. Every call to the
+//! target method is a sample carrying the concrete pre-state the setup
+//! built, the arguments, and the asserted return and post-state
+//! observations. Exhaustiveness is judged over the
 //! features the implementation distinguishes — for a key argument,
 //! whether the key is present and, when it is, whether the stored
 //! value equals the value argument; for a scalar field the body
@@ -2102,6 +2105,11 @@ pub struct TraceSet {
     pub traces: usize,
     /// Why each unread trace was skipped.
     pub skipped: Vec<String>,
+    /// Literal loops unrolled only up to the cap of 64.
+    ///
+    /// One note per loop, in source order. Empty when every unrolled
+    /// loop ran to its written bound.
+    pub truncated_loops: Vec<String>,
 }
 
 impl TraceSet {
@@ -2111,15 +2119,25 @@ impl TraceSet {
         self.setup_failures.extend(other.setup_failures);
         self.traces = self.traces.saturating_add(other.traces);
         self.skipped.extend(other.skipped);
+        self.truncated_loops.extend(other.truncated_loops);
     }
 }
+
+/// Most iterations a `for _ in 0..N` trace loop is unrolled.
+///
+/// A larger bound is unrolled up to this cap and the trace set records
+/// that the loop was truncated. The same cap bounds a repeated-call
+/// proposal for an unwitnessed cell.
+const LOOP_UNROLL_LIMIT: usize = 64;
 
 /// Reads traces for the target method from a tests source.
 ///
 /// # Errors
 ///
-/// Returns an error only when the source does not parse; individual
-/// tests that are not straight-line traces are skipped with a reason.
+/// Returns an error only when the source does not parse. A test that
+/// is not a readable trace, including a loop this reader does not
+/// unroll, is skipped with a reason. A literal loop past the unroll
+/// cap is still read, and the trace set records that it was truncated.
 pub fn parse_state_traces(
     source: &str,
     imp: &StateImpl,
@@ -2142,9 +2160,10 @@ fn collect_traces(items: &[Item], imp: &StateImpl, target: usize, set: &mut Trac
                     continue;
                 }
                 match read_trace(function, imp, target) {
-                    Ok((samples, failures)) => {
-                        set.samples.extend(samples);
-                        set.setup_failures.extend(failures);
+                    Ok(read) => {
+                        set.samples.extend(read.samples);
+                        set.setup_failures.extend(read.failures);
+                        set.truncated_loops.extend(read.truncated);
                         set.traces = set.traces.saturating_add(1);
                     }
                     Err(reason) => set
@@ -2162,11 +2181,23 @@ fn collect_traces(items: &[Item], imp: &StateImpl, target: usize, set: &mut Trac
     }
 }
 
-fn read_trace(
-    function: &ItemFn,
-    imp: &StateImpl,
-    target: usize,
-) -> Result<(Vec<Sample>, Vec<String>), String> {
+/// Samples, setup disagreements, and truncation notes of one trace.
+struct TraceRead {
+    samples: Vec<Sample>,
+    failures: Vec<String>,
+    truncated: Vec<String>,
+}
+
+/// What one statement did to the trace.
+enum StmtEffect {
+    /// The statement was read.
+    Read,
+    /// A local binding that is not a discarded call. It is not
+    /// substituted; the trace is rejected after later loops report.
+    OpaqueLet,
+}
+
+fn read_trace(function: &ItemFn, imp: &StateImpl, target: usize) -> Result<TraceRead, String> {
     let test = function.sig.ident.to_string();
     let mut stmts = function.block.stmts.iter();
     let Some(first) = stmts.next() else {
@@ -2178,85 +2209,115 @@ fn read_trace(
             imp.type_name
         )
     })?;
-    let mut samples: Vec<Sample> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
+    let mut read = TraceRead {
+        samples: Vec::new(),
+        failures: Vec::new(),
+        truncated: Vec::new(),
+    };
+    let mut opaque_let = false;
     for stmt in stmts {
-        match stmt {
-            Stmt::Expr(expr, _) => {
-                if is_loop(expr) {
-                    return Err(
-                        "a loop is not read as a trace; the setup has to be a straight line of calls"
-                            .to_string(),
-                    );
-                }
-                if let Some((name, args)) = receiver_call(expr, &receiver) {
-                    apply_call(
-                        &test,
-                        &name,
-                        &args,
-                        None,
-                        imp,
-                        target,
-                        &mut state,
-                        &mut samples,
-                        &mut failures,
-                    )?;
-                } else if let Some(mac) = assert_macro(expr) {
-                    apply_assert(
-                        &test,
-                        &mac.mac,
-                        &receiver,
-                        imp,
-                        target,
-                        &mut state,
-                        &mut samples,
-                        &mut failures,
-                    )?;
-                } else {
-                    return Err(
-                        "a statement is not a call on the store or an assertion".to_string()
-                    );
-                }
-            }
-            Stmt::Macro(stmt_macro) => {
-                apply_assert(
-                    &test,
-                    &stmt_macro.mac,
-                    &receiver,
-                    imp,
-                    target,
-                    &mut state,
-                    &mut samples,
-                    &mut failures,
-                )?;
-            }
-            Stmt::Local(local) => {
-                let is_underscore = matches!(&local.pat, Pat::Wild(_));
-                let Some(init) = &local.init else {
-                    return Err("a let binding has no initializer".to_string());
-                };
-                if is_underscore && let Some((name, args)) = receiver_call(&init.expr, &receiver) {
-                    apply_call(
-                        &test,
-                        &name,
-                        &args,
-                        None,
-                        imp,
-                        target,
-                        &mut state,
-                        &mut samples,
-                        &mut failures,
-                    )?;
-                } else {
-                    return Err("a let binding is not a discarded call on the store".to_string());
-                }
-            }
-            Stmt::Item(_) => {
-                return Err("the trace is not a straight line of calls and assertions".to_string());
-            }
+        if let StmtEffect::OpaqueLet =
+            read_stmt(stmt, &test, &receiver, imp, target, &mut state, &mut read)?
+        {
+            opaque_let = true;
         }
     }
-    Ok((samples, failures))
+    if opaque_let {
+        return Err("a let binding is not a discarded call on the store".to_string());
+    }
+    Ok(read)
+}
+
+fn read_stmt(
+    stmt: &Stmt,
+    test: &str,
+    receiver: &str,
+    imp: &StateImpl,
+    target: usize,
+    state: &mut Store,
+    read: &mut TraceRead,
+) -> Result<StmtEffect, String> {
+    match stmt {
+        Stmt::Expr(expr, _) => {
+            if is_loop(expr) {
+                read_loop(
+                    expr,
+                    test,
+                    receiver,
+                    imp,
+                    target,
+                    state,
+                    &mut read.samples,
+                    &mut read.failures,
+                    &mut read.truncated,
+                )?;
+                return Ok(StmtEffect::Read);
+            }
+            if let Some((name, args)) = receiver_call(expr, receiver) {
+                apply_call(
+                    test,
+                    &name,
+                    &args,
+                    None,
+                    imp,
+                    target,
+                    state,
+                    &mut read.samples,
+                    &mut read.failures,
+                )?;
+            } else if let Some(mac) = assert_macro(expr) {
+                apply_assert(
+                    test,
+                    &mac.mac,
+                    receiver,
+                    imp,
+                    target,
+                    state,
+                    &mut read.samples,
+                    &mut read.failures,
+                )?;
+            } else {
+                return Err("a statement is not a call on the store or an assertion".to_string());
+            }
+        }
+        Stmt::Macro(stmt_macro) => {
+            apply_assert(
+                test,
+                &stmt_macro.mac,
+                receiver,
+                imp,
+                target,
+                state,
+                &mut read.samples,
+                &mut read.failures,
+            )?;
+        }
+        Stmt::Local(local) => {
+            let is_underscore = matches!(&local.pat, Pat::Wild(_));
+            let Some(init) = &local.init else {
+                return Err("a let binding has no initializer".to_string());
+            };
+            if is_underscore && let Some((name, args)) = receiver_call(&init.expr, receiver) {
+                apply_call(
+                    test,
+                    &name,
+                    &args,
+                    None,
+                    imp,
+                    target,
+                    state,
+                    &mut read.samples,
+                    &mut read.failures,
+                )?;
+            } else {
+                return Ok(StmtEffect::OpaqueLet);
+            }
+        }
+        Stmt::Item(_) => {
+            return Err("the trace is not a straight line of calls and assertions".to_string());
+        }
+    }
+    Ok(StmtEffect::Read)
 }
 
 fn is_loop(expr: &RustExpr) -> bool {
@@ -2264,6 +2325,158 @@ fn is_loop(expr: &RustExpr) -> bool {
         strip_refs(expr),
         RustExpr::ForLoop(_) | RustExpr::While(_) | RustExpr::Loop(_)
     )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the trace-walking context is threaded through every call"
+)]
+fn read_loop(
+    expr: &RustExpr,
+    test: &str,
+    receiver: &str,
+    imp: &StateImpl,
+    target: usize,
+    state: &mut Store,
+    samples: &mut Vec<Sample>,
+    failures: &mut Vec<String>,
+    truncated: &mut Vec<String>,
+) -> Result<(), String> {
+    match strip_refs(expr) {
+        RustExpr::ForLoop(for_loop) => read_for_loop(
+            for_loop, test, receiver, imp, target, state, samples, failures, truncated,
+        ),
+        _ => Err(
+            "a loop is not read as a trace; the setup has to be a straight line of calls"
+                .to_string(),
+        ),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the trace-walking context is threaded through every call"
+)]
+fn read_for_loop(
+    for_loop: &syn::ExprForLoop,
+    test: &str,
+    receiver: &str,
+    imp: &StateImpl,
+    target: usize,
+    state: &mut Store,
+    samples: &mut Vec<Sample>,
+    failures: &mut Vec<String>,
+    truncated: &mut Vec<String>,
+) -> Result<(), String> {
+    let pattern = for_loop.pat.as_ref();
+    if let Some(name) = loop_variable(pattern) {
+        return Err(format!(
+            "the loop variable `{name}` is used, so the loop is not unrolled"
+        ));
+    }
+    if !matches!(pattern, Pat::Wild(_)) {
+        return Err("the loop variable is used, so the loop is not unrolled".to_string());
+    }
+    let Some(end) = literal_zero_range_end(&for_loop.expr) else {
+        return Err(
+            "the loop range is not an integer literal `0..N`, so the loop is not unrolled"
+                .to_string(),
+        );
+    };
+    if !for_loop
+        .body
+        .stmts
+        .iter()
+        .all(|stmt| receiver_call_stmt(stmt, receiver).is_some())
+    {
+        return Err(
+            "the loop body is not a straight line of calls on the store, so the loop is not unrolled"
+                .to_string(),
+        );
+    }
+    let (times, cut) = unroll_count(end);
+    for _ in 0..times {
+        for stmt in &for_loop.body.stmts {
+            let Some((name, args)) = receiver_call_stmt(stmt, receiver) else {
+                return Err(
+                    "the loop body is not a straight line of calls on the store, so the loop is not unrolled"
+                        .to_string(),
+                );
+            };
+            apply_call(
+                test, &name, &args, None, imp, target, state, samples, failures,
+            )?;
+        }
+    }
+    if cut {
+        truncated.push(format!(
+            "{test}: `for _ in 0..{end}` unrolled {times} of {end} iterations (truncated)"
+        ));
+    }
+    Ok(())
+}
+
+/// The name bound by a `for` pattern, when the pattern is a single identifier.
+fn loop_variable(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(ident) => Some(ident.ident.to_string()),
+        _ => None,
+    }
+}
+
+/// The exclusive end of `0..N` when both ends are integer literals.
+fn literal_zero_range_end(expr: &RustExpr) -> Option<i128> {
+    let RustExpr::Range(range) = strip_refs(expr) else {
+        return None;
+    };
+    if !range.attrs.is_empty() || !matches!(range.limits, syn::RangeLimits::HalfOpen(_)) {
+        return None;
+    }
+    let start = range.start.as_deref()?;
+    if plain_int_literal(start)? != 0 {
+        return None;
+    }
+    plain_int_literal(range.end.as_deref()?)
+}
+
+/// An integer literal, not an arithmetic expression or a named constant.
+fn plain_int_literal(expr: &RustExpr) -> Option<i128> {
+    match strip_refs(expr) {
+        RustExpr::Lit(lit) if lit.attrs.is_empty() => const_int(expr),
+        RustExpr::Paren(paren) if paren.attrs.is_empty() => plain_int_literal(&paren.expr),
+        RustExpr::Group(group) if group.attrs.is_empty() => plain_int_literal(&group.expr),
+        _ => None,
+    }
+}
+
+/// How many iterations to run, and whether the written bound was cut.
+fn unroll_count(end: i128) -> (usize, bool) {
+    if end <= 0 {
+        return (0, false);
+    }
+    match usize::try_from(end) {
+        Ok(count) if count > LOOP_UNROLL_LIMIT => (LOOP_UNROLL_LIMIT, true),
+        Ok(count) => (count, false),
+        Err(_) => (LOOP_UNROLL_LIMIT, true),
+    }
+}
+
+/// A receiver call in one statement of a loop body.
+fn receiver_call_stmt<'a>(stmt: &'a Stmt, receiver: &str) -> Option<(String, Vec<&'a RustExpr>)> {
+    match stmt {
+        Stmt::Expr(expr, _) => receiver_call(expr, receiver),
+        Stmt::Local(local) => {
+            if !matches!(&local.pat, Pat::Wild(_)) {
+                return None;
+            }
+            let init = local.init.as_ref()?;
+            if init.diverge.is_some() {
+                return None;
+            }
+            receiver_call(&init.expr, receiver)
+        }
+        Stmt::Macro(_) | Stmt::Item(_) => None,
+    }
 }
 
 fn constructor_binding(stmt: &Stmt, imp: &StateImpl) -> Option<(String, Store)> {
@@ -2783,6 +2996,12 @@ pub struct StateAnalysis {
     pub partition_determination: StateCheck,
     /// C: the body, simulated, reproduces the asserted returns and observations.
     pub implementation_conformance: StateCheck,
+    /// Literal loops unrolled only up to the cap of 64.
+    ///
+    /// One note per loop. Empty when every unrolled loop ran to its
+    /// written bound, and omitted from JSON in that case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truncated_loops: Vec<String>,
 }
 
 fn expr_param(expr: &ScalarExpr) -> Option<usize> {
@@ -3579,13 +3798,14 @@ pub fn analyze_state(imp: &StateImpl, method: &StateMethod, set: &TraceSet) -> S
         anchored_feasibility,
         partition_determination: partition,
         implementation_conformance: conformance,
+        truncated_loops: set.truncated_loops.clone(),
     }
 }
 
 fn proposal(imp: &StateImpl, method: &StateMethod, cell: &Features, set: &TraceSet) -> String {
     let mut parts = Vec::new();
     if !cell.scalars.is_empty() {
-        parts.push(constructor_sketch(imp, &cell.scalars));
+        parts.push(scalar_setup(imp, method, cell));
     }
     if let Some(setup) = key_setup(cell, set) {
         parts.push(setup);
@@ -3647,7 +3867,26 @@ fn different_value(value: &Value) -> Value {
     }
 }
 
-fn constructor_sketch(imp: &StateImpl, atoms: &[FieldAtom]) -> String {
+fn scalar_setup(imp: &StateImpl, method: &StateMethod, cell: &Features) -> String {
+    if let Some(constructed) = constructor_proposal(imp, &cell.scalars) {
+        return constructed;
+    }
+    let scalar_only = cell.presence.is_none() && cell.len_zero.is_none();
+    if scalar_only && let Some(repeated) = repeated_setup(imp, method, &cell.scalars) {
+        return repeated;
+    }
+    format!("reach a state where {}", describe_atoms(&cell.scalars))
+}
+
+fn describe_atoms(atoms: &[FieldAtom]) -> String {
+    atoms
+        .iter()
+        .map(describe_atom)
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+fn constructor_proposal(imp: &StateImpl, atoms: &[FieldAtom]) -> Option<String> {
     for spec in &imp.ctor_specs {
         let mut args = vec![None; spec.params.len()];
         if !sketch_args(spec, atoms, &mut args) {
@@ -3661,22 +3900,81 @@ fn constructor_sketch(imp: &StateImpl, atoms: &[FieldAtom]) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let described = atoms
-            .iter()
-            .map(describe_atom)
-            .collect::<Vec<_>>()
-            .join(" and ");
-        return format!(
-            "construct `{}::{}({rendered})` so that {described}",
-            imp.type_name, spec.name
-        );
+        return Some(format!(
+            "construct `{}::{}({rendered})` so that {}",
+            imp.type_name,
+            spec.name,
+            describe_atoms(atoms)
+        ));
     }
-    let described = atoms
-        .iter()
-        .map(describe_atom)
-        .collect::<Vec<_>>()
-        .join(" and ");
-    format!("reach a state where {described}")
+    None
+}
+
+/// A zero-argument setup call which, repeated from a parameterless
+/// constructor, lands in the cell. The search stops at the unroll cap.
+fn repeated_setup(imp: &StateImpl, target: &StateMethod, atoms: &[FieldAtom]) -> Option<String> {
+    if atoms.is_empty() || atoms.iter().any(|atom| atom.param.is_some()) {
+        return None;
+    }
+    let mut best: Option<(&CtorSpec, &StateMethod, usize)> = None;
+    for spec in &imp.ctor_specs {
+        if !spec.params.is_empty() {
+            continue;
+        }
+        let Some(start) = store_from_spec(imp, spec) else {
+            continue;
+        };
+        for candidate in &imp.methods {
+            if candidate.name == target.name
+                || !candidate.params.is_empty()
+                || !candidate.has_receiver
+                || !method_mutates(&candidate.body)
+            {
+                continue;
+            }
+            let mut state = start.clone();
+            for times in 1..=LOOP_UNROLL_LIMIT {
+                if simulate(&candidate.body, &mut state, &[]).is_err() {
+                    break;
+                }
+                if scalars_hold(&state, atoms) {
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(_, _, best_times)| times < *best_times);
+                    if replace {
+                        best = Some((spec, candidate, times));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let (spec, candidate, times) = best?;
+    Some(format!(
+        "construct `{}::{}()`, then call `{}()` × {times} so that {}",
+        imp.type_name,
+        spec.name,
+        candidate.name,
+        describe_atoms(atoms)
+    ))
+}
+
+fn store_from_spec(imp: &StateImpl, spec: &CtorSpec) -> Option<Store> {
+    let mut state = Store::empty(imp.value_kind());
+    for (name, init) in &spec.inits {
+        let value = eval_scalar(init, &state, &[]).ok()?;
+        state.scalars.insert(name.clone(), value);
+    }
+    Some(state)
+}
+
+fn scalars_hold(state: &Store, atoms: &[FieldAtom]) -> bool {
+    atoms.iter().all(|atom| {
+        state
+            .scalars
+            .get(&atom.field)
+            .is_some_and(|actual| field_holds(atom.op, actual, &atom.literal))
+    })
 }
 
 fn sketch_args(spec: &CtorSpec, atoms: &[FieldAtom], args: &mut [Option<Value>]) -> bool {
@@ -3763,6 +4061,9 @@ pub fn render_state_text(analysis: &StateAnalysis) -> String {
         "Decomposition: {} cells (state features), {} samples from {} traces",
         analysis.cells, analysis.samples, analysis.traces
     );
+    for note in &analysis.truncated_loops {
+        let _ = writeln!(out, "Truncated: {note}");
+    }
     let sections = [
         ("A1. Test Consistency", &analysis.consistency),
         ("A2. Anchored feasibility", &analysis.anchored_feasibility),

@@ -366,7 +366,17 @@ fn route_untyped_file(
     ) {
         return result;
     }
-    match associated_types(implementation_source, &args.function).as_slice() {
+    let assoc_types = associated_types(implementation_source, &args.function);
+    let assoc_types = readable_only(assoc_types, |type_name| {
+        parse_instantiated_assoc(
+            implementation_source,
+            tests_source,
+            &args.function,
+            Some(type_name),
+        )
+        .is_ok()
+    });
+    match assoc_types.as_slice() {
         [] => {}
         [only] => {
             return diagnose_files(
@@ -386,7 +396,17 @@ fn route_untyped_file(
         }
         several => return Err(ambiguous_associated(&args.function, several).into()),
     }
-    match method_types(implementation_source, &args.function).as_slice() {
+    let method_type_names = method_types(implementation_source, &args.function);
+    let method_type_names = readable_only(method_type_names, |type_name| {
+        parse_instantiated_method(
+            implementation_source,
+            tests_source,
+            &args.function,
+            Some(type_name),
+        )
+        .is_ok()
+    });
+    match method_type_names.as_slice() {
         [] => {}
         [only] => {
             return diagnose_files(
@@ -1400,6 +1420,26 @@ fn run_project(args: &AnalyzeArgs) -> RunResult {
     }
 }
 
+/// Narrows several candidate types to those whose target lowers.
+///
+/// Discovery registers generic impls (D74), so one name can be defined
+/// on several types while only one of them is readable against the
+/// tests. A name is ambiguous only when more than one candidate
+/// lowers, the same readability test the state route applies to its
+/// candidates. When none lowers, the original list is kept, so the
+/// ambiguity error still names every candidate.
+fn readable_only(types: Vec<String>, lowers: impl Fn(&str) -> bool) -> Vec<String> {
+    if types.len() <= 1 {
+        return types;
+    }
+    let readable: Vec<String> = types
+        .iter()
+        .filter(|type_name| lowers(type_name))
+        .cloned()
+        .collect();
+    if readable.is_empty() { types } else { readable }
+}
+
 fn ambiguous_associated(function: &str, types: &[String]) -> String {
     format!(
         "associated function `{function}` is defined on several types ({}); pass --type to choose",
@@ -1458,6 +1498,39 @@ fn diagnose_associated_sites(
     project: &futomani::project::Project,
     sites: &[AssocSite<'_>],
 ) -> RunResult {
+    if sites.len() > 1 {
+        let mentioning: String = project
+            .files
+            .iter()
+            .filter(|file| file.source.contains(&args.function))
+            .map(|file| file.source.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let readable: Vec<AssocSite<'_>> = sites
+            .iter()
+            .filter(|site| {
+                parse_instantiated_assoc_project(
+                    &futomani::project::function_view(&site.file.source),
+                    &mentioning,
+                    &args.function,
+                    Some(&site.type_name),
+                    &project.root,
+                    &site.file.path,
+                )
+                .is_ok()
+            })
+            .map(|site| AssocSite {
+                file: site.file,
+                type_name: site.type_name.clone(),
+            })
+            .collect();
+        if readable.len() == 1 {
+            return diagnose_associated_sites(args, project, &readable);
+        }
+        if readable.len() > 1 {
+            return Err(associated_site_ambiguity(&args.function, &readable).into());
+        }
+    }
     let [site] = sites else {
         return Err(associated_site_ambiguity(&args.function, sites).into());
     };
@@ -1556,6 +1629,39 @@ fn diagnose_method_sites(
     project: &futomani::project::Project,
     sites: &[MethodSite<'_>],
 ) -> RunResult {
+    if sites.len() > 1 {
+        let mentioning: String = project
+            .files
+            .iter()
+            .filter(|file| file.source.contains(&args.function))
+            .map(|file| file.source.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let readable: Vec<MethodSite<'_>> = sites
+            .iter()
+            .filter(|site| {
+                parse_instantiated_method_project(
+                    &futomani::project::function_view(&site.file.source),
+                    &mentioning,
+                    &args.function,
+                    Some(&site.type_name),
+                    &project.root,
+                    &site.file.path,
+                )
+                .is_ok()
+            })
+            .map(|site| MethodSite {
+                file: site.file,
+                type_name: site.type_name.clone(),
+            })
+            .collect();
+        if readable.len() == 1 {
+            return diagnose_method_sites(args, project, &readable);
+        }
+        if readable.len() > 1 {
+            return Err(method_site_ambiguity(&args.function, &readable).into());
+        }
+    }
     let [site] = sites else {
         return Err(method_site_ambiguity(&args.function, sites).into());
     };

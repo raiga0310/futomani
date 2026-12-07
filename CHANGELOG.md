@@ -4,6 +4,16 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.60.1 — 2026-12-07
+
+- Fixed a project-mode regression from 0.60.0: a name defined on
+  several types was refused as ambiguous even when only one of the
+  candidates could be lowered. Candidate types (associated
+  functions and `&self` methods, in file mode and project mode) are
+  now narrowed to those that lower against the tests first; the
+  ambiguity error remains when more than one candidate lowers, and
+  still names every candidate when none does.
+
 ## 0.60.0 — 2026-12-07
 
 - Methods in generic and lifetime-parameterized impl blocks are

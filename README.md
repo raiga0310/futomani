@@ -70,8 +70,9 @@ cargo futomani analyze --function insert
 
 The exit status is 0 whenever a report is produced — even when a
 check is **Violated** — and 2 only when the run itself fails
-(unreadable input, an unsupported signature, and the like), so the
-tool does not yet act as a CI gate.
+(unreadable input, an unsupported signature, and the like).
+For CI, pass `--fail-on violated` so a Violated check exits 1.
+`--fail-on unknown` also exits 1 when any check is Unknown.
 
 ```sh
 cargo run -- analyze \

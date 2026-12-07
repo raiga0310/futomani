@@ -4,6 +4,26 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.50.0 — 2026-12-07
+
+- `--fail-on violated` exits 1 when any of A1, A2, B1, B2, partition
+  determination, or C is Violated, including the matching state
+  checks. `--fail-on unknown` also exits 1 when one of those checks
+  is Unknown. Without the flag a report still exits 0, and a run
+  that fails before a report still exits 2. Text and JSON are
+  unchanged, in file mode and in project mode. For CI, pass
+  `--fail-on violated`.
+- Unsupported and Inconsistent do not by themselves select exit 1.
+  A report with no verdict checks (an unsupported target, a state
+  diagnosis that is unavailable) stays 0 under either level. Class
+  sufficiency and the development trace are outside the gate.
+- `shout` is every check Satisfied, so the flag, `violated`, and
+  `unknown` all exit 0. `is_word` is B1 Violated: exit 0 by default,
+  exit 1 with either level. `Range::contains` is Unknown on A2, B1,
+  and B2, and C is Unsupported: exit 0 by default and with
+  `violated`, exit 1 with `unknown`. `Counter::reset_if_high` is
+  partition Violated, so `--fail-on violated` exits 1.
+
 ## 0.49.0 — 2026-12-07
 
 - An `&self` method of a state type with no map falls back to the

@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use futomani::{
     analyzer::{Analysis, analyze, analyze_primary, analyze_valued},
     candidate::{generate, generate_typed, generate_valued},
-    contract::{ParsedTests, SkippedTest, TestCase},
+    contract::{DiagnosticStatus, ParsedTests, SkippedTest, TestCase},
     execute::{self, DEFAULT_TIMEOUT_MS, ExecutionOptions},
     frontend::{
         FrontendError, associated_types, method_types, parse_embedded_module_tests,
@@ -82,6 +82,13 @@ struct AnalyzeArgs {
     /// Also enumerate the candidate class and print it as 「クラス十分性」.
     #[arg(long)]
     class_sufficiency: bool,
+    /// Exit 1 when a verdict check reaches this level. For CI, pass `--fail-on violated`.
+    ///
+    /// `violated` matches Violated. `unknown` also matches Unknown.
+    /// The checks are A1, A2, B1, B2, partition determination, and C,
+    /// including the state diagnosis. The report text and JSON stay the same.
+    #[arg(long, value_enum)]
+    fail_on: Option<FailOn>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -96,6 +103,25 @@ enum Color {
     Always,
     Never,
 }
+
+/// How severe a verdict check must be before the process exits 1.
+#[derive(Clone, Copy, ValueEnum)]
+enum FailOn {
+    /// Any Violated check among A1, A2, B1, B2, partition determination, and C.
+    Violated,
+    /// Violated, and also Unknown, on those same checks.
+    Unknown,
+}
+
+/// How a finished diagnosis exits. A failure before any report stays `Err` and exits 2.
+enum DiagnosisExit {
+    /// A report was written and `--fail-on` did not match.
+    Reported,
+    /// A report was written and a verdict check matched `--fail-on`.
+    ChecksFailed,
+}
+
+type RunResult = Result<DiagnosisExit, Box<dyn Error>>;
 
 impl Color {
     fn text_style(self, stdout: &impl IsTerminal) -> TextStyle {
@@ -116,12 +142,74 @@ fn main() -> ExitCode {
     }
     let Command::Analyze(args) = Cli::parse_from(os_args).command;
     match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(DiagnosisExit::Reported) => ExitCode::SUCCESS,
+        Ok(DiagnosisExit::ChecksFailed) => ExitCode::from(1),
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Exit 1 when `--fail-on` matches one of the verdict statuses.
+///
+/// Absent checks are omitted by the caller. Unsupported and Inconsistent
+/// do not match either level. Class sufficiency and the development trace
+/// are not verdict checks, so they are not passed in.
+fn fail_gate(
+    args: &AnalyzeArgs,
+    statuses: impl IntoIterator<Item = DiagnosticStatus>,
+) -> DiagnosisExit {
+    let Some(level) = args.fail_on else {
+        return DiagnosisExit::Reported;
+    };
+    let failed = statuses.into_iter().any(|status| match level {
+        FailOn::Violated => status == DiagnosticStatus::Violated,
+        FailOn::Unknown => {
+            matches!(
+                status,
+                DiagnosticStatus::Violated | DiagnosticStatus::Unknown
+            )
+        }
+    });
+    if failed {
+        DiagnosisExit::ChecksFailed
+    } else {
+        DiagnosisExit::Reported
+    }
+}
+
+/// A1, A2, B1, B2, partition determination, and C, skipping a check the return kind does not have.
+fn anchored_statuses(analysis: &Analysis) -> impl Iterator<Item = DiagnosticStatus> {
+    [
+        Some(analysis.consistency.status),
+        Some(analysis.anchored_feasibility.status),
+        analysis
+            .type_determination
+            .as_ref()
+            .map(|check| check.status),
+        analysis
+            .coordinate_determination
+            .as_ref()
+            .map(|check| check.status),
+        analysis
+            .partition_determination
+            .as_ref()
+            .map(|check| check.status),
+        Some(analysis.implementation_conformance.status),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The state diagnosis checks that correspond to A1, A2, partition determination, and C.
+fn state_statuses(analysis: &futomani::state::StateAnalysis) -> [DiagnosticStatus; 4] {
+    [
+        analysis.consistency.status,
+        analysis.anchored_feasibility.status,
+        analysis.partition_determination.status,
+        analysis.implementation_conformance.status,
+    ]
 }
 
 /// Runs the opt-in execution layer over a finished analysis and attaches its section.
@@ -206,7 +294,7 @@ fn diagnose(
     analysis
 }
 
-fn run(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
+fn run(args: &AnalyzeArgs) -> RunResult {
     let (implementation_path, tests_path) = match (&args.implementation, &args.tests) {
         (Some(implementation), Some(tests)) => (implementation, tests),
         (None, None) => return run_project(args),
@@ -418,11 +506,7 @@ fn collect_tests(set: &SourceSet, signature: &Signature) -> Result<ParsedTests, 
 }
 
 /// The free-function diagnosis over one source set.
-fn diagnose_files(
-    args: &AnalyzeArgs,
-    set: &SourceSet,
-    allow_execute: bool,
-) -> Result<(), Box<dyn Error>> {
+fn diagnose_files(args: &AnalyzeArgs, set: &SourceSet, allow_execute: bool) -> RunResult {
     let tests_joined = set.test_texts.join("\n");
     let mut parsed = match &set.entry {
         DiagnosisEntry::FreeFunction => {
@@ -494,7 +578,7 @@ fn diagnose_files(
                                 }
                                 Format::Json => report::write_json(&mut out, &analysis)?,
                             }
-                            return Ok(());
+                            return Ok(fail_gate(args, anchored_statuses(&analysis)));
                         }
                         Err(error) => (
                             Some(&implementation.signature),
@@ -524,7 +608,7 @@ fn diagnose_files(
         Format::Text => report.write_styled_text(&mut out, style)?,
         Format::Json => report::write_json(&mut out, &report)?,
     }
-    Ok(())
+    Ok(DiagnosisExit::Reported)
 }
 
 fn run_state(
@@ -532,7 +616,7 @@ fn run_state(
     type_name: Option<&str>,
     implementation_source: &str,
     tests_source: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> RunResult {
     if args.execute || args.class_sufficiency {
         eprintln!("note: --execute and --class-sufficiency are not available for method diagnosis");
     }
@@ -562,7 +646,7 @@ fn report_state(
     target: usize,
     primary_source: &str,
     extra_sources: &[&str],
-) -> Result<(), Box<dyn Error>> {
+) -> RunResult {
     let mut set = futomani::state::parse_state_traces(primary_source, imp, target)?;
     for source in extra_sources {
         if let Ok(more) = futomani::state::parse_state_traces(source, imp, target) {
@@ -580,7 +664,7 @@ fn report_state(
             writeln!(out, "{}", serde_json::to_string_pretty(&analysis)?)?;
         }
     }
-    Ok(())
+    Ok(fail_gate(args, state_statuses(&analysis)))
 }
 
 /// Trace count over the same sources [`report_state`] reads.
@@ -669,11 +753,7 @@ fn method_route_ready(set: &SourceSet, function: &str) -> bool {
 }
 
 /// Prints the method-diagnosis unavailable report.
-fn report_state_unavailable(
-    args: &AnalyzeArgs,
-    target_label: &str,
-    reason: &str,
-) -> Result<(), Box<dyn Error>> {
+fn report_state_unavailable(args: &AnalyzeArgs, target_label: &str, reason: &str) -> RunResult {
     let mut out = io::stdout().lock();
     match args.format {
         Format::Text => writeln!(
@@ -690,7 +770,7 @@ fn report_state_unavailable(
             })
         )?,
     }
-    Ok(())
+    Ok(DiagnosisExit::Reported)
 }
 
 /// File mode with `--type`: a readable state method of that type, then
@@ -704,7 +784,7 @@ fn route_typed_file(
     tests_path: &std::path::Path,
     implementation_source: &str,
     tests_source: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> RunResult {
     if let Ok((imp, target)) = futomani::state::parse_state_implementation(
         implementation_source,
         Some(type_name),
@@ -768,7 +848,7 @@ fn route_typed_file(
 }
 
 /// Prints an unavailable report whose reason is the receiver boundary.
-fn report_boundary(args: &AnalyzeArgs, reason: &str) -> Result<(), Box<dyn Error>> {
+fn report_boundary(args: &AnalyzeArgs, reason: &str) -> RunResult {
     let report = UnsupportedReport::new(
         &args.function,
         None,
@@ -782,7 +862,7 @@ fn report_boundary(args: &AnalyzeArgs, reason: &str) -> Result<(), Box<dyn Error
         Format::Text => report.write_styled_text(&mut out, style)?,
         Format::Json => report::write_json(&mut out, &report)?,
     }
-    Ok(())
+    Ok(DiagnosisExit::Reported)
 }
 
 fn file_set(
@@ -813,7 +893,7 @@ fn route_state_file(
     tests_path: &std::path::Path,
     implementation_source: &str,
     tests_source: &str,
-) -> Option<Result<(), Box<dyn Error>>> {
+) -> Option<RunResult> {
     let Ok((imp, target)) =
         futomani::state::parse_state_implementation(implementation_source, None, &args.function)
     else {
@@ -920,7 +1000,7 @@ fn route_state_project(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
     free_function_claims: bool,
-) -> Option<Result<(), Box<dyn Error>>> {
+) -> Option<RunResult> {
     // A file that never mentions the target name cannot define it,
     // call it, or hold its traces: only mentioning files are parsed.
     // The substring scan itself is the cheap part.
@@ -992,7 +1072,7 @@ fn route_typed_project(
     project: &futomani::project::Project,
     type_name: &str,
     mentioning: &[&futomani::project::ProjectFile],
-) -> Result<(), Box<dyn Error>> {
+) -> RunResult {
     let mut candidates: Vec<(
         futomani::state::StateImpl,
         usize,
@@ -1074,7 +1154,7 @@ fn note_state_flags(args: &AnalyzeArgs) {
 
 /// Project mode: no files named, so the target and its tests are
 /// resolved across the whole Cargo project.
-fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
+fn run_project(args: &AnalyzeArgs) -> RunResult {
     let project = futomani::project::load_project(args.manifest_path.as_deref())?;
     eprintln!(
         "note: project mode: scanned {} files under {}",
@@ -1146,7 +1226,7 @@ fn run_project(args: &AnalyzeArgs) -> Result<(), Box<dyn Error>> {
                 Format::Text => report.write_styled_text(&mut out, style)?,
                 Format::Json => report::write_json(&mut out, &report)?,
             }
-            Ok(())
+            Ok(DiagnosisExit::Reported)
         }
         several => Err(format!(
             "the function `{}` is defined in several files ({}); use file mode to pick one",
@@ -1206,7 +1286,7 @@ fn project_associated_result(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
     type_filter: Option<&str>,
-) -> Option<Result<(), Box<dyn Error>>> {
+) -> Option<RunResult> {
     let sites = project_associated(args, project, type_filter);
     if sites.is_empty() {
         return None;
@@ -1218,7 +1298,7 @@ fn diagnose_associated_sites(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
     sites: &[AssocSite<'_>],
-) -> Result<(), Box<dyn Error>> {
+) -> RunResult {
     let [site] = sites else {
         return Err(associated_site_ambiguity(&args.function, sites).into());
     };
@@ -1302,7 +1382,7 @@ fn project_method_result(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
     type_filter: Option<&str>,
-) -> Option<Result<(), Box<dyn Error>>> {
+) -> Option<RunResult> {
     let sites = project_methods(args, project, type_filter);
     if sites.is_empty() {
         return None;
@@ -1314,7 +1394,7 @@ fn diagnose_method_sites(
     args: &AnalyzeArgs,
     project: &futomani::project::Project,
     sites: &[MethodSite<'_>],
-) -> Result<(), Box<dyn Error>> {
+) -> RunResult {
     let [site] = sites else {
         return Err(method_site_ambiguity(&args.function, sites).into());
     };

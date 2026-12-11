@@ -754,7 +754,7 @@ fn instantiate_method(
 
 /// Self-type names, in source order, of inherent `&self` methods named `target`.
 ///
-/// A map-field struct is omitted so the state route keeps it. Trait impls are omitted. An impl with type or lifetime parameters is included when its self type is a struct or enum in the same file. An impl with only const parameters, only a where clause, or a self type outside the file is omitted. A source that does not parse yields an empty list.
+/// A map-field struct is included: route order gives the state route first claim, and a type it declines is still a method candidate here. Trait impls are omitted. An impl with type or lifetime parameters is included when its self type is a struct or enum in the same file. An impl with only const parameters, only a where clause, or a self type outside the file is omitted. A source that does not parse yields an empty list.
 #[must_use]
 pub fn method_types(source: &str, target: &str) -> Vec<String> {
     let Ok(file) = parse_file(source) else {
@@ -774,8 +774,8 @@ pub fn method_types(source: &str, target: &str) -> Vec<String> {
 ///
 /// `Some` when an inherent impl on a same-file struct or enum defines
 /// `target` with `&mut self` or `self` by value, and no eligible `&self`
-/// method of that name is selected by `type_filter`. Map-field structs are
-/// omitted. A struct with no fields says so: it is not a state type, which
+/// method of that name is selected by `type_filter`. A struct with no
+/// fields says so: it is not a state type, which
 /// is the route that would have read `&mut self`. `None` when the source
 /// does not parse or no such method exists.
 #[must_use]
@@ -4274,7 +4274,7 @@ fn method_refs<'a>(
         let Some(type_name) = inherent_self_ident(imp) else {
             continue;
         };
-        if !file_declares_type(file, type_name) || is_map_state_struct(file, type_name) {
+        if !file_declares_type(file, type_name) {
             continue;
         }
         for impl_item in &imp.items {
@@ -4306,7 +4306,7 @@ fn out_of_scope_receivers<'a>(
         let Some(type_name) = inherent_self_ident(imp) else {
             continue;
         };
-        if !file_declares_type(file, type_name) || is_map_state_struct(file, type_name) {
+        if !file_declares_type(file, type_name) {
             continue;
         }
         if type_filter.is_some_and(|wanted| !same_name(&type_name.to_string(), wanted)) {
@@ -4326,33 +4326,6 @@ fn out_of_scope_receivers<'a>(
         }
     }
     found
-}
-
-/// A struct with a `HashMap` or `BTreeMap` field stays on the state route.
-fn is_map_state_struct(file: &syn::File, name: &syn::Ident) -> bool {
-    file.items.iter().any(|item| {
-        let Item::Struct(declaration) = item else {
-            return false;
-        };
-        if declaration.ident != *name {
-            return false;
-        }
-        let Fields::Named(fields) = &declaration.fields else {
-            return false;
-        };
-        fields.named.iter().any(|field| type_is_map(&field.ty))
-    })
-}
-
-fn type_is_map(ty: &Type) -> bool {
-    let Type::Path(path) = peel_type(ty) else {
-        return false;
-    };
-    let Some(segment) = path.path.segments.last() else {
-        return false;
-    };
-    let name = segment.ident.to_string();
-    name == "HashMap" || name == "BTreeMap"
 }
 
 fn prepare_method(type_name: &syn::Ident, function: &syn::ImplItemFn) -> ItemFn {

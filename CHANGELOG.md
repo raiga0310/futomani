@@ -4,6 +4,18 @@ All notable changes to futomani are recorded here. Dates are commit dates.
 Versions before the rename were released as `contract-lens`; the crate,
 the CLI, and the repository are now `futomani`.
 
+## 0.61.0 — 2026-12-11
+
+- A struct with a `HashMap` or `BTreeMap` field is no longer hidden
+  from method discovery. The skip assumed the state route keeps
+  such types, but when the state route declined one (a `Vec` field,
+  no constructor, an unreadable body), its methods vanished from
+  every route and the report claimed the project has no such
+  function. Route order already gives the state route first claim,
+  so an `&self` method on a declined map-state type is now a
+  method-route candidate, and an `&mut self` or by-value method
+  reaches the honest receiver-boundary reason.
+
 ## 0.60.1 — 2026-12-07
 
 - Fixed a project-mode regression from 0.60.0: a name defined on
